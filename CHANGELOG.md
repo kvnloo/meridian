@@ -2,6 +2,11 @@
 
 All notable changes to MERIDIAN (`meridian-embed`). Benchmarks for each release are in the [README](README.md).
 
+## v0.9.1 — 2026-12-18
+
+- Fixed `float32` sparse column-sum accumulation drift in `preprocess_fit_stats` using chunked `float64` `bincount` (`scipy >= 1.10` safe; #6, @birnayt).
+- Prevented `float32` overflow and directional ranking loss on extreme finite OOD `transform()` queries using a unified `finfo` `eps^-1/2` cutoff and per-row fallbacks, keeping in-range CUDA/CPU queries bit-identical and peak VRAM unchanged (#7, @birnayt).
+
 ## v0.9.0 (2026-12-17)
 
 - 2.03x faster median GPU fit on the 71-dataset suite (`1.085 s -> 0.535 s`, faster on 64/71 datasets; `#1` overall rank `3.909`, local rank `4.232 -> 4.194`) via steady-state Phase-B CUDA graphs with thread-local per-device anchored memory pools (flat `1,178 MiB` reserved VRAM across repeated fits), fused `bary_reduce_cuda`, and cached 2D/3D kernel spectra.
