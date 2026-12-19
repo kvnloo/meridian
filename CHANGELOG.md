@@ -2,6 +2,11 @@
 
 All notable changes to MERIDIAN (`meridian-embed`). Benchmarks for each release are in the [README](README.md).
 
+## 0.9.2 — 2026-12-19
+- Replaced linear affinity bisection and `-1e9` sentinel in `primitives.py` with span-normalized log-space bisection, overflow-safe `d2_rel`, and `-inf` masking (scale invariance `<= 7.5e-9` across `1e-30..1e35`).
+- Replaced fixed `0.01 * min(deg_u, deg_v)` geodesic conductance floor in `geodesic.py` with the constant-free inverse-Simpson effective-face floor `deg_u / k_eff_u^2` (`unroll_battery`: `86/102 -> 91/102`, `0` lost).
+- Aligned frozen `partial_fit` self-stop tolerance in `_incremental.py` from `2e-3` to `5e-4` (matching `_run_optimization`), closing the novel-class clearance cliff.
+
 ## v0.9.1 — 2026-12-18
 
 - Fixed `float32` sparse column-sum accumulation drift in `preprocess_fit_stats` using chunked `float64` `bincount` (`scipy >= 1.10` safe; #6, @birnayt).

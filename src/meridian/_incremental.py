@@ -242,7 +242,7 @@ def _frozen_reference_relax_new(
             Y_new = Y_new - step_vec
             if auto_stop and epoch > cohesion_end + 8:
                 rel_move = float(torch.sqrt((step_vec * step_vec).sum(dim=1).mean()).item()) / R_rms
-                if rel_move < 2e-3:
+                if rel_move < 5e-4:
                     settled += 1
                     if settled >= 3:
                         break

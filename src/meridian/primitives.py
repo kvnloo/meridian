@@ -315,55 +315,69 @@ def calibrate_local_affinities(
         deg = valid.sum(dim=1, keepdim=True).clamp_min(2).float()
         target = torch.log2(deg) if target_perplexity is None else float(target_perplexity)
 
-    f_max = float(torch.finfo(knn_dists.dtype).max) if knn_dists.is_floating_point() else float("inf")
-    far_norm = far_norm_threshold(knn_dists.dtype) if knn_dists.is_floating_point() else float("inf")
+    is_fp = knn_dists.is_floating_point()
+    f_max = float(torch.finfo(knn_dists.dtype).max) if is_fp else float("inf")
+    f_tiny = float(torch.finfo(knn_dists.dtype).tiny) if is_fp else 1e-30
     with torch.no_grad():
-        rho = knn_dists[:, 0].clone()
-        delta = torch.clamp(knn_dists - rho.unsqueeze(1), min=0.0)
         if valid is None:
-            d_max = delta[:, -1:].clamp_min(1e-24)
-            # Only rescale rows exceeding the unified finfo-derived cutoff;
-            # ordinary fits and queries stay bit-identical to unscaled bisection.
-            scale_d = torch.where(d_max > far_norm, d_max, torch.ones_like(d_max))
-            delta.div_(scale_d)
-            d_max_s = d_max / scale_d
-            lo = (d_max_s * 1e-12).clamp_min(1e-30)
-            hi = d_max_s * 10.0
+            rho = knn_dists[:, 0].clone()
+            delta = torch.clamp(knn_dists - rho.unsqueeze(1), min=0.0)
+            d_max = delta[:, -1:]
+            has_span = d_max > 0.0
+            d_scale = torch.where(has_span, d_max, torch.ones_like(d_max))
+            # Span-normalized log-space bisection is overflow-free and strictly scale-invariant
+            # across the entire floating-point range without linear-step floors on sharp clusters.
+            d_rel = delta / d_scale
+            hi = torch.full_like(d_scale, 10.0)
             for _ in range(6):
-                val = torch.exp(-delta / hi).sum(dim=1, keepdim=True)
-                hi = torch.where(val < target, hi * 4.0, hi)
+                val = torch.exp(-d_rel / hi).sum(dim=1, keepdim=True)
+                hi = torch.where(has_span & (val < target), hi * 4.0, hi)
 
+            log_lo = torch.full_like(d_scale, math.log(1e-12))
+            log_hi = torch.log(hi)
             for _ in range(n_iter):
-                mid = 0.5 * (lo + hi)
-                val = torch.exp(-delta / mid).sum(dim=1, keepdim=True)
-                lo = torch.where(val < target, mid, lo)
-                hi = torch.where(val >= target, mid, hi)
+                mid = 0.5 * (log_lo + log_hi)
+                val = torch.exp(-d_rel * torch.exp(-mid)).sum(dim=1, keepdim=True)
+                log_lo = torch.where(val < target, mid, log_lo)
+                log_hi = torch.where(val >= target, mid, log_hi)
 
-            sigma_s = 0.5 * (lo + hi)
-            p = torch.clamp(torch.exp(-delta / torch.clamp(sigma_s, min=1e-30)), min=1e-6, max=1.0)
-            sigma = (sigma_s * scale_d).squeeze(1).clamp_max(f_max)
+            sig_rel = torch.exp(0.5 * (log_lo + log_hi)).clamp_min(1e-30)
+            p = torch.clamp(torch.exp(-d_rel / sig_rel), min=1e-6, max=1.0)
+            sigma = torch.where(
+                has_span,
+                (sig_rel * d_scale).clamp(min=f_tiny, max=f_max),
+                torch.full_like(d_scale, 1e-30),
+            ).squeeze(1)
         else:
-            vf = valid.to(delta.dtype)
-            d_max = (delta * vf).max(dim=1, keepdim=True).values.clamp_min(1e-24)
-            scale_d = torch.where(d_max > far_norm, d_max, torch.ones_like(d_max))
-            delta.div_(scale_d)
-            d_max_s = d_max / scale_d
-            lo = (d_max_s * 1e-12).clamp_min(1e-30)
-            hi = d_max_s * 10.0
+            vf = valid.to(knn_dists.dtype)
+            rho_raw = torch.where(valid, knn_dists, torch.full_like(knn_dists, float("inf"))).min(dim=1).values
+            rho = torch.where(torch.isfinite(rho_raw), rho_raw, torch.zeros_like(rho_raw))
+            delta = torch.where(valid, torch.clamp(knn_dists - rho.unsqueeze(1), min=0.0), torch.zeros_like(knn_dists))
+            d_max = delta.max(dim=1, keepdim=True).values
+            has_span = d_max > 0.0
+            d_scale = torch.where(has_span, d_max, torch.ones_like(d_max))
+            d_rel = torch.where(valid, delta / d_scale, torch.zeros_like(delta))
+            hi = torch.full_like(d_scale, 10.0)
             for _ in range(6):
-                val = (torch.exp(-delta / hi) * vf).sum(dim=1, keepdim=True)
-                hi = torch.where(val < target, hi * 4.0, hi)
+                val = (torch.exp(-d_rel / hi) * vf).sum(dim=1, keepdim=True)
+                hi = torch.where(has_span & (val < target), hi * 4.0, hi)
 
+            log_lo = torch.full_like(d_scale, math.log(1e-12))
+            log_hi = torch.log(hi)
             for _ in range(n_iter):
-                mid = 0.5 * (lo + hi)
-                val = (torch.exp(-delta / mid) * vf).sum(dim=1, keepdim=True)
-                lo = torch.where(val < target, mid, lo)
-                hi = torch.where(val >= target, mid, hi)
+                mid = 0.5 * (log_lo + log_hi)
+                val = (torch.exp(-d_rel * torch.exp(-mid)) * vf).sum(dim=1, keepdim=True)
+                log_lo = torch.where(val < target, mid, log_lo)
+                log_hi = torch.where(val >= target, mid, log_hi)
 
-            sigma_s = 0.5 * (lo + hi)
-            p_raw = torch.clamp(torch.exp(-delta / torch.clamp(sigma_s, min=1e-30)), min=1e-6, max=1.0)
+            sig_rel = torch.exp(0.5 * (log_lo + log_hi)).clamp_min(1e-30)
+            p_raw = torch.clamp(torch.exp(-d_rel / sig_rel), min=1e-6, max=1.0)
             p = torch.where(valid, p_raw, torch.zeros_like(p_raw))
-            sigma = (sigma_s * scale_d).squeeze(1).clamp_max(f_max)
+            sigma = torch.where(
+                has_span,
+                (sig_rel * d_scale).clamp(min=f_tiny, max=f_max),
+                torch.full_like(d_scale, 1e-30),
+            ).squeeze(1)
     return rho, sigma, p
 
 
@@ -452,24 +466,29 @@ def calibrate_hybrid_affinities(
         _, sigma_loc, p_loc_raw = calibrate_local_affinities(knn_dists[:, :kl], valid=v_loc)
         p_loc = p_loc_raw / p_loc_raw.sum(dim=1, keepdim=True).clamp_min(1e-12)
 
-        # 2. Smooth Shannon-entropy Gaussian kernel over the full k_all neighborhood shell
-        d2 = knn_dists.square()
+        # 2. Smooth Shannon-entropy Gaussian kernel over the full k_all neighborhood shell.
+        # Compute shifted, span-normalized squared distances via the overflow-safe identity
+        # (d^2 - d0^2) / (dm^2 - d0^2) = ((d - d0)/(dm - d0)) * ((d/dm + d0/dm) / (1 + d0/dm))
+        # in [0, 1], then run 24-step log-space bisection identically on unmasked and masked rows
+        # (relative width ~58 / 2^24 < 3.5e-6; no float32 squaring overflow and no -1e9 sentinel).
         if valid is None:
             target_h: float | torch.Tensor = math.log(min(perp, max(2.0, 0.5 * k_all)))
-            d2_hi = d2[:, -1:].clamp_min(1e-24)
-            lo = (d2_hi * 1e-12).clamp_min(1e-30)
-            hi = d2_hi * 10.0
+            d0 = knn_dists[:, :1]
+            dm = knn_dists[:, -1:]
+            diff = (knn_dists - d0).clamp_min(0.0)
+            span = (dm - d0).clamp_min(0.0)
+            has_span = span > 0.0
+            span_s = torch.where(has_span, span, torch.ones_like(span))
+            dm_s = torch.where(dm > 0.0, dm, torch.ones_like(dm))
+            sum_ratio = (knn_dists / dm_s + d0 / dm_s) / (1.0 + d0 / dm_s)
+            d2_rel = torch.where(has_span, (diff / span_s) * sum_ratio, torch.zeros_like(knn_dists))
+            hi = torch.full_like(span_s, 10.0)
             for _ in range(6):
-                p = torch.softmax(-d2 / hi, dim=1)
+                p = torch.softmax(-d2_rel / hi, dim=1)
                 h = -(p * torch.log(p.clamp_min(1e-12))).sum(dim=1, keepdim=True)
-                hi = torch.where(h < target_h, hi * 4.0, hi)
-            # Normalize shifted d2 by d2_hi so log-space bisection is strictly scale-invariant
-            # across 1e-12..1e12 with relative width ~30 / 2^24 < 2e-6 and zero derivative instability.
-            d2_shift = (d2 - d2[:, :1]).clamp_min(0.0)
-            d2_span = d2_shift[:, -1:].clamp_min(1e-24)
-            d2_rel = d2_shift / d2_span
-            log_lo = torch.full_like(d2_span, math.log(1e-12))
-            log_hi = torch.log((hi / d2_span).clamp_min(10.0))
+                hi = torch.where(has_span & (h < target_h), hi * 4.0, hi)
+            log_lo = torch.full_like(span_s, math.log(1e-24))
+            log_hi = torch.log(hi)
             for _ in range(24):
                 mid_log = 0.5 * (log_lo + log_hi)
                 p = torch.softmax(-d2_rel * torch.exp(-mid_log), dim=1)
@@ -478,27 +497,43 @@ def calibrate_hybrid_affinities(
                 log_hi = torch.where(h >= target_h, mid_log, log_hi)
             p_gauss = torch.softmax(-d2_rel * torch.exp(-0.5 * (log_lo + log_hi)), dim=1)
         else:
-            deg = valid.sum(dim=1, keepdim=True).float()
-            target_h = torch.log(torch.clamp(0.5 * deg, min=1.0, max=perp))
-            d2_max = (torch.where(valid, d2, torch.zeros_like(d2))).max(dim=1, keepdim=True).values.clamp_min(1e-24)
-            lo = (d2_max * 1e-12).clamp_min(1e-30)
-            hi = d2_max * 10.0
+            vf = valid.to(knn_dists.dtype)
+            deg = vf.sum(dim=1, keepdim=True)
+            has_any = deg > 0.0
             has = deg > 1.0
+            target_h = torch.log(torch.clamp(0.5 * deg, min=1.0, max=perp))
+            d0_raw = torch.where(valid, knn_dists, torch.full_like(knn_dists, float("inf"))).min(dim=1, keepdim=True).values
+            d0 = torch.where(torch.isfinite(d0_raw), d0_raw, torch.zeros_like(d0_raw))
+            d_safe = torch.where(valid, knn_dists, torch.zeros_like(knn_dists))
+            dm = d_safe.max(dim=1, keepdim=True).values
+            diff = torch.where(valid, (d_safe - d0).clamp_min(0.0), torch.zeros_like(d_safe))
+            span = (dm - d0).clamp_min(0.0)
+            has_span = has & (span > 0.0)
+            span_s = torch.where(has_span, span, torch.ones_like(span))
+            dm_s = torch.where(dm > 0.0, dm, torch.ones_like(dm))
+            sum_ratio = (d_safe / dm_s + d0 / dm_s) / (1.0 + d0 / dm_s)
+            d2_rel = torch.where(valid & has_span, (diff / span_s) * sum_ratio, torch.zeros_like(knn_dists))
+            # Keep column 0 finite on all-invalid rows so softmax never yields NaN, then zero via * vf.
+            safe_valid = valid.clone()
+            safe_valid[:, 0:1] = safe_valid[:, 0:1] | (~has_any)
+            neg_inf = torch.full_like(d2_rel, float("-inf"))
+            hi = torch.full_like(span_s, 10.0)
             for _ in range(6):
-                logits = torch.where(valid, -d2 / hi, torch.full_like(d2, -1e9))
-                p = torch.softmax(logits, dim=1) * valid.to(d2.dtype)
+                logits = torch.where(safe_valid, -d2_rel / hi, neg_inf)
+                p = torch.softmax(logits, dim=1) * vf
                 h = -(p * torch.log(p.clamp_min(1e-12))).sum(dim=1, keepdim=True)
-                hi = torch.where(has & (h < target_h), hi * 4.0, hi)
-            for _ in range(20):
-                mid = 0.5 * (lo + hi)
-                logits = torch.where(valid, -d2 / mid, torch.full_like(d2, -1e9))
-                p = torch.softmax(logits, dim=1) * valid.to(d2.dtype)
+                hi = torch.where(has_span & (h < target_h), hi * 4.0, hi)
+            log_lo = torch.full_like(span_s, math.log(1e-24))
+            log_hi = torch.log(hi)
+            for _ in range(24):
+                mid_log = 0.5 * (log_lo + log_hi)
+                logits = torch.where(safe_valid, -d2_rel * torch.exp(-mid_log), neg_inf)
+                p = torch.softmax(logits, dim=1) * vf
                 h = -(p * torch.log(p.clamp_min(1e-12))).sum(dim=1, keepdim=True)
-                lo = torch.where(has & (h < target_h), mid, lo)
-                hi = torch.where(has & (h >= target_h), mid, hi)
-            logits = torch.where(valid, -d2 / (0.5 * (lo + hi)), torch.full_like(d2, -1e9))
-            p_g = torch.softmax(logits, dim=1) * valid.to(d2.dtype)
-            p_gauss = p_g / p_g.sum(dim=1, keepdim=True).clamp_min(1e-12)
+                log_lo = torch.where(has_span & (h < target_h), mid_log, log_lo)
+                log_hi = torch.where(has_span & (h >= target_h), mid_log, log_hi)
+            logits = torch.where(safe_valid, -d2_rel * torch.exp(-0.5 * (log_lo + log_hi)), neg_inf)
+            p_gauss = torch.softmax(logits, dim=1) * vf
 
         p_comb = (1.0 - mix) * p_gauss
         p_comb[:, :kl] = p_comb[:, :kl] + mix * p_loc

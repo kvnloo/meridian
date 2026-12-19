@@ -120,10 +120,15 @@ def compute_developable_macro_metric(
         return torch.as_tensor(D_amb, device=dev, dtype=dtype), 0.0, {"alpha_geo": 0.0, "components": []}
 
     counts = _mutual_patch_counts(knn_idx, assign, M)
-    # Scale-invariant conductance floor: at least MIN_MUTUAL mutual edges and >= 1% of the
-    # smaller endpoint patch's total mutual boundary degree (prevents single noisy bridges at large N).
-    deg_patch = counts.sum(axis=1)
-    min_req = np.maximum(MIN_MUTUAL, np.ceil(0.01 * np.minimum(deg_patch[:, None], deg_patch[None, :])).astype(np.int64))
+    # Scale-invariant conductance floor from each patch's inverse-Simpson effective face count
+    # k_eff = deg^2 / sum(c^2): keep edges carrying >= MIN_MUTUAL and >= 1/k_eff of a typical
+    # face weight (deg / k_eff), i.e. deg / k_eff^2 (homogeneous degree 1, zero magic fraction).
+    c64 = counts.astype(np.float64)
+    deg_patch = c64.sum(axis=1)
+    c2_sum = (c64 * c64).sum(axis=1)
+    k_eff = np.where(c2_sum > 0.0, (deg_patch * deg_patch) / np.maximum(c2_sum, 1.0), 1.0)
+    patch_floor = np.where(deg_patch > 0.0, np.minimum(deg_patch / (k_eff * k_eff), deg_patch), 0.0)
+    min_req = np.maximum(MIN_MUTUAL, np.ceil(np.minimum(patch_floor[:, None], patch_floor[None, :])).astype(np.int64))
     u_e, v_e = np.where((counts >= min_req) & (np.arange(M)[:, None] < np.arange(M)[None, :]))
     if len(u_e) == 0:
         return torch.as_tensor(D_amb, device=dev, dtype=dtype), 0.0, {"alpha_geo": 0.0, "components": []}
