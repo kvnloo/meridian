@@ -518,7 +518,7 @@ def _warm_relax_reference(
             n_total=n_steps, n_early=0, ramp_steps=1.0,
             early_exag=float(model.early_exag), gamma_macro=float(model.gamma_macro),
             grid_size=int(model.grid_size), core=bool(model.core), seed=int(model.seed),
-            warm_start=True, self_stop_tol=5e-4, cap_weight=high_dim,
+            warm_start=True, self_stop_tol=5e-4,
         )
 
         if not atlas and N >= 4:

@@ -302,15 +302,14 @@ extern "C" __global__ void cic_gather_3d(
 
 _LMC_STATS_2D_SRC = r"""
 extern "C" __global__ void lmc_stats_2d(
-    const float* Y, const float* Y_lm, const float* B_tgt, const float* w_row,
-    double* sums3, const int N, const int L, const int has_w
+    const float* Y, const float* Y_lm, const float* B_tgt,
+    double* sums3, const int N, const int L
 ) {
     __shared__ double sA[256], sA2[256], sAB[256];
     const int tid = threadIdx.x;
     const long long i = (long long)blockIdx.x * blockDim.x + tid;
     double a_sum = 0.0, a2_sum = 0.0, ab_sum = 0.0;
     if (i < N) {
-        const double wi = has_w ? (double)w_row[i] : 1.0;
         const float y0 = Y[2 * i], y1 = Y[2 * i + 1];
         const float* brow = B_tgt + i * (long long)L;
         for (int m = 0; m < L; ++m) {
@@ -320,7 +319,6 @@ extern "C" __global__ void lmc_stats_2d(
             const double a = (double)sqrtf(r + 1e-2f);
             a_sum += a; a2_sum += a * a; ab_sum += a * (double)brow[m];
         }
-        a_sum *= wi; a2_sum *= wi; ab_sum *= wi;
     }
     sA[tid] = a_sum; sA2[tid] = a2_sum; sAB[tid] = ab_sum;
     __syncthreads();
@@ -375,15 +373,14 @@ extern "C" __global__ void lmc_grad_bal_2d(
 
 _LMC_STATS_3D_SRC = r"""
 extern "C" __global__ void lmc_stats_3d(
-    const float* Y, const float* Y_lm, const float* B_tgt, const float* w_row,
-    double* sums3, const int N, const int L, const int has_w
+    const float* Y, const float* Y_lm, const float* B_tgt,
+    double* sums3, const int N, const int L
 ) {
     __shared__ double sA[256], sA2[256], sAB[256];
     const int tid = threadIdx.x;
     const long long i = (long long)blockIdx.x * blockDim.x + tid;
     double a_sum = 0.0, a2_sum = 0.0, ab_sum = 0.0;
     if (i < N) {
-        const double wi = has_w ? (double)w_row[i] : 1.0;
         const float y0 = Y[3 * i], y1 = Y[3 * i + 1], y2 = Y[3 * i + 2];
         const float* brow = B_tgt + i * (long long)L;
         for (int m = 0; m < L; ++m) {
@@ -394,7 +391,6 @@ extern "C" __global__ void lmc_stats_3d(
             const double a = (double)sqrtf(r + 1e-2f);
             a_sum += a; a2_sum += a * a; ab_sum += a * (double)brow[m];
         }
-        a_sum *= wi; a2_sum *= wi; ab_sum *= wi;
     }
     sA[tid] = a_sum; sA2[tid] = a2_sum; sAB[tid] = ab_sum;
     __syncthreads();
@@ -502,8 +498,6 @@ class CudaAttraction:
 
 
 def cic_scatter_2d_cuda(Y, origin, inv_h_t, mass, rho_pad, G, m2_out=None):
-    if rho_pad.ndim != 2 or not rho_pad.is_contiguous() or rho_pad.shape[0] < int(G) or rho_pad.shape[1] < int(G):
-        return False
     N = len(Y)
     has_m = 1 if mass is not None else 0
     has_m2 = 1 if m2_out is not None else 0
@@ -511,7 +505,7 @@ def cic_scatter_2d_cuda(Y, origin, inv_h_t, mass, rho_pad, G, m2_out=None):
     m2_t = m2_out if has_m2 else rho_pad
     return _launch_ex(_CIC_SCATTER_2D_SRC, b"cic_scatter_2d",
                       (Y, origin, inv_h_t, m_t, rho_pad, m2_t),
-                      (N, int(G), int(rho_pad.shape[1]), has_m, has_m2), (N + 255) // 256, 256, fast_math=True)
+                      (N, int(G), int(2 * G), has_m, has_m2), (N + 255) // 256, 256, fast_math=True)
 
 
 def cic_gather_2d_cuda(Y, origin, inv_h_t, mass, Fx, Fy, scale_t, out, G):
@@ -546,8 +540,7 @@ def cic_gather_3d_cuda(Y, origin, inv_h_t, mass, Fx, Fy, Fz, scale_t, out, G):
 _SUMS3_F64_CACHE: dict[int, torch.Tensor] = {}
 
 
-def lmc_grad_bal_cuda(Y, Y_lm, B_tgt, sums3, out_pt, w_row=None):
-    """Balanced landmark-correlation point gradient; callers providing w_row must ensure sum(w_row) == N."""
+def lmc_grad_bal_cuda(Y, Y_lm, B_tgt, sums3, out_pt):
     N, D = Y.shape
     L = Y_lm.shape[0]
     if D not in (2, 3):
@@ -560,18 +553,16 @@ def lmc_grad_bal_cuda(Y, Y_lm, B_tgt, sums3, out_pt, w_row=None):
             _SUMS3_F64_CACHE[di] = buf
         sums3 = buf
     sums3.zero_()
-    has_w = 1 if w_row is not None else 0
-    w_t = w_row.contiguous() if w_row is not None else Y
     blocks = (N + 255) // 256
     if D == 2:
         ok1 = _launch_ex(_LMC_STATS_2D_SRC, b"lmc_stats_2d",
-                         (Y, Y_lm, B_tgt, w_t, sums3), (N, L, has_w), blocks, 256, fast_math=True)
+                         (Y, Y_lm, B_tgt, sums3), (N, L), blocks, 256, fast_math=True)
         if not ok1:
             return False
         return _launch_ex(_LMC_GRAD_BAL_2D_SRC, b"lmc_grad_bal_2d",
                           (Y, Y_lm, B_tgt, sums3, out_pt), (N, L), blocks, 256, fast_math=True)
     ok1 = _launch_ex(_LMC_STATS_3D_SRC, b"lmc_stats_3d",
-                     (Y, Y_lm, B_tgt, w_t, sums3), (N, L, has_w), blocks, 256, fast_math=True)
+                     (Y, Y_lm, B_tgt, sums3), (N, L), blocks, 256, fast_math=True)
     if not ok1:
         return False
     return _launch_ex(_LMC_GRAD_BAL_3D_SRC, b"lmc_grad_bal_3d",

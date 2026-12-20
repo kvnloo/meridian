@@ -1762,7 +1762,7 @@ def jacobs_step_cpu(y, vel, gains, grad, lr: float, mom: float):
 
 
 @njit(cache=True, parallel=True, fastmath=True)
-def _lmc_grad_bal_cpu(y, y_lm, b_tgt, w_row, has_w):
+def _lmc_grad_bal_cpu(y, y_lm, b_tgt):
     n, d = y.shape
     L = y_lm.shape[0]
     inv_nl = 1.0 / float(n * L)
@@ -1770,7 +1770,6 @@ def _lmc_grad_bal_cpu(y, y_lm, b_tgt, w_row, has_w):
     sa2 = np.zeros(n, dtype=np.float64)
     sab = np.zeros(n, dtype=np.float64)
     for i in prange(n):
-        wi = float(w_row[i]) if has_w else 1.0
         a_s = 0.0; a2_s = 0.0; ab_s = 0.0
         for m in range(L):
             r2 = 1e-6
@@ -1780,7 +1779,7 @@ def _lmc_grad_bal_cpu(y, y_lm, b_tgt, w_row, has_w):
             r = np.sqrt(r2)
             a = np.sqrt(r + 1e-2)
             a_s += a; a2_s += a * a; ab_s += a * float(b_tgt[i, m])
-        sa[i] = a_s * wi; sa2[i] = a2_s * wi; sab[i] = ab_s * wi
+        sa[i] = a_s; sa2[i] = a2_s; sab[i] = ab_s
     mu_a = float(sa.sum()) * inv_nl
     var_a = max(float(sa2.sum()) * inv_nl - mu_a * mu_a, 1e-12)
     sig_a = np.sqrt(var_a)
@@ -1807,8 +1806,5 @@ def _lmc_grad_bal_cpu(y, y_lm, b_tgt, w_row, has_w):
     return out
 
 
-def lmc_grad_bal_cpu(y, y_lm, b_tgt, w_row=None):
-    """Balanced landmark-correlation gradient; callers passing w_row must ensure sum(w_row) == N and weight-centered b_tgt."""
-    has_w = 1 if w_row is not None else 0
-    w_arr = w_row.contiguous().numpy() if w_row is not None else np.empty(1, dtype=np.float32)
-    return torch.from_numpy(_compute(_lmc_grad_bal_cpu, y.numpy(), y_lm.numpy(), b_tgt.numpy(), w_arr, has_w))
+def lmc_grad_bal_cpu(y, y_lm, b_tgt):
+    return torch.from_numpy(_compute(_lmc_grad_bal_cpu, y.numpy(), y_lm.numpy(), b_tgt.numpy()))
