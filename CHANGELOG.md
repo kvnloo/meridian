@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.10.1 — 2026-12-20
+
+Patch release withdrawing the 2D Cartesian density cap and geodesic unrolling changes introduced in 0.10.0 while retaining the fused 2D FFT/gather CUDA kernels, mass-weighted landmark correlation, and integer distance guard.
+
+### Withdrawn (reverted to 0.9.2)
+- **2D Cartesian density cap (`primitives.py`, `megascale.py`, `meridian.py`, `_opt_cuda.py`, `_incremental.py`):** Removed `_binomial_smooth_2d`, `_density_cap_field_2d`, `density_cap_step_2d`, `stream_density_cap_2d`, the merged 2-octave density-cap CUDA kernels, `reuse_rho=True`, the `cap_weight` coupling to `n_polish_epochs`, and the `exact_small` disable on `N <= 3,072` (restoring exact pairwise repulsion for `N <= 3,072` in Phase B). The fixed Cartesian grid cap imprinted a four-fold lattice pattern on clustered layouts separated by voids (0.1418 mean vs. 0.0514 in 0.9.2 on a 14.3M-cell atlas; 0.1433 vs. 0.0686 on 2M 16-cluster Gaussian blobs), inflated thin filaments into axis-aligned striped bands, and flattened high-dimensional density contrast.
+- **Geodesic triangle rescue and orientation-averaged cross-component metric (`geodesic.py`):** Reverted verbatim to 0.9.2. Triangle edge rescue let closed 1D loops pass the neighbor-count check and trigger `alpha_geo > 0` as flat 2D sheets, and the orientation-averaged cross-component metric collapsed nested rings onto a shared center (`centroid_spearman` 1.000 to 0.500 on 3D linked rings) and degraded centroid ordering across separate objects (mean 0.8661 to 0.8048 across 12 labeled datasets).
+
+### Retained from 0.10.0
+- **Mass-weighted global correlation (CPU and GPU):** Weighted `B_tgt` ranks/moments, Kish-scaled landmark count (64–256) on weighted megascale atlases, and `w_row` support in `lmc_grad_bal_cuda` and `lmc_grad_bal_cpu`.
+- **Fused 2D FFT/gather CUDA kernels:** `rfft_spec_2d_cuda`, `cic_gather_2d_z_cuda`, batched row-major `rfft2`, and in-place steady-state buffers (`grad_att_buf`, `y_lm_buf`), making 0.10.1 faster than both 0.9.2 (0.024–0.054 s) and 0.10.0 (0.018–0.045 s) on all 8 standard direct-path datasets.
+- **Masked integer distance guard:** Automatic float32 cast in `calibrate_local_affinities` and `calibrate_hybrid_affinities`.
+
+### Added
+- **Withdrawal, 1D-ring, and structureless-input tests (`tests/test_density_cap.py`):** Withdrawal guard asserting density-cap entry points are absent, deterministic 1D-ring triangle-rescue guard (plus 10k 3-ring CUDA check; both fail on 0.10.0), and a unit-scale (N = 8,000–12,000) structureless-input smoke guard with positive synthetic lattice and stripe controls (the 0.10.0 G = 1024 imprint at 2M–14.3M scale is checked by the release-gate metrics file).
+
+### Known issues and open constant cliffs
+- Megascale projection pile-ups and the bent `two_rolls+blobs` case return to 0.9.2 levels and are targeted at their root causes in 0.11.0.
+- Pre-existing binary `alpha_geo` seed flips (6/12 curved seed runs) and 5:1 tall Swiss roll failure remain open for 0.11.0.
+- Open constant cliffs remaining (from the v0.9.1 constant-cliff sweep): **1** (`src/meridian/_incremental.py:596-597`, `[cap // 10, cap // 2]` quota clamp in bounded `_partial_fit_joint`, pending persisted Horvitz–Thompson weights and checkpoint schema versioning). Note: the Kish landmark bounds (`64` and `256` at `meridian.py:1047`, retained from 0.10.0) are queued for perturbation-sweep classification in 0.11.0.
+
 All notable changes to MERIDIAN (`meridian-embed`). Benchmarks for each release are in the [README](README.md).
 
 ## 0.10.0 — 2026-12-19
