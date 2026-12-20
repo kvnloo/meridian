@@ -37,6 +37,7 @@ from .primitives import (
     burer_monteiro_init,
     calibrate_hybrid_affinities,
     density_tempered_seeding,
+    density_cap_step_2d,
     fft_cauchy_repulsion_2d,
     get_device,
     ivf_knn,
@@ -195,6 +196,7 @@ def _run_optimization(
     self_stop_tol: float = 5e-4,
     mass_pt: torch.Tensor | None = None,
     B_mask: torch.Tensor | None = None,
+    cap_weight: float = 0.0,
 ) -> torch.Tensor:
     """Unified Phase-A/B particle-mesh Student-t KL + landmark/patch correlation optimizer.
 
@@ -223,6 +225,7 @@ def _run_optimization(
     cuda_att = None
     grad_att_buf = None
     g_pt_buf = None
+    y_lm_buf = None
     sums3 = None
     bary_reduce_cuda = None
     inv_lm_mass = (1.0 / lm_mass.clamp_min(1e-8)).contiguous()
@@ -246,6 +249,8 @@ def _run_optimization(
         if use_global and out_dim in (2, 3):
             g_pt_buf = torch.empty_like(Y)
             sums3 = torch.empty(3, device=dev, dtype=torch.float64)
+            if lm_pts is not None:
+                y_lm_buf = torch.empty((int(lm_pts.shape[0]), out_dim), device=dev, dtype=Y.dtype)
 
 
     vel = torch.zeros_like(Y)
@@ -278,7 +283,7 @@ def _run_optimization(
             gr, _ = fft_cauchy_repulsion_2d(
                 Y, grid_size=G_main_2d, beta_rep=1.0, return_grid=False,
                 mass_pt=mass_pt, core=core, box_cache=box_cache, refresh_box=False,
-                exact_small=True,
+                exact_small=(cap_weight <= 0.0),
             )
             zp3, mh3 = 1.0, 0.0
         else:
@@ -296,14 +301,15 @@ def _run_optimization(
                 cuda_att.with_cauchy_p3m_3d(Y, 4.0, 0.010, rsc_vec, h3_vec, grad_att_buf, gr)
             else:
                 cuda_att(Y, 4.0, grad_att_buf, c_tail=0.010)
-            g = grad_att_buf + gr
+            grad_att_buf.add_(gr)
+            g = grad_att_buf
         else:
             g = gr
         if inv_mass_col is not None:
             g.mul_(inv_mass_col)
         if use_global:
-            y_lm = Y[lm_pts].contiguous()
-            lmc_grad_bal_cuda(Y, y_lm, B_tgt, sums3, g_pt_buf)
+            y_lm = torch.index_select(Y, 0, lm_pts, out=y_lm_buf)
+            lmc_grad_bal_cuda(Y, y_lm, B_tgt, sums3, g_pt_buf, w_row=mass_pt)
             gp = g_pt_buf
             gpb = bary_reduce_cuda(gp, lm_idx, B_vals_w, inv_lm_mass, g_patch_buf)
             bary_spread_cuda(gpb, lm_idx, B_vals, gp, alpha_self=0.5, alpha_spread=0.5)
@@ -324,12 +330,15 @@ def _run_optimization(
                 gz = (wz.sum(dim=1, keepdim=True) * zl - (wz @ zl)) * inv_m_norm
                 bary_spread_cuda(gz, lm_idx, B_vals, g, alpha_self=1.0, alpha_spread=w_patch_eff)
         jacobs_step_cuda(Y, vel, gains, g.contiguous(), lr, 0.8)
+        if out_dim == 2 and cap_weight > 0.0:
+            density_cap_step_2d(Y, mass_pt, box_cache, cap_weight, reuse_rho=True)
         if w_frac is not None:
             Y.sub_((w_frac * Y).sum(dim=0, keepdim=True))
         else:
             Y.sub_(Y.mean(dim=0, keepdim=True))
 
     Y = Y.contiguous()
+    y_stop_prev = torch.empty_like(Y) if (self_stop_tol > 0.0 and out_dim == 2 and cap_weight > 0.0) else None
     for epoch in range(1, n_total + 1):
         if not warm_start and epoch == n_early + 1:
             vel.zero_()
@@ -339,6 +348,9 @@ def _run_optimization(
         c_tail = 0.010 if phase_b else 0.0
         mom = 0.5 if epoch <= mom_switch else 0.8
         refresh = (epoch <= refresh_until) or ((epoch % 8) == 1)
+        check_stop = (self_stop_tol > 0.0) and (epoch >= stop_after) and ((epoch % 10) == 0)
+        if check_stop and y_stop_prev is not None:
+            y_stop_prev.copy_(Y)
         if can_graph and (not graph_failed) and (not refresh) and epoch > steady_after:
             ran_step = False
             if cuda_graph is not None:
@@ -370,12 +382,13 @@ def _run_optimization(
                     graph_failed = True
                     cuda_graph = None
             if ran_step:
-                if self_stop_tol > 0.0 and epoch >= stop_after and (epoch % 10) == 0:
+                if check_stop:
+                    step_t = (Y - y_stop_prev) if y_stop_prev is not None else vel
                     if w_frac is not None:
-                        v_rms = float(torch.sqrt((w_frac.squeeze(1) * (vel * vel).sum(dim=1)).sum()).item())
+                        v_rms = float(torch.sqrt((w_frac.squeeze(1) * (step_t * step_t).sum(dim=1)).sum()).item())
                         y_rms = max(float(torch.sqrt((w_frac.squeeze(1) * (Y * Y).sum(dim=1)).sum()).item()), 1e-6)
                     else:
-                        v_rms = float(torch.sqrt((vel * vel).sum(dim=1).mean()).item())
+                        v_rms = float(torch.sqrt((step_t * step_t).sum(dim=1).mean()).item())
                         y_rms = max(float(torch.sqrt((Y * Y).sum(dim=1).mean()).item()), 1e-6)
                     if (v_rms / y_rms) < self_stop_tol:
                         settled += 1
@@ -393,7 +406,7 @@ def _run_optimization(
             grad_rep, _ = fft_cauchy_repulsion_2d(
                 Y, grid_size=G_cur, beta_rep=1.0, return_grid=False,
                 mass_pt=mass_pt, core=core, box_cache=box_cache, refresh_box=refresh,
-                exact_small=True,
+                exact_small=(not phase_b) or (cap_weight <= 0.0),
             )
         elif out_dim == 3:
             G_cur3 = grid_3d if phase_b else min(32, grid_3d)
@@ -482,17 +495,25 @@ def _run_optimization(
                 r_c = ((A_c * B_tgt).sum() / cnt_m) / sig_a
                 w_l = (-(B_tgt - r_c * (A_c / sig_a)) * mf / cnt_m) / (2.0 * A_l * (R_l + 1e-2))
                 g_pt = (w_l.unsqueeze(-1) * diff_l).sum(dim=1)
-            elif is_cuda and g_pt_buf is not None and lmc_grad_bal_cuda(Y.contiguous(), Y_lm, B_tgt, sums3, g_pt_buf):
+            elif is_cuda and g_pt_buf is not None and lmc_grad_bal_cuda(Y.contiguous(), Y_lm, B_tgt, sums3, g_pt_buf, w_row=mass_pt):
                 g_pt = g_pt_buf
             elif dev.type == "cpu":
-                g_pt = lmc_grad_bal_cpu(Y.contiguous(), Y_lm, B_tgt)
+                g_pt = lmc_grad_bal_cpu(Y.contiguous(), Y_lm, B_tgt, w_row=mass_pt)
             else:
                 diff_l = Y.unsqueeze(1) - Y_lm.unsqueeze(0)
                 R_l = torch.sqrt((diff_l * diff_l).sum(dim=-1) + 1e-6)
                 A_l = torch.sqrt(R_l + 1e-2)
-                A_c = A_l - A_l.mean()
-                sig_a = torch.sqrt((A_c * A_c).mean() + 1e-12)
-                r_c = (A_c * B_tgt).mean() / sig_a
+                if w_frac is not None:
+                    wf2 = w_frac / float(L)
+                    mu_a = (wf2 * A_l).sum()
+                    A_c = A_l - mu_a
+                    sig_a = torch.sqrt((wf2 * (A_c * A_c)).sum() + 1e-12)
+                    r_c = (wf2 * A_c * B_tgt).sum() / sig_a
+                else:
+                    A_c = A_l - A_l.mean()
+                    sig_a = torch.sqrt((A_c * A_c).mean() + 1e-12)
+                    r_c = (A_c * B_tgt).mean() / sig_a
+                # Under Wasserstein-2 preconditioning (dividing by mass_pt), row weight cancels.
                 w_l = (-(B_tgt - r_c * (A_c / sig_a)) / float(N * L)) / (2.0 * A_l * (R_l + 1e-2))
                 g_pt = (w_l.unsqueeze(-1) * diff_l).sum(dim=1)
 
@@ -567,18 +588,22 @@ def _run_optimization(
             gains = torch.where(same, gains + 0.2, gains * 0.8).clamp_min(0.01)
             vel = mom * vel - lr_cur * (gains * grad)
             Y = Y + vel
+        if phase_b and out_dim == 2 and cap_weight > 0.0:
+            cap_cur = cap_weight * (1.0 if warm_start else min(1.0, float(epoch - n_early) / ramp_steps))
+            density_cap_step_2d(Y, mass_pt, box_cache, cap_cur, reuse_rho=True)
         if w_frac is not None:
             Y.sub_((w_frac * Y).sum(dim=0, keepdim=True))
         else:
             Y.sub_(Y.mean(dim=0, keepdim=True))
 
         # (e) Dimensionless self-stopping convergence test (checked every 10 epochs -> zero per-epoch sync)
-        if self_stop_tol > 0.0 and epoch >= stop_after and (epoch % 10) == 0:
+        if check_stop:
+            step_t = (Y - y_stop_prev) if y_stop_prev is not None else vel
             if w_frac is not None:
-                v_rms = float(torch.sqrt((w_frac.squeeze(1) * (vel * vel).sum(dim=1)).sum()).item())
+                v_rms = float(torch.sqrt((w_frac.squeeze(1) * (step_t * step_t).sum(dim=1)).sum()).item())
                 y_rms = max(float(torch.sqrt((w_frac.squeeze(1) * (Y * Y).sum(dim=1)).sum()).item()), 1e-6)
             else:
-                v_rms = float(torch.sqrt((vel * vel).sum(dim=1).mean()).item())
+                v_rms = float(torch.sqrt((step_t * step_t).sum(dim=1).mean()).item())
                 y_rms = max(float(torch.sqrt((Y * Y).sum(dim=1).mean()).item()), 1e-6)
             if (v_rms / y_rms) < self_stop_tol:
                 settled += 1
@@ -1027,7 +1052,14 @@ class MERIDIAN:
             W_comp = None
 
             if use_global:
-                L = min(64, N)
+                # Scale landmark count by Kish's effective-sample-size design effect mean(w^2)
+                # (since mean(w) == 1) when sample weights are skewed, capped at 256, keeping
+                # uniform sampling over the density-tempered atlas so minor lineages stay covered.
+                if mass_pt_t is not None:
+                    deff = float((mass_pt_t.double().square()).mean().item())
+                    L = min(N, min(256, max(64, int(round(64.0 * max(deff, 1.0))))))
+                else:
+                    L = min(64, N)
                 lm_pts = torch.randperm(
                     N, generator=torch.Generator(device="cpu").manual_seed(self.seed + 23)
                 )[:L].to(dev)
@@ -1057,14 +1089,28 @@ class MERIDIAN:
                     flat = T_mat.reshape(-1)
                     order = torch.argsort(flat)
                     ranks = torch.empty_like(flat)
-                    ranks[order] = torch.linspace(0.0, 1.0, flat.numel(), device=dev, dtype=torch.float32)
-                    B_rk = ranks.view(N, L)
-                    B_raw = torch.sqrt(T_mat + 1e-6)
-                    B_rk = (B_rk - B_rk.mean()) / B_rk.std().clamp_min(1e-6)
-                    B_raw = (B_raw - B_raw.mean()) / B_raw.std().clamp_min(1e-6)
                     hd_w = (1.0 - w_2d) * (1.0 - alpha_pt.unsqueeze(1)) if alpha_pt is not None else high_dim
-                    B_tgt = (1.0 - hd_w) * B_raw + hd_w * B_rk
-                    B_tgt = ((B_tgt - B_tgt.mean()) / B_tgt.std().clamp_min(1e-6)).contiguous()
+                    if mass_pt_t is not None:
+                        wf_row = mass_pt_t / mass_pt_t.sum().clamp_min(1e-12)
+                        wf_flat = wf_row.unsqueeze(1).expand(N, L).reshape(-1)
+                        ws = wf_flat[order].double()
+                        ranks[order] = ((torch.cumsum(ws, dim=0) - 0.5 * ws) / ws.sum().clamp_min(1e-12)).to(flat.dtype)
+                        w2 = (wf_row / float(L)).unsqueeze(1)
+                        def _wz(mat: torch.Tensor) -> torch.Tensor:
+                            mu_m = (w2 * mat).sum()
+                            sd_m = torch.sqrt((w2 * (mat - mu_m).square()).sum() + 1e-12)
+                            return (mat - mu_m) / sd_m
+                        B_rk = _wz(ranks.view(N, L))
+                        B_raw = _wz(torch.sqrt(T_mat + 1e-6))
+                        B_tgt = _wz((1.0 - hd_w) * B_raw + hd_w * B_rk).contiguous()
+                    else:
+                        ranks[order] = torch.linspace(0.0, 1.0, flat.numel(), device=dev, dtype=torch.float32)
+                        B_rk = ranks.view(N, L)
+                        B_raw = torch.sqrt(T_mat + 1e-6)
+                        B_rk = (B_rk - B_rk.mean()) / B_rk.std().clamp_min(1e-6)
+                        B_raw = (B_raw - B_raw.mean()) / B_raw.std().clamp_min(1e-6)
+                        B_tgt = (1.0 - hd_w) * B_raw + hd_w * B_rk
+                        B_tgt = ((B_tgt - B_tgt.mean()) / B_tgt.std().clamp_min(1e-6)).contiguous()
                 else:
                     # Disconnected precomputed graph: rank & standardize strictly over reachable finite pairs
                     B_mask = fin_T
@@ -1119,7 +1165,7 @@ class MERIDIAN:
                 early_exag=float(self.early_exag), gamma_macro=float(self.gamma_macro),
                 grid_size=int(self.grid_size), core=bool(self.core), seed=int(self.seed),
                 warm_start=False, self_stop_tol=5e-4,
-                mass_pt=mass_pt_t, B_mask=B_mask,
+                mass_pt=mass_pt_t, B_mask=B_mask, cap_weight=high_dim,
             )
 
             # 7. Unified per-chart local intrinsic-dimension overlapping Morton chart polish

@@ -307,6 +307,8 @@ def calibrate_local_affinities(
     valid: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute per-point (rho_i, sigma_i, p_ij) via vectorized binary search."""
+    if not knn_dists.is_floating_point():
+        knn_dists = knn_dists.float()
     N, k = knn_dists.shape
     dev = knn_dists.device
     if valid is None:
@@ -450,6 +452,8 @@ def calibrate_hybrid_affinities(
 
     Returns (edge_src, edge_dst, edge_w, sigma_local).
     """
+    if not knn_dists.is_floating_point():
+        knn_dists = knn_dists.float()
     N, k_all = knn_dists.shape
     dev = knn_dists.device
     if k_all == 0:
@@ -696,6 +700,236 @@ def robust_quantile_bounds(Y: torch.Tensor, q: float = 0.001) -> tuple[torch.Ten
     return lo, hi
 
 
+def _binomial_smooth_2d(grid: torch.Tensor) -> torch.Tensor:
+    """Self-adjoint separable [1/4, 1/2, 1/4] binomial smoother with zero exterior padding."""
+    px = torch.nn.functional.pad(grid, (1, 1, 0, 0), mode="constant", value=0.0)
+    sx = 0.5 * grid + 0.25 * (px[:, :-2] + px[:, 2:])
+    py = torch.nn.functional.pad(sx, (0, 0, 1, 1), mode="constant", value=0.0)
+    return 0.5 * sx + 0.25 * (py[:-2, :] + py[2:, :])
+
+
+def _density_cap_field_2d(
+    rho: torch.Tensor,
+    m_max_override: torch.Tensor | float | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Shared C^1-smooth compactly supported excess-density pressure gradient on a 2D CIC grid.
+
+    Computes the reference density cap m_max = 2 * m_tot / A_ell directly from the deposited
+    in-box mass grid rho in cell units (so h^2 cancels and outliers outside the quantile box
+    cannot inflate the covariance or distort the threshold). A_ell = 4 pi sqrt(det Cov) is the
+    equivalent uniform-ellipse area and 2 is the 2D Gaussian peak-to-mean density ratio.
+    Returns (dpx, dpy, pressure, m_max), where dpx/dpy are un-halved central differences
+    (p[i+1] - p[i-1]) and pressure = u^2 / (1 + u) with u = max(0, log(B(rho) / m_max)).
+    Strictly zero wherever B(rho) <= m_max or on collinear layouts (det <= 1e-12 * trace^2).
+    Sync-free on CUDA for CUDAGraph capture.
+    """
+    gc = int(rho.shape[0])
+    if m_max_override is None:
+        m_tot_raw = rho.sum()
+        m_tot = m_tot_raw.clamp_min(1e-12)
+        p_grid = rho / m_tot
+        idx = torch.arange(gc, device=rho.device, dtype=rho.dtype)
+        rx = p_grid.sum(dim=1)
+        ry = p_grid.sum(dim=0)
+        mx = (rx * idx).sum()
+        my = (ry * idx).sum()
+        dx = idx - mx
+        dy = idx - my
+        c00 = (rx * dx.square()).sum()
+        c11 = (ry * dy.square()).sum()
+        c01 = (p_grid * dx.unsqueeze(1) * dy.unsqueeze(0)).sum()
+        tr = c00 + c11
+        det = (c00 * c11 - c01 * c01).clamp_min(0.0)
+        a_ell_cells = (4.0 * math.pi) * torch.sqrt(det + 1e-12)
+        m_max = (2.0 * m_tot / a_ell_cells.clamp_min(1e-6)).clamp_min(1e-6)
+        active = ((m_tot_raw > 0.0) & (det > 1e-12 * tr.square())).to(rho.dtype)
+    else:
+        m_max = m_max_override if isinstance(m_max_override, torch.Tensor) else rho.new_full((), float(m_max_override))
+        active = (m_max > 0.0).to(rho.dtype)
+
+    rho_s = _binomial_smooth_2d(rho)
+    u_ex = torch.clamp(torch.log((rho_s / m_max.clamp_min(1e-12)).clamp_min(1e-12)), min=0.0)
+    pressure = ((u_ex * u_ex) / (1.0 + u_ex)) * active
+    ps = _binomial_smooth_2d(pressure)
+    pq = torch.nn.functional.pad(ps, (1, 1, 1, 1), mode="constant", value=0.0)
+    dpx = pq[2:, 1:-1] - pq[:-2, 1:-1]
+    dpy = pq[1:-1, 2:] - pq[1:-1, :-2]
+    return dpx, dpy, pressure, m_max * active
+
+
+@torch.no_grad()
+def density_cap_step_2d(
+    Y: torch.Tensor,
+    mass_pt: torch.Tensor | None,
+    box_cache: dict,
+    cap_weight: float,
+    *,
+    reuse_rho: bool = False,
+) -> None:
+    """In-place overdamped proximal step for the compactly supported 2D excess-density cap.
+
+    Applies forward-backward splitting outside Jacobs adaptive gains: takes a single step
+    (-0.5 * h_c * cap_weight * grad_cell p) down the C^1-smooth pressure field computed by
+    _density_cap_field_2d (shared verbatim with megascale.stream_density_cap_2d). Log-linearly blends the
+    two power-of-2 strides bracketing G / sqrt(2 N) (coarse floor 8) for continuity in N,
+    prolongating back with align_corners=False to match avg_pool2d pixel-center registration exactly. Zero force
+    wherever smoothed density B(rho) <= 2 * rho_ell (for example across empty voids).
+    When reuse_rho is True on CUDA, reuses box_cache['_rho_pad'] deposited at the start
+    of the epoch by fft_cauchy_repulsion_2d (one sub-step before the Jacobs update) rather
+    than re-depositing at post-step Y; CPU always re-deposits.
+    Sync-free on CUDA for CUDAGraph capture.
+    """
+    n_pts = int(Y.shape[0])
+    if cap_weight <= 0.0 or Y.ndim != 2 or Y.shape[1] != 2 or n_pts < 16 or "origin" not in box_cache:
+        return
+    dev = Y.device
+    G = int(box_cache["G"])
+    origin = box_cache["origin"]
+    h = box_cache["h"]
+    inv_h = box_cache["inv_h"]
+    Y_c = Y.contiguous()
+
+    use_cuda_cic = False
+    if dev.type == "cuda" and Y.dtype == torch.float32:
+        from ._opt_cuda import cic_gather_2d_cuda, cic_scatter_2d_cuda, density_cap_apply_2d_cuda
+        rho_pad = box_cache.get("_rho_pad") if reuse_rho else None
+        if (
+            rho_pad is not None
+            and rho_pad.ndim == 2
+            and rho_pad.device == dev
+            and rho_pad.is_contiguous()
+            and rho_pad.shape[0] >= G
+            and rho_pad.shape[1] >= G
+        ):
+            rho_src = rho_pad
+            use_cuda_cic = True
+        else:
+            rho = box_cache.get("_cap_rho")
+            if rho is None or rho.shape != (G, G) or rho.device != dev or not rho.is_contiguous():
+                rho = torch.empty((G, G), device=dev, dtype=torch.float32)
+                box_cache["_cap_rho"] = rho
+            rho.zero_()
+            use_cuda_cic = bool(cic_scatter_2d_cuda(Y_c, origin, inv_h, mass_pt, rho, G, m2_out=None))
+            rho_src = rho
+        if use_cuda_cic and isinstance(origin, torch.Tensor) and isinstance(inv_h, torch.Tensor) and isinstance(h, torch.Tensor):
+            s_max = 1
+            while (G % (s_max * 2) == 0) and (G // (s_max * 2) >= 8):
+                s_max *= 2
+            s_star = max(1.0, min(float(s_max), float(G) / math.sqrt(2.0 * float(n_pts))))
+            s_lo = 1
+            while (s_lo * 2 <= s_max) and (float(s_lo * 2) <= s_star):
+                s_lo *= 2
+            s_hi = min(s_lo * 2, s_max)
+            blend = math.log2(s_star / float(s_lo)) if s_hi > s_lo else 0.0
+            wl = (1.0 - blend) * float(s_lo)
+            wh = blend * float(s_hi) if blend > 0.0 else 0.0
+            if density_cap_apply_2d_cuda(
+                Y_c, rho_src, origin, inv_h, h, box_cache, G, s_lo, s_hi, wl, wh, -0.25 * float(cap_weight)
+            ):
+                if Y_c.data_ptr() != Y.data_ptr():
+                    Y.copy_(Y_c)
+                return
+        rho = rho_src[:G, :G].contiguous() if use_cuda_cic else None
+    if not use_cuda_cic:
+        if dev.type == "cpu" and Y.dtype == torch.float32:
+            from ._cpu import Mesh, _compute, _field_at_points
+            mesh = Mesh(Y_c, origin, float(inv_h), G, mass_pt, drop_outside=True)
+            rho = mesh.grid[:G, :G]
+        else:
+            top = float(G) - 1.0001
+            inv_hf = float(inv_h) if not isinstance(inv_h, torch.Tensor) else inv_h
+            ur = (Y_c[:, 0] - origin[0]) * inv_hf
+            vr = (Y_c[:, 1] - origin[1]) * inv_hf
+            ok = (ur >= 0.0) & (ur <= top) & (vr >= 0.0) & (vr <= top)
+            u = torch.clamp(ur, 0.0, top); v = torch.clamp(vr, 0.0, top)
+            ix = u.long(); iy = v.long()
+            fx = u - ix.to(Y.dtype); fy = v - iy.to(Y.dtype)
+            m_in = (mass_pt * ok.to(Y.dtype)) if mass_pt is not None else ok.to(Y.dtype)
+            rf = torch.zeros(G * G, device=dev, dtype=Y.dtype)
+            r0 = ix * G + iy; r1 = r0 + G
+            rf.scatter_add_(0, r0, (1.0 - fx) * (1.0 - fy) * m_in)
+            rf.scatter_add_(0, r0 + 1, (1.0 - fx) * fy * m_in)
+            rf.scatter_add_(0, r1, fx * (1.0 - fy) * m_in)
+            rf.scatter_add_(0, r1 + 1, fx * fy * m_in)
+            rho = rf.view(G, G)
+
+    def _level_field(s: int) -> tuple[torch.Tensor, torch.Tensor]:
+        if s > 1:
+            rc = torch.nn.functional.avg_pool2d(rho.unsqueeze(0).unsqueeze(0), s, s)[0, 0] * float(s * s)
+        else:
+            rc = rho
+        dx_c, dy_c, _, _ = _density_cap_field_2d(rc)
+        if s > 1:
+            # align_corners=False matches avg_pool2d cell center j * s + (s - 1) / 2 exactly.
+            dp = torch.nn.functional.interpolate(
+                torch.stack([dx_c, dy_c], dim=0).unsqueeze(0),
+                size=(G, G), mode="bilinear", align_corners=False,
+            )[0]
+            return dp[0], dp[1]
+        return dx_c, dy_c
+
+    # Continuous octave (mipmap) coarsening: target stride s_star = clip(G / sqrt(2 N), 1, s_max),
+    # log-linearly blended across its two bracketing power-of-2 divisors so the step is continuous
+    # in N with zero jump across grid-doubling thresholds (depends only on static G and N).
+    s_max = 1
+    while (G % (s_max * 2) == 0) and (G // (s_max * 2) >= 8):
+        s_max *= 2
+    s_star = max(1.0, min(float(s_max), float(G) / math.sqrt(2.0 * float(n_pts))))
+    s_lo = 1
+    while (s_lo * 2 <= s_max) and (float(s_lo * 2) <= s_star):
+        s_lo *= 2
+    s_hi = min(s_lo * 2, s_max)
+    blend = math.log2(s_star / float(s_lo)) if s_hi > s_lo else 0.0
+
+    dpx_l, dpy_l = _level_field(s_lo)
+    if blend > 0.0:
+        dpx_h, dpy_h = _level_field(s_hi)
+        wl = (1.0 - blend) * float(s_lo)
+        wh = blend * float(s_hi)
+        dpx = (wl * dpx_l + wh * dpx_h).contiguous()
+        dpy = (wl * dpy_l + wh * dpy_h).contiguous()
+    else:
+        sl_f = float(s_lo)
+        dpx = (sl_f * dpx_l if s_lo > 1 else dpx_l).contiguous()
+        dpy = (sl_f * dpy_l if s_lo > 1 else dpy_l).contiguous()
+
+    # -0.25 = -0.5 (half-cell step factor) * 0.5 (central difference 1/2); stride factor folded into dpx/dpy.
+    if use_cuda_cic:
+        sc_t = (-0.25 * float(cap_weight) * h).reshape(1).contiguous()
+        disp = box_cache.get("_cap_disp")
+        if disp is None or disp.shape != Y.shape or disp.device != dev or not disp.is_contiguous():
+            disp = torch.empty(Y.shape, device=dev, dtype=Y.dtype)
+            box_cache["_cap_disp"] = disp
+        if cic_gather_2d_cuda(Y_c, origin, inv_h, None, dpx, dpy, sc_t, disp, G):
+            Y.add_(disp)
+            return
+    if dev.type == "cpu" and Y.dtype == torch.float32:
+        pts_u = (Y_c.numpy(), origin.contiguous().numpy(), np.float32(inv_h), np.ones(n_pts, dtype=np.float32))
+        disp = torch.from_numpy(_compute(_field_at_points, *pts_u, dpx.numpy(), dpy.numpy(), True))
+        Y.add_(disp, alpha=-0.25 * float(cap_weight) * float(h))
+    else:
+        top = float(G) - 1.0001
+        inv_hf = float(inv_h) if not isinstance(inv_h, torch.Tensor) else inv_h
+        ur = (Y_c[:, 0] - origin[0]) * inv_hf
+        vr = (Y_c[:, 1] - origin[1]) * inv_hf
+        u = torch.clamp(ur, 0.0, top); v = torch.clamp(vr, 0.0, top)
+        ix = u.long(); iy = v.long()
+        fx = u - ix.to(Y.dtype); fy = v - iy.to(Y.dtype)
+        r0 = ix * G + iy; r1 = r0 + G
+        d2_out = ((ur - u).square() + (vr - v).square()) * (h * h)
+        decay = torch.pow(1.0 + d2_out, -1.5)
+        w00 = (1.0 - fx) * (1.0 - fy); w01 = (1.0 - fx) * fy
+        w10 = fx * (1.0 - fy); w11 = fx * fy
+        dpx_f = dpx.reshape(-1); dpy_f = dpy.reshape(-1)
+        gx = (w00 * dpx_f[r0] + w01 * dpx_f[r0 + 1] + w10 * dpx_f[r1] + w11 * dpx_f[r1 + 1]) * decay
+        gy = (w00 * dpy_f[r0] + w01 * dpy_f[r0 + 1] + w10 * dpy_f[r1] + w11 * dpy_f[r1 + 1]) * decay
+        sc = -0.25 * float(cap_weight) * h
+        Y[:, 0].add_(gx * sc)
+        Y[:, 1].add_(gy * sc)
+
+
+# Note: on CUDA with box_cache supplied, fft_cauchy_repulsion_2d returns cached gradient/z_t buffers
+# overwritten on the next call using the same box_cache.
 def fft_cauchy_repulsion_2d(
     Y: torch.Tensor,
     grid_size: int = 256,
@@ -771,7 +1005,7 @@ def fft_cauchy_repulsion_2d(
                 h = box_cache["h"]
                 inv_h = box_cache["inv_h"]
 
-            from ._opt_cuda import cic_scatter_2d_cuda, cic_gather_2d_cuda
+            from ._opt_cuda import cic_scatter_2d_cuda, cic_gather_2d_cuda, cic_gather_2d_z_cuda, rfft_spec_2d_cuda
             rkey = (G2, str(dev))
             cache = getattr(_RHO_TLS_2D, "buf", None)
             if cache is None:
@@ -783,13 +1017,18 @@ def fft_cauchy_repulsion_2d(
                 cache[rkey] = rho_pad
             rho_pad.zero_()
             Y_c = Y.contiguous()
-            m2_buf = box_cache.get("_m2_buf") if box_cache is not None else None
-            if m2_buf is None or m2_buf.device != dev:
-                m2_buf = torch.empty(1, device=dev, dtype=torch.float32)
+            fft_state = box_cache.get("_fft_state") if box_cache is not None else None
+            if fft_state is None or fft_state.device != dev:
+                fft_state = torch.empty(2, device=dev, dtype=torch.float64)
                 if box_cache is not None:
-                    box_cache["_m2_buf"] = m2_buf
-            m2_buf.zero_()
+                    box_cache["_fft_state"] = fft_state
+                    box_cache["_z_raw_buf"] = fft_state[:1]
+                    box_cache["_m2_buf"] = fft_state[1:2].view(torch.float32)[:1]
+            fft_state.zero_()
+            m2_buf = box_cache["_m2_buf"] if box_cache is not None else fft_state[1:2].view(torch.float32)[:1]
             used_fused = cic_scatter_2d_cuda(Y_c, origin, inv_h, mass_pt, rho_pad, G, m2_out=m2_buf)
+            if used_fused and box_cache is not None:
+                box_cache["_rho_pad"] = rho_pad
             if not used_fused:
                 top = G - 1.0001
                 u_raw = (Y[:, 0] - origin[0]) * inv_h
@@ -806,7 +1045,8 @@ def fft_cauchy_repulsion_2d(
                 grid_flat.scatter_add_(0, idx01, w01 * m_in); grid_flat.scatter_add_(0, idx11, w11 * m_in)
                 rho_pad[:G, :G] = grid_flat.view(G, G)
                 m2_buf = (m_in * m_in).sum()
-            rho_fft = torch.fft.rfft2(rho_pad)
+            # Batched 1xG2xG2 rfft2 returns row-major contiguous (G+1, 1) so rfft_spec_2d coalesces all 6 arrays.
+            rho_fft = torch.fft.rfft2(rho_pad.unsqueeze(0))[0]
             ker_key = (G, bool(core))
             ker_fft = None if (h_changed or box_cache is None or box_cache.get("_ker_key") != ker_key) else box_cache.get("_ker_fft")
             if ker_fft is None:
@@ -834,18 +1074,60 @@ def fft_cauchy_repulsion_2d(
                     box_cache["_ker_key"] = ker_key
             else:
                 s_cic = box_cache["_s_cic"]
-            pw = (rho_fft.real.square() + rho_fft.imag.square()) * ker_fft[0].real
-            z_raw = (2.0 * pw.sum() - pw[:, 0].sum() - pw[:, G].sum()) / float(G2 * G2)
-            # Subtract exact expected 2D CIC diagonal self-energy (critical for weighted HT atlases)
-            z_t = (z_raw - s_cic * m2_buf.reshape(())).clamp_min(1e-12)
-            F_grid = torch.fft.irfft2(rho_fft.unsqueeze(0) * ker_fft[1:], s=(G2, G2))[:, :G, :G].contiguous()
-            scale_t = (-4.0 * beta_rep) / z_t
-            if not isinstance(scale_t, torch.Tensor):
-                scale_t = torch.tensor(scale_t, device=dev, dtype=torch.float32)
-            if used_fused:
-                grad_rep = torch.empty_like(Y_c)
-                cic_gather_2d_cuda(Y_c, origin, inv_h, mass_pt, F_grid[0].contiguous(), F_grid[1].contiguous(), scale_t, grad_rep, G)
-                return grad_rep, z_t
+            spec_out = box_cache.get("_spec_out") if box_cache is not None else None
+            z_raw_buf = box_cache.get("_z_raw_buf") if box_cache is not None else None
+            if used_fused and box_cache is not None:
+                sw = int(rho_fft.shape[1])
+                if spec_out is None or spec_out.shape != (2, G2, sw) or spec_out.device != dev:
+                    spec_out = torch.empty((2, G2, sw), device=dev, dtype=rho_fft.dtype)
+                    box_cache["_spec_out"] = spec_out
+                if z_raw_buf is None or z_raw_buf.device != dev:
+                    z_raw_buf = torch.zeros(1, device=dev, dtype=torch.float64)
+                    box_cache["_z_raw_buf"] = z_raw_buf
+            if used_fused and spec_out is not None and isinstance(s_cic, torch.Tensor) and rfft_spec_2d_cuda(rho_fft, ker_fft, spec_out, z_raw_buf, clear_z=False):
+                F_full = torch.fft.irfft2(spec_out, s=(G2, G2)).contiguous()
+                z_t_buf = box_cache.get("_z_t_buf")
+                if z_t_buf is None or z_t_buf.device != dev:
+                    z_t_buf = torch.empty((), device=dev, dtype=torch.float32)
+                    box_cache["_z_t_buf"] = z_t_buf
+                grad_rep = box_cache.get("_grad_rep")
+                if grad_rep is None or grad_rep.shape != Y_c.shape or grad_rep.device != dev or not grad_rep.is_contiguous():
+                    grad_rep = torch.empty(Y_c.shape, device=dev, dtype=torch.float32)
+                    box_cache["_grad_rep"] = grad_rep
+                if cic_gather_2d_z_cuda(
+                    Y_c, origin, inv_h, mass_pt, F_full[0], F_full[1],
+                    z_raw_buf, m2_buf, s_cic, z_t_buf, grad_rep, G,
+                    1.0 / float(G2 * G2), -4.0 * float(beta_rep),
+                ):
+                    return grad_rep, z_t_buf
+                z_raw = z_raw_buf[0].to(torch.float32) * (1.0 / float(G2 * G2))
+                z_t = (z_raw - s_cic * m2_buf.reshape(())).clamp_min(1e-12)
+                scale_t = ((-4.0 * beta_rep) / z_t).reshape(1)
+                F_grid = F_full[:, :G, :G].contiguous()
+                if cic_gather_2d_cuda(Y_c, origin, inv_h, mass_pt, F_grid[0], F_grid[1], scale_t, grad_rep, G):
+                    return grad_rep, z_t
+                # Both CUDA gather kernels returned False: compute PyTorch CIC indices before falling through.
+                top = G - 1.0001
+                u_raw = (Y[:, 0] - origin[0]) * inv_h
+                v_raw = (Y[:, 1] - origin[1]) * inv_h
+                u = torch.clamp(u_raw, 0.0, top)
+                v = torch.clamp(v_raw, 0.0, top)
+                ix = u.long(); iy = v.long(); fx = u - ix.float(); fy = v - iy.float()
+                w00 = (1.0 - fx) * (1.0 - fy); w10 = fx * (1.0 - fy); w01 = (1.0 - fx) * fy; w11 = fx * fy
+                idx00 = ix * G + iy; idx10 = (ix + 1) * G + iy; idx01 = ix * G + (iy + 1); idx11 = (ix + 1) * G + (iy + 1)
+            else:
+                pw = (rho_fft.real.square() + rho_fft.imag.square()) * ker_fft[0].real
+                z_raw = (2.0 * pw.sum() - pw[:, 0].sum() - pw[:, G].sum()) / float(G2 * G2)
+                # Subtract exact expected 2D CIC diagonal self-energy (critical for weighted HT atlases)
+                z_t = (z_raw - s_cic * m2_buf.reshape(())).clamp_min(1e-12)
+                F_grid = torch.fft.irfft2(rho_fft.unsqueeze(0) * ker_fft[1:], s=(G2, G2))[:, :G, :G].contiguous()
+                scale_t = (-4.0 * beta_rep) / z_t
+                if not isinstance(scale_t, torch.Tensor):
+                    scale_t = torch.tensor(scale_t, device=dev, dtype=torch.float32)
+                if used_fused:
+                    grad_rep = torch.empty_like(Y_c)
+                    cic_gather_2d_cuda(Y_c, origin, inv_h, mass_pt, F_grid[0], F_grid[1], scale_t, grad_rep, G)
+                    return grad_rep, z_t
             Fx_flat = F_grid[0].reshape(-1); Fy_flat = F_grid[1].reshape(-1)
             fx_i = w00 * Fx_flat[idx00] + w10 * Fx_flat[idx10] + w01 * Fx_flat[idx01] + w11 * Fx_flat[idx11]
             fy_i = w00 * Fy_flat[idx00] + w10 * Fy_flat[idx10] + w01 * Fy_flat[idx01] + w11 * Fy_flat[idx11]

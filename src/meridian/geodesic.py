@@ -129,7 +129,15 @@ def compute_developable_macro_metric(
     k_eff = np.where(c2_sum > 0.0, (deg_patch * deg_patch) / np.maximum(c2_sum, 1.0), 1.0)
     patch_floor = np.where(deg_patch > 0.0, np.minimum(deg_patch / (k_eff * k_eff), deg_patch), 0.0)
     min_req = np.maximum(MIN_MUTUAL, np.ceil(np.minimum(patch_floor[:, None], patch_floor[None, :])).astype(np.int64))
-    u_e, v_e = np.where((counts >= min_req) & (np.arange(M)[:, None] < np.arange(M)[None, :]))
+    # Keep edges above the inverse-Simpson floor (core_adj), plus weaker mutual corner edges
+    # supported by at least one common core-adjacent patch (a 2-simplex triangle); cross-layer
+    # noise bridges lack a shared core neighbor and remain pruned.
+    core_adj = counts >= min_req
+    np.fill_diagonal(core_adj, False)
+    # float32 uses BLAS SGEMM and is exact for integer binary dot products up to 2^24 (M << 2^24).
+    ci = core_adj.astype(np.float32)
+    keep_adj = core_adj | ((counts >= MIN_MUTUAL) & ((ci @ ci) > 0.5))
+    u_e, v_e = np.where(keep_adj & (np.arange(M)[:, None] < np.arange(M)[None, :]))
     if len(u_e) == 0:
         return torch.as_tensor(D_amb, device=dev, dtype=dtype), 0.0, {"alpha_geo": 0.0, "components": []}
 
@@ -142,6 +150,8 @@ def compute_developable_macro_metric(
 
     D_out = D_amb.copy()
     alpha_patch = np.zeros(M, dtype=np.float64)
+    anchor = C.copy()
+    rad2 = np.zeros(M, dtype=np.float64)
     comp_diags: list[dict] = []
     full_smacof_Z: np.ndarray | None = None
 
@@ -203,6 +213,10 @@ def compute_developable_macro_metric(
         alpha_patch[ii] = a
         if a > 0.0:
             D_out[np.ix_(ii, ii)] = (1.0 - a) * D_sub + a * Dz
+            mu_c = (m_sub[:, None] * C[ii]).sum(axis=0, keepdims=True) / m_sub.sum()
+            z_mu = (m_sub[:, None] * Z).sum(axis=0, keepdims=True) / m_sub.sum()
+            anchor[ii] = (1.0 - a) * C[ii] + a * mu_c
+            rad2[ii] = (a * a) * np.sum((Z - z_mu) ** 2, axis=1)
             if len(ii) == M:
                 z_full = np.empty((M, 2), dtype=np.float64)
                 z_full[ii] = Z
@@ -218,6 +232,13 @@ def compute_developable_macro_metric(
             "alpha": round(a, 4),
         })
 
+    # Orientation-averaged cross-component metric: once a developable sheet unrolls from
+    # its coiled 3D embedding into chart Z, averaging ||d + R_1 z_i - R_2 z_j||^2 over
+    # orientations gives d^2 + ||z_i||^2 + ||z_j||^2 (removes coiled-3D torque; exact D_amb at a=0).
+    if n_comp > 1 and float(alpha_patch.max()) > 0.0:
+        D_anc = _pairdist(anchor)
+        cross = labels[:, None] != labels[None, :]
+        D_out[cross] = np.sqrt(D_anc[cross] ** 2 + (rad2[:, None] + rad2[None, :])[cross])
     alpha_eff = float((alpha_patch * m).sum() / max(m.sum(), 1e-12))
     diag = {
         "alpha_geo": round(alpha_eff, 4),

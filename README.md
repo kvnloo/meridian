@@ -1,4 +1,4 @@
-# MERIDIAN (meridian-embed 0.9.0)
+# MERIDIAN (meridian-embed 0.10.0)
 
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/meridian/blob/main/paper/MERIDIAN.pdf)
 
@@ -9,12 +9,20 @@ https://github.com/user-attachments/assets/e0ce1ad6-e28f-4232-8fa7-b83f8a99a421
 
 MERIDIAN embeds high-dimensional tabular, single-cell, genomic, and metric-graph data into 2D, 3D, or arbitrary d-dimensional maps with one default call (`MERIDIAN().fit_transform(X)`). It supports streaming dense and sparse CSR datasets, compiled multi-core CPU kernels, and zero-drift inductive `transform()` with calibrated out-of-distribution (OOD) diagnostics.
 
-> **Scope and constants:** MERIDIAN uses zero dataset-specific tuning knobs, not zero constants. Fixed dimensionless constants are listed in [`docs/design-constants.md`](docs/design-constants.md). Above `atlas_size` (default 200,000), it switches from all-row optimization to streaming landmark-atlas projection followed by all-row 512-point local chart refinement.
+> **Scope and constants:** MERIDIAN uses zero dataset-specific tuning knobs, not zero constants. Fixed dimensionless constants are listed in [`docs/design-constants.md`](docs/design-constants.md). Above `atlas_size` (default 200,000), it switches from all-row optimization to streaming landmark-atlas projection, compactly supported 2D excess-density relaxation, and all-row 512-point local chart refinement.
 
 ![MERIDIAN 0.9.0 benchmark summary](docs/meridian-v090-benchmarks.png)
-*In panel D, the grey line is a pre-release build before anchoring the CUDA-graph memory pool, not 0.8.0 (whose reserved memory stays flat).*
+*Measured on MERIDIAN 0.9.0 vs 0.8.0 (not yet re-run for 0.10.0; see the 0.10.0 vs 0.9.2 table below for 0.10.0 timings and accuracy). In panel D, the grey line is a pre-release build before anchoring the CUDA-graph memory pool, not 0.8.0 (whose reserved memory stays flat).*
 
 ---
+
+## Highlights in 0.10.0
+
+- **Self-stopping 2D density cap:** Phase-B forward-backward proximal splitting with continuous octave (mipmap) blending and tethered post-projection relaxation (tether radius equal to the k-neighbor 2D atlas disk) unpack dense projection pileups while leaving empty voids untouched and keeping online `transform()` zero-drift in O(1) time per cell.
+- **Mass-weighted global correlation on CPU and GPU:** Weighted global-correlation ranks and moments, Kish-scaled landmark counts (64–256 sampled uniformly over the density-tempered atlas), and compiled row-weight support on both CUDA and Numba CPU paths.
+- **Triangle-supported geodesic unrolling:** Retains 2-simplex-supported Voronoi corner links while dropping unsupported cross-layer noise bridges, and removes coiled-3D torque between disconnected developable sheets (92/102 on the extended unrolling battery, 0/24 control false triggers, all three `two_rolls+blobs` seeds at or above 0.991).
+- **Fused 2D CUDA kernels and faster warm direct fits:** Merged 2-octave density-cap kernels (with zero-excess early exit and `rho_pad` reuse), fused spectral multiplication and Parseval-scaled gather, batched row-major `rfft2`, float32 BLAS geodesic triangle check, and in-place gradient buffers keep 0.10.0 no slower than 0.9.2 on any of the 8 standard datasets (faster on 6 beyond run-to-run SD, within SD on Immune and MNIST; 0.000 to 0.038 s faster at identical peak VRAM). On CUDA, Phase B reuses the repulsion mesh density from the start of the epoch (one sub-step before the Jacobs update); CPU re-deposits.
+- **Masked integer distance guard and net-displacement stopping:** Integer `knn_dists` with masks now cast cleanly to float32, and Phase-B self-stopping tracks net 1-epoch displacement while the 2D density cap is active. See [`CHANGELOG.md`](CHANGELOG.md) for full details.
 
 ## Highlights in 0.9.0
 
@@ -27,7 +35,24 @@ MERIDIAN embeds high-dimensional tabular, single-cell, genomic, and metric-graph
 
 ---
 
-## 71-Dataset Benchmark (15 Methods, NVIDIA H200)
+## Direct-Path Benchmark: 0.10.0 vs 0.9.2 (NVIDIA H100, 3 Warm Repeats)
+
+Measured on 0.10.0 vs 0.9.2 with default `MERIDIAN(device="cuda", seed=42)` in one session via two persistent workers running strictly interleaved repeats (1 untimed warmup plus 3 timed repeats per dataset). Mean ± SD across 3 repeats; peak allocated VRAM in MiB is identical on all 8 datasets. Extended unrolling battery (`benchmarks/unroll_battery.py --extended`, seeds 0–2): 92/102 passed, 0/24 control false triggers, `two_rolls+blobs` at or above 0.991 on all three seeds.
+
+| Dataset | 0.9.2 Time (s) | 0.10.0 Time (s) | Delta (s) | Peak VRAM 0.9.2 / 0.10.0 (MiB) | Recall@15 (0.9.2 / 0.10.0) | Purity@15 (0.9.2 / 0.10.0) | Global Sp (0.9.2 / 0.10.0) | Fill 200×200 | Max Bin 200×200 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Fashion-MNIST 70K | 0.992 ± 0.000 | 0.989 ± 0.000 | -0.002 | 2327 / 2327 | 0.3949 / 0.3946 | 0.7860 / 0.7849 | 0.8913 / 0.8914 | 36.4% / 36.7% | 20 / 20 |
+| Heart 60K | 1.000 ± 0.001 | 0.985 ± 0.001 | -0.015 | 2016 / 2016 | 0.3428 / 0.3445 | 0.7422 / 0.7430 | 0.7906 / 0.7893 | 9.6% / 10.7% | 78 / 64 |
+| Hierarchical Tree 30K | 0.527 ± 0.013 | 0.499 ± 0.000 | -0.028 | 1002 / 1002 | 0.1736 / 0.1831 | 1.0000 / 1.0000 | 0.9693 / 0.9704 | 4.1% / 5.7% | 52 / 38 |
+| Hydra 22K | 0.581 ± 0.001 | 0.550 ± 0.001 | -0.032 | 761 / 761 | 0.4086 / 0.4121 | 0.8756 / 0.8755 | 0.9249 / 0.9214 | 5.4% / 6.0% | 41 / 32 |
+| Immune 33K | 0.642 ± 0.004 | 0.641 ± 0.007 | -0.000 | 1118 / 1118 | 0.2830 / 0.2902 | 0.9333 / 0.9319 | 0.9450 / 0.9433 | 5.5% / 6.2% | 61 / 64 |
+| Mammoth | 0.416 ± 0.008 | 0.378 ± 0.003 | -0.038 | 330 / 330 | 0.8031 / 0.8011 | 0.9644 / 0.9643 | 0.9799 / 0.9798 | 10.3% / 10.4% | 12 / 11 |
+| MNIST Digits 70K | 1.006 ± 0.010 | 0.996 ± 0.007 | -0.010 | 2328 / 2328 | 0.3787 / 0.3783 | 0.9542 / 0.9541 | 0.6701 / 0.6698 | 19.1% / 17.6% | 35 / 38 |
+| Swiss Roll 15K | 0.431 ± 0.003 | 0.407 ± 0.005 | -0.024 | 490 / 490 | 0.8686 / 0.8721 | 0.9555 / 0.9576 | 0.3791 / 0.3768 | 20.5% / 20.3% | 8 / 9 |
+
+---
+
+## 71-Dataset Benchmark — Measured on 0.9.0 (15 Methods, NVIDIA H200)
 
 MERIDIAN 0.8.0 and 0.9.0 were evaluated side by side on one NVIDIA H200 GPU across AnchorMap's 71-dataset suite (N = 350 to 100,000, default call `MERIDIAN(device="cuda", seed=0)`). Centroid Spearman is averaged over the exact 55 non-null datasets in AnchorMap's published 15-method pool.
 
@@ -49,9 +74,11 @@ Against the 15-method pool, 0.9.0 ranks first overall and leads AnchorMap 0.2.0 
 
 ![MERIDIAN embedding gallery](docs/meridian-v070-embeddings.png)
 
+*Embedding gallery rendered on MERIDIAN 0.7.0 (not yet re-rendered for 0.10.0).*
+
 ---
 
-## Megascale, Projection, 3D, and OOD Benchmarks (NVIDIA H100)
+## Megascale, Projection, 3D, and OOD Benchmarks — Measured on 0.9.0 (NVIDIA H100)
 
 *Note: the H100 wall times below for Heart 60k, imbalanced 20k, and Mammoth 3D were recorded on the pre-anchor build whose CUDA graph captured only on the first fit; accuracy numbers are same optimization math, only GPU memory pooling differs to the anchored release.*
 
@@ -70,6 +97,14 @@ Against the 15-method pool, 0.9.0 ranks first overall and leads AnchorMap 0.2.0 
 ---
 
 ## Honest Trade-Offs and Limitations
+
+- **Megascale atlas-point collapse (direct vs megascale mismatch):** On the megascale path, projection pulls many cells onto each atlas atom, so structureless Gaussian blobs appear mottled into small sub-clumps and continuous manifolds such as Fashion-MNIST break into small fragments and beads that do **not** represent distinct sub-populations (the same round beads appear across 100M+ cell atlases). Version 0.10.0 substantially lowers peak pileups relative to 0.9.2, but the artifact is older than 0.10.0 and remains visible; fixing collapse at its source in the projection step is the top priority for the next release.
+
+![Direct vs megascale comparison on 0.10.0](docs/meridian-v010-direct-vs-megascale.png)
+
+*Subtitle codes: `f200` = percent of occupied 200×200 bins, `p99` = 99th-percentile occupied bin count, `max` = peak bin count, `T` = trustworthiness@15, `G` = global Spearman (1 px/bin, zero blur, zero subsampling).*
+
+- **What the 2D density cap costs:** Capping density at twice the global mean ellipse density means 2D map density no longer tracks high-dimensional local density. On a 128.9M-cell multi-species atlas (2,000-cell exact float64 full-corpus scan), Spearman correlation between high-dimensional local density and 2,000×2,000 map pixel count drops from 0.125 to −0.007 (within-lineage median 0.190 to 0.076), and `Sp(d15_X, d15_Y)` shifts from −0.019 to −0.127. On a 119.8M-cell mammalian atlas, pixel-count Spearman drops from 0.117 to 0.008 and `Sp(d15_X, d15_Y)` shifts from −0.036 to −0.130. In addition, where thin filaments exceed the cap on dense atlases, most widen into rounded blobs rather than staying thin filaments. On the 8 standard direct-path datasets, global Spearman dips slightly on 6 of 8 (worst −0.0035 on Hydra 22k) while Recall@15 rises on 5 of 8 (worst −0.0020 on Mammoth).
 
 - **Wide and megascale projection overhead:** First-order dual k×k Moving Least Squares adds per-query neighbor gathers and solves during `project_atlas`. On H100, 10M × 50 takes 13.58 s (vs 10.69 s in 0.8.0), 1M × 50 takes 4.73 s (vs 3.98 s; R15 0.0424 vs 0.0575; peak VRAM 6.87 GB vs 6.47 GB), and uniform random sparse CSR 300k × 2,000 takes 58.23 s (vs 12.28 s; 4.16 GB VRAM).
 - **Imbalanced 20k × 32 benchmark:** Atlas global Spearman is slightly lower than 0.8.0 (0.844 vs 0.852 at 2k; 0.846 vs 0.847 at 5k), and direct-fit global Spearman also fell (0.856 vs 0.881). At 5k, rare-niche R15 (0.889 vs 0.864) and area-per-cell CV (0.349 vs 0.365) improved; overall R15 is slightly lower (0.111 vs 0.124 at 2k; 0.135 vs 0.143 at 5k) and 2k area-per-cell CV is higher (0.481 vs 0.403).
