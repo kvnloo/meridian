@@ -1,4 +1,4 @@
-# MERIDIAN (meridian-embed 0.9.0)
+# MERIDIAN (meridian-embed 0.10.0)
 
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/meridian/blob/main/paper/MERIDIAN.pdf)
 
@@ -9,12 +9,19 @@ https://github.com/user-attachments/assets/e0ce1ad6-e28f-4232-8fa7-b83f8a99a421
 
 MERIDIAN embeds high-dimensional tabular, single-cell, genomic, and metric-graph data into 2D, 3D, or arbitrary d-dimensional maps with one default call (`MERIDIAN().fit_transform(X)`). It supports streaming dense and sparse CSR datasets, compiled multi-core CPU kernels, and zero-drift inductive `transform()` with calibrated out-of-distribution (OOD) diagnostics.
 
-> **Scope and constants:** MERIDIAN uses zero dataset-specific tuning knobs, not zero constants. Fixed dimensionless constants are listed in [`docs/design-constants.md`](docs/design-constants.md). Above `atlas_size` (default 200,000), it switches from all-row optimization to streaming landmark-atlas projection followed by all-row 512-point local chart refinement.
+> **Scope and constants:** MERIDIAN uses zero dataset-specific tuning knobs, not zero constants. Fixed dimensionless constants are listed in [`docs/design-constants.md`](docs/design-constants.md). Above `atlas_size` (default 200,000), it switches from all-row optimization to streaming landmark-atlas projection, compactly supported 2D excess-density relaxation, and all-row 512-point local chart refinement.
 
 ![MERIDIAN 0.9.0 benchmark summary](docs/meridian-v090-benchmarks.png)
 *In panel D, the grey line is a pre-release build before anchoring the CUDA-graph memory pool, not 0.8.0 (whose reserved memory stays flat).*
 
 ---
+
+## Highlights in 0.10.0
+
+- **Self-stopping 2D density cap:** Phase-B forward-backward proximal splitting with continuous octave (mipmap) blending and tethered post-projection relaxation (tether radius equal to the k-neighbor 2D atlas disk) unpack dense projection pileups while leaving empty voids untouched and keeping online `transform()` zero-drift in O(1) time per cell.
+- **Mass-weighted global correlation on CPU and GPU:** Weighted global-correlation ranks and moments, Kish-scaled landmark counts (64–256 sampled uniformly over the density-tempered atlas), and compiled row-weight support on both CUDA and Numba CPU paths.
+- **Triangle-supported geodesic unrolling:** Retains 2-simplex-supported Voronoi corner links while dropping unsupported cross-layer noise bridges, and removes coiled-3D torque between disconnected developable sheets (92/102 on the extended unrolling battery, 0/24 control false triggers, all three `two_rolls+blobs` seeds at or above 0.991).
+- **Masked integer distance guard and net-displacement stopping:** Integer `knn_dists` with masks now cast cleanly to float32, and Phase-B self-stopping tracks net 1-epoch displacement while the 2D density cap is active. See [`CHANGELOG.md`](CHANGELOG.md) for full details.
 
 ## Highlights in 0.9.0
 

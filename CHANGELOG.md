@@ -2,6 +2,13 @@
 
 All notable changes to MERIDIAN (`meridian-embed`). Benchmarks for each release are in the [README](README.md).
 
+## 0.10.0 — 2026-12-19
+- Added a compactly supported, C1-smooth 2D excess-density cap (`_density_cap_field_2d` in `primitives.py`, `p = u^2 / (1 + u)` with `u = max(0, log(B(rho) / m_max))` and outlier-immune in-box grid covariance) applied via forward-backward proximal splitting in Phase B with continuous octave (mipmap) blending across power-of-2 grid strides (eliminating the ~15% cluster-radius step across grid-doubling thresholds; +0.8% at N = 8,192 and +0.3% at N = 16,384, below seed spread) and `align_corners=False` pixel-center prolongation.
+- Added self-stopping, semi-implicit tethered 2D excess-density relaxation (`stream_density_cap_2d` in `megascale.py`) before local chart refinement (skipped when `n_polish_epochs=0`), converging to `Y* = Y_0 - sigma^2 * high_dim * grad_y p(Y*)` with tether radius equal to the `k`-neighbor 2D atlas disk, contraction-rate-derived default step cap `max(256, ceil(log(1 / tol_cell) / log1p(alpha)))`, and a GPU-resident fast path with chunked streaming fallback. Online `transform()` remains O(1) per cell with zero reference drift and zero extra stored model bytes.
+- Added optional `w_row` weighting to `lmc_grad_bal_cuda` and Numba `lmc_grad_bal_cpu` (keeping weighted CPU atlases on the compiled O(1)-memory kernel), weighted `B_tgt` ranks/moments for `sample_weights`, and Kish effective-sample-size landmark scaling (64–256, capped at N) with uniform sampling over the density-tempered atlas.
+- Updated `geodesic.py` to retain triangle-supported weak mutual corner edges while dropping unsupported cross-layer bridges, and replaced cross-component ambient distances for developable sheets with the symmetric linear-in-`a` orientation-averaged distance (`unroll_battery --extended`: 92/102, 0/24 control false triggers, `two_rolls+blobs` >= 0.991 across seeds 0–2).
+- Cast non-floating `knn_dists` to float32 in `calibrate_local_affinities` and `calibrate_hybrid_affinities` so masked integer distance inputs do not fail; measured net 1-epoch displacement on Phase-B self-stopping checks when the 2D density cap is active.
+
 ## 0.9.2 — 2026-12-19
 - Replaced linear affinity bisection and `-1e9` sentinel in `primitives.py` with span-normalized log-space bisection, overflow-safe `d2_rel`, and `-inf` masking (scale invariance `<= 7.5e-9` across `1e-30..1e35`).
 - Replaced fixed `0.01 * min(deg_u, deg_v)` geodesic conductance floor in `geodesic.py` with the constant-free inverse-Simpson effective-face floor `deg_u / k_eff_u^2` (`unroll_battery`: `86/102 -> 91/102`, `0` lost).
