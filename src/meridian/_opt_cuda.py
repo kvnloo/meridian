@@ -682,25 +682,25 @@ extern "C" __global__ void rfft_spec_2d(
 ) {
     __shared__ double sz[256];
     const int tid = threadIdx.x;
-    const int idx = blockIdx.x * blockDim.x + tid;
-    const int plane = G2 * W;
+    const long long idx = (long long)blockIdx.x * blockDim.x + tid;
+    const long long plane = (long long)G2 * W;
     double acc = 0.0;
     if (idx < plane) {
-        const int row = idx / W;
-        const int col = idx - row * W;
-        const int r_off = 2 * (row * sr0 + col * sr1);
+        const long long row = idx / W;
+        const long long col = idx - row * W;
+        const long long r_off = 2LL * (row * sr0 + col * sr1);
         const float rr = rho_fft[r_off];
         const float ri = rho_fft[r_off + 1];
         const float k0r = ker_fft[2 * idx];
         const float w_col = (col == 0 || col == W - 1) ? 1.0f : 2.0f;
         acc = (double)(w_col * (rr * rr + ri * ri) * k0r);
 
-        const int o1 = 2 * (plane + idx);
+        const long long o1 = 2LL * (plane + idx);
         const float k1r = ker_fft[o1], k1i = ker_fft[o1 + 1];
         spec_out[2 * idx] = rr * k1r - ri * k1i;
         spec_out[2 * idx + 1] = rr * k1i + ri * k1r;
 
-        const int o2 = 2 * (2 * plane + idx);
+        const long long o2 = 2LL * (2LL * plane + idx);
         const float k2r = ker_fft[o2], k2i = ker_fft[o2 + 1];
         spec_out[o1] = rr * k2r - ri * k2i;
         spec_out[o1 + 1] = rr * k2i + ri * k2r;

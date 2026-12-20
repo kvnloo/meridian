@@ -17,6 +17,7 @@ from __future__ import annotations
 import math
 import pickle
 import threading
+import warnings
 import numpy as np
 import torch
 
@@ -698,10 +699,10 @@ class MERIDIAN:
         if sparse.issparse(X):
             if X.ndim != 2:
                 raise ValueError(f"Expected 2D sparse matrix (N, D), got shape {X.shape}")
+            if X.shape[1] == 0:
+                return self._fit_empty_latent(X.shape[0])
             if X.shape[0] < 4:
                 raise ValueError(f"MERIDIAN requires at least 4 samples, got N={X.shape[0]}")
-            if X.shape[1] < 1:
-                raise ValueError("MERIDIAN requires at least one feature.")
             if X.shape[0] > self.atlas_size:
                 from .megascale import fit_meridian_megascale
                 return fit_meridian_megascale(self, X, atlas_size=self.atlas_size)
@@ -710,14 +711,34 @@ class MERIDIAN:
         X_arr = np.asarray(X)
         if X_arr.ndim != 2:
             raise ValueError(f"Expected 2D array (N, D), got shape {X_arr.shape}")
+        if X_arr.shape[1] == 0:
+            return self._fit_empty_latent(X_arr.shape[0])
         if X_arr.shape[0] < 4:
             raise ValueError(f"MERIDIAN requires at least 4 samples, got N={X_arr.shape[0]}")
-        if X_arr.shape[1] < 1:
-            raise ValueError("MERIDIAN requires at least one feature.")
         if X_arr.shape[0] > self.atlas_size:
             from .megascale import fit_meridian_megascale
             return fit_meridian_megascale(self, X_arr, atlas_size=self.atlas_size)
         return self._fit_reference(X_arr, atlas=False)
+
+    def _fit_empty_latent(self, n_samples: int) -> "MERIDIAN":
+        warnings.warn(
+            f"MERIDIAN received an empty ({n_samples}, 0) input latent (zero features); "
+            "returning an empty (N, 0) embedding with has_latent_structure_=False and no invented layout.",
+            UserWarning,
+            stacklevel=3,
+        )
+        n = int(n_samples)
+        self.has_latent_structure_ = False
+        self.embedding_ = np.empty((n, 0), dtype=np.float32)
+        self.intrinsic_dim_ = 0.0
+        self.alpha_geo_ = 0.0
+        self.geodesic_diag_ = {"alpha_geo": 0.0, "components": []}
+        self._is_atlas = False
+        self._X_ref = torch.empty((n, 0), dtype=torch.float32)
+        self._Y_ref = torch.empty((n, 0), dtype=torch.float32)
+        self._n_ref = n
+        self._dev_cache = None
+        return self
 
     def _fit_reference(
         self,
@@ -732,6 +753,7 @@ class MERIDIAN:
         from scipy import sparse
 
         self._is_atlas = atlas
+        self.has_latent_structure_ = True
         out_dim = int(getattr(self, "n_components", 2))
         metric = getattr(self, "metric", "euclidean")
         dev = get_device(self.device_str)
@@ -773,6 +795,7 @@ class MERIDIAN:
             self.intrinsic_dim_ = float(d_lb)
             self._w_iso = float(w_2d)
 
+            d_z0 = None
             alpha_pt = None
             alpha_geo = 0.0
             geo_diag = {"alpha_geo": 0.0, "components": []}
@@ -917,12 +940,24 @@ class MERIDIAN:
             self._macro_assign_ref = macro_assign.detach().cpu()
 
             # 3. Single-pass developable-sheet Gauss metric (with exact algebraic short-circuit)
+            d_z0 = None
             alpha_pt = None
             if self.use_geodesic and out_dim == 2:
                 D_macro, alpha_geo, geo_diag = compute_developable_macro_metric(
-                    macro_centroids, macro_assign, knn_idx_loc, lm_mass, X=X_t
+                    macro_centroids, macro_assign, knn_idx_loc, lm_mass, X=X_t, mass_pt=mass_pt_t
                 )
+                sp_c = geo_diag.pop("_split_centroids", None)
+                sp_a = geo_diag.pop("_split_assign", None)
+                d_z0 = geo_diag.pop("_D_z0", None)
                 if alpha_geo > 0.0:
+                    if sp_c is not None and sp_a is not None:
+                        macro_centroids = sp_c
+                        macro_assign = sp_a
+                        M_macro = int(macro_centroids.shape[0])
+                        lm_idx, B_vals, lm_mass = build_soft_barycenter_weights(
+                            X_t, macro_centroids, k_soft=4, mass_pt=mass_pt_t,
+                        )
+                        self._macro_assign_ref = macro_assign.detach().cpu()
                     alpha_pt = (B_vals * geo_diag["alpha_patch"].to(dev)[lm_idx]).sum(dim=1)
             else:
                 with torch.no_grad():
@@ -948,7 +983,8 @@ class MERIDIAN:
         R0_init = float(self.init_radius)
         comp = float(getattr(self, "compression", 0.0))
         D_init = torch.where(finite_macro, D_macro, torch.full_like(D_macro, med_d_macro))
-        D_scaffold = D_init.clamp_min(0.0).pow(1.0 - comp) if comp > 0.0 else D_init
+        D_sc_base = d_z0 if (d_z0 is not None and comp == 0.0) else D_init
+        D_scaffold = D_sc_base.clamp_min(0.0).pow(1.0 - comp) if comp > 0.0 else D_sc_base
         if out_dim == 2:
             Z0 = burer_monteiro_init(
                 D_scaffold, masses=lm_mass, init=self.init, seed=self.seed,
@@ -956,7 +992,7 @@ class MERIDIAN:
             )
             # When geodesic.py replaced ambient distances with non-Euclidean geodesic distances
             # (alpha_geo > 0), classical MDS on D^2 can fold a sheet in the presence of far blobs;
-            # 40 mass-weighted SMACOF steps on D_scaffold (M <= 384, ~2 ms) yield a metric-faithful start.
+            # 40 mass-weighted SMACOF steps on D_scaffold (small macro graph, ~2 ms) yield a metric-faithful start.
             if alpha_geo > 0.0 and self.init == "pca" and D_scaffold.shape[0] >= 4:
                 with torch.no_grad():
                     M_s = D_scaffold.shape[0]
@@ -1055,7 +1091,8 @@ class MERIDIAN:
                     if alpha_pt is not None:
                         D_m_lm = (D_init[:, lm_idx[lm_pts]] * B_vals[lm_pts].unsqueeze(0)).sum(dim=2)
                         T_geo = (B_vals.unsqueeze(2) * D_m_lm[lm_idx]).sum(dim=1)
-                        T_mat = (1.0 - alpha_pt.unsqueeze(1)) * T_amb + alpha_pt.unsqueeze(1) * T_geo
+                        alpha_pair = 0.5 * (alpha_pt.unsqueeze(1) + alpha_pt[lm_pts].unsqueeze(0))
+                        T_mat = (1.0 - alpha_pair) * T_amb + alpha_pair * T_geo
                     else:
                         T_mat = T_amb
                     fin_T = torch.ones_like(T_mat, dtype=torch.bool)
@@ -1076,7 +1113,7 @@ class MERIDIAN:
                     flat = T_mat.reshape(-1)
                     order = torch.argsort(flat)
                     ranks = torch.empty_like(flat)
-                    hd_w = (1.0 - w_2d) * (1.0 - alpha_pt.unsqueeze(1)) if alpha_pt is not None else high_dim
+                    hd_w = (1.0 - w_2d) * (1.0 - alpha_pair) if (alpha_pt is not None and X_t is not None) else ((1.0 - w_2d) * (1.0 - alpha_pt.unsqueeze(1)) if alpha_pt is not None else high_dim)
                     if mass_pt_t is not None:
                         wf_row = mass_pt_t / mass_pt_t.sum().clamp_min(1e-12)
                         wf_flat = wf_row.unsqueeze(1).expand(N, L).reshape(-1)
@@ -1263,6 +1300,24 @@ class MERIDIAN:
             return {name: value.cpu().numpy() for name, value in out.items()}
 
         is_sp = sparse.issparse(X_new)
+        if not getattr(self, "has_latent_structure_", True):
+            shp = X_new.shape if is_sp else np.asarray(X_new).shape
+            if len(shp) != 2:
+                raise ValueError(f"Expected 2D matrix (M, 0), got shape {shp}")
+            if shp[1] != 0:
+                raise ValueError(f"Expected 0 features for an empty-latent MERIDIAN model, got {shp[1]}")
+            M = int(shp[0])
+            warnings.warn(
+                f"MERIDIAN model was fit on an empty (N, 0) latent; returning empty ({M}, 0) transform.",
+                UserWarning,
+                stacklevel=2,
+            )
+            out_e: dict[str, np.ndarray] = {"Y": np.empty((M, 0), dtype=np.float32)}
+            if return_diagnostics:
+                out_e["novelty"] = np.full(M, np.nan, dtype=np.float32)
+                out_e["in_dist_support"] = np.zeros(M, dtype=bool)
+                out_e["distortion_kl"] = np.full(M, np.nan, dtype=np.float32)
+            return out_e
         if is_sp:
             if X_new.ndim != 2:
                 raise ValueError(f"Expected 2D matrix (M, D), got shape {X_new.shape}")
@@ -1361,6 +1416,15 @@ class MERIDIAN:
         absorb the new batch. With ``freeze_reference=False``, old and new points undergo
         warm-started Phase-B relaxation preserving global orientation.
         """
+        if not getattr(self, "has_latent_structure_", True):
+            from scipy import sparse as _sp
+            shp = X_new.shape if _sp.issparse(X_new) else np.asarray(X_new).shape
+            if len(shp) != 2:
+                raise ValueError(f"Expected 2D matrix (M, 0), got shape {shp}")
+            if shp[1] != 0:
+                raise ValueError(f"Expected 0 features for an empty-latent MERIDIAN model, got {shp[1]}")
+            n_tot = int(getattr(self, "_n_ref", 0)) + int(shp[0])
+            return self._fit_empty_latent(n_tot)
         from ._incremental import partial_fit_meridian
         return partial_fit_meridian(
             self,

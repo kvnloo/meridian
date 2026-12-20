@@ -431,7 +431,15 @@ def _warm_relax_reference(
         D_macro, alpha_geo, geo_diag = compute_developable_macro_metric(
             macro_centroids, macro_assign, knn_idx_loc, lm_mass, X=X_t
         )
+        sp_c = geo_diag.pop("_split_centroids", None)
+        sp_a = geo_diag.pop("_split_assign", None)
+        geo_diag.pop("_D_z0", None)
         if alpha_geo > 0.0:
+            if sp_c is not None and sp_a is not None:
+                macro_centroids = sp_c
+                macro_assign = sp_a
+                M_macro = int(macro_centroids.shape[0])
+                lm_idx, B_vals, lm_mass = build_soft_barycenter_weights(X_t, macro_centroids, k_soft=4)
             alpha_pt = (B_vals * geo_diag["alpha_patch"].to(dev)[lm_idx]).sum(dim=1)
     else:
         with torch.no_grad():
@@ -470,7 +478,8 @@ def _warm_relax_reference(
             if alpha_pt is not None:
                 D_m_lm = (D_init[:, lm_idx[lm_pts]] * B_vals[lm_pts].unsqueeze(0)).sum(dim=2)
                 T_geo = (B_vals.unsqueeze(2) * D_m_lm[lm_idx]).sum(dim=1)
-                T_mat = (1.0 - alpha_pt.unsqueeze(1)) * T_amb + alpha_pt.unsqueeze(1) * T_geo
+                alpha_pair = 0.5 * (alpha_pt.unsqueeze(1) + alpha_pt[lm_pts].unsqueeze(0))
+                T_mat = (1.0 - alpha_pair) * T_amb + alpha_pair * T_geo
             else:
                 T_mat = T_amb
             flat = T_mat.reshape(-1)
@@ -481,7 +490,7 @@ def _warm_relax_reference(
             B_raw = torch.sqrt(T_mat + 1e-6)
             B_rk = (B_rk - B_rk.mean()) / B_rk.std().clamp_min(1e-6)
             B_raw = (B_raw - B_raw.mean()) / B_raw.std().clamp_min(1e-6)
-            hd_w = (1.0 - w_2d) * (1.0 - alpha_pt.unsqueeze(1)) if alpha_pt is not None else high_dim
+            hd_w = (1.0 - w_2d) * (1.0 - alpha_pair) if alpha_pt is not None else high_dim
             B_tgt = (1.0 - hd_w) * B_raw + hd_w * B_rk
             B_tgt = ((B_tgt - B_tgt.mean()) / B_tgt.std().clamp_min(1e-6)).contiguous()
 

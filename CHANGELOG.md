@@ -1,5 +1,38 @@
 # Changelog
 
+All notable changes to MERIDIAN (`meridian-embed`). Benchmarks for each release are in the [README](README.md).
+
+## 0.11.0 — 2026-12-20
+
+Focused release delivering seed-independent, dimension-aware geodesic unrolling (with device-batched, zero-fixed-D smaller-side `eigvalsh` and sparse patch counts, cutting 71-dataset mean wall time by 10.7% vs. 0.10.1), joint `partial_fit` support for unrolling sheets, empty `(N, 0)` latent handling, and two kernel bug fixes. Keeps 0.10.1's exact global-Z repulsion, `grid_size = 512`, and Phase-B `c_tail = 0.010` untouched (outputs are bit-identical to 0.10.1 on warm-cache single-thread CPU whenever `alpha_geo = 0`).
+
+### Changed
+- **Dimension-aware, turn-splitting geodesic unrolling (`geodesic.py`, `meridian.py`, `_incremental.py`):** Splits Euclidean Voronoi patches into within-patch mutual-kNN connected components (`sz_pt >= 4`) when `X` is supplied so a single patch cannot straddle disconnected turns; computes out-of-2D-plane thickness as the geometric mean `sqrt(e_thick_X * e_thick_centroid)`; requires median component degree `>= MIN_SHEET_MEDIAN_DEG` (`4.0`, 0/10 false triggers on nested 3D rings and trefoil knot vs. 3/10 and 10/10 in 0.10.1); symmetrizes the pairwise `T_mat` blend (`0.5 * (alpha_i + alpha_j)`); and passes orientation-averaged anchor distances `_D_z0` (without radial inflation) solely to initialize multi-component `Z0` while keeping cross-component distances strictly ambient Euclidean. Note: when `alpha_geo == 0`, `geodesic_diag_` now omits the all-zero `alpha_patch` array (nothing in `src/` reads it there).
+- **Geodesic compute acceleration (`geodesic.py`):** Added cached Numba path-halving union-find `_uf_roots` (min-index roots matching SciPy CC order; cold compile 608.9 ms once per install, 146.2 ms disk-cache load per process, 0.0065 ms warm), sparse CSR mutual-edge counts, topological early exit before centroid/thickness work, lazy `X` transfer and lazy `D_amb`, zero-fixed-D smaller-side batched `float64` patch thickness (`D × D` covariance when `n_p >= D`, zero-padded `n_p × n_p` Gram when `n_p < D`, chunked against `free_vram // 8` on CUDA or 128 MiB on CPU with strict `st_r >= 1` / `* 16` headroom and single-patch host fallback), batched smaller-side centroid thickness, and CUDA `float64` classical MDS + SMACOF (10-step convergence sync). Cuts 71-dataset mean wall time by 10.7% vs. 0.10.1 (`0.5775 → 0.5156 s`, faster on 54/71 datasets by median).
+- **Joint `partial_fit(freeze_reference=False)` (`_incremental.py`):** Adopts split patches, strips private `_split_centroids`, `_split_assign`, and `_D_z0` keys before saving `geodesic_diag_`, and uses the same symmetric `alpha_pair` blend as `fit()`.
+- **Empty `(N, 0)` latent handling (`meridian.py`, `anndata.py`):** Dense and sparse CSR inputs with zero features emit a `UserWarning`, set `has_latent_structure_ = False`, and return an empty `(N, 0)` float32 embedding with no invented layout (instead of raising `ValueError`). Preserved across `transform`, `transform_with_diagnostics`, `partial_fit`, `save`/`load`, and `embed_anndata`.
+- **Objective unchanged from 0.10.1:** Row-normalized 2D repulsion was tested and deferred to future research; 0.11.0 retains 0.10.1's exact global-Z repulsion, `grid_size = 512`, and `c_tail = 0.010`.
+
+### Fixed
+- Widened spectral offset arithmetic in `rfft_spec_2d` (`_opt_cuda.py`) to 64-bit to prevent overflow on very large grids (`G > 13,300`).
+- Checked the return value of `cic_gather_2d_cuda` (`primitives.py`) before skipping the PyTorch fallback and removed unreachable `z_raw_buf` allocation lines.
+- Replaced the `|miss| × M × D` 3D broadcast during fragment reattachment in `geodesic.py` with chunked Gram distances.
+- Fixed the 5:1 tall Swiss roll failure (0/10 to 10/10 seeds, 0.9936–0.9992), curved-manifold seed bifurcations (6/12 to 12/12 on the frozen evaluator; 16/40 to 40/40 across 10 seeds each on the four curved manifolds), and the fixed-fixture `two_rolls_blobs` seed-3 collapse (0.2771 to 0.9654).
+
+- Fixed pre-existing CPU `_smacof` Laplacian pseudoinverse null-mode amplification by truncating at `rcond=1e-12, hermitian=True` (matching the CUDA branch; eliminates non-monotone stress spikes on CPU), and kept CPU covariance-side patch thickness on the single-patch BLAS `pc.T @ pc` path (4-thread CPU geodesic: `roll_60k_x_100` `0.184 s`, `roll_40k_x_200` `0.279 s`).
+
+### Added
+- `tests/test_v011_core.py` (6 tests; all 6 fail CPU-only on 0.10.1; all existing 0.10.1 tests unchanged; 151/151 passing): linked 1D-rings (CPU+CUDA) + 5:1 tall Swiss roll guard, dense/sparse `(N, 0)` empty-latent tests, joint `partial_fit(freeze_reference=False)` on unrolling standard and 5:1 tall rolls, batched-vs-fallback (`_batch_budget=0`) parity across `D_out`, `_D_z0`, `alpha_patch`, `_split_assign`, and CPU `float32` `smacof_Z` (single- and two-component fixtures), and strict covariance memory-budget test (`n_p >= D`).
+- `docs/meridian-v011-three-shells.png`: side-by-side illustration of `three_parallel_shells_50d_15k` (0.10.1 coiled vs. 0.11.0 unrolled).
+- Refreshed the 71-dataset benchmark table in `README.md` with 3-seed interleaved NVIDIA H200 runs of 0.10.1, 0.11.0, and AnchorMap 0.2.0.
+- Recorded the 0.5×/1×/2× Kish landmark-bound sweep (`0.7207 / 0.7420 / 0.7490` in `3.88 / 4.00 / 3.97 s`) and memory-bounded geodesic batching budget in `docs/design-constants.md`.
+
+### Known issues and open constant cliffs
+- **Three parallel shells centroid ordering:** Unrolled sheets bend around neighboring small groups (`G3`–`G5`), moving `three_parallel_shells_50d_15k` centroid Spearman from 0.968 to 0.861 and 12-dataset mean centroid Spearman from 0.8675 to 0.8577 (see README figure).
+- **Heavily noisy Swiss roll (`noise1.0`):** Point-level thickness raises `e_thick` (`0.1623 → 0.2714` on seed 0), keeping `noise1.0` coiled (`0.6599 → 0.2797` s0, `0.6442 → 0.3117` s1, both alpha 0.0 on s2).
+- **Megascale pile-ups:** Unchanged from 0.10.1; projection-stage placement (`project_atlas` / `ood.py`) is the 0.12.0 target.
+- **Open constant cliffs remaining:** **3** — (1) `src/meridian/_incremental.py:605-606` (`[cap // 10, cap // 2]` quota clamp), (2) `src/meridian/meridian.py:300,302,344` (Phase-B `c_tail = 0.010`), and (3) `src/meridian/geodesic.py:36` (`MIN_SHEET_MEDIAN_DEG = 4.0`).
+
 ## 0.10.1 — 2026-12-20
 
 Patch release withdrawing the 2D Cartesian density cap and geodesic unrolling changes introduced in 0.10.0 while retaining the fused 2D FFT/gather CUDA kernels, mass-weighted landmark correlation, and integer distance guard.
@@ -21,7 +54,6 @@ Patch release withdrawing the 2D Cartesian density cap and geodesic unrolling ch
 - Pre-existing binary `alpha_geo` seed flips (6/12 curved seed runs) and 5:1 tall Swiss roll failure remain open for 0.11.0.
 - Open constant cliffs remaining (from the v0.9.1 constant-cliff sweep): **1** (`src/meridian/_incremental.py:596-597`, `[cap // 10, cap // 2]` quota clamp in bounded `_partial_fit_joint`, pending persisted Horvitz–Thompson weights and checkpoint schema versioning). Note: the Kish landmark bounds (`64` and `256` at `meridian.py:1047`, retained from 0.10.0) are queued for perturbation-sweep classification in 0.11.0.
 
-All notable changes to MERIDIAN (`meridian-embed`). Benchmarks for each release are in the [README](README.md).
 
 ## 0.10.0 — 2026-12-19
 - Added a compactly supported, C1-smooth 2D excess-density cap (`_density_cap_field_2d` in `primitives.py`, `p = u^2 / (1 + u)` with `u = max(0, log(B(rho) / m_max))` and outlier-immune in-box grid covariance) applied via forward-backward proximal splitting in Phase B with continuous octave (mipmap) blending across power-of-2 grid strides (eliminating the ~15% cluster-radius step across grid-doubling thresholds; +0.8% at N = 8,192 and +0.3% at N = 16,384, below seed spread) and `align_corners=False` pixel-center prolongation.

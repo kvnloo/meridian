@@ -127,6 +127,7 @@ def embed_anndata(
             },
             "intrinsic_dim": float(getattr(fitted, "intrinsic_dim_", float("nan"))),
             "alpha_geo": float(getattr(fitted, "alpha_geo_", 0.0)),
+            "has_latent_structure": bool(getattr(fitted, "has_latent_structure_", True)),
         }
 
     if return_model:

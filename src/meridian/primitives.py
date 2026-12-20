@@ -851,9 +851,6 @@ def fft_cauchy_repulsion_2d(
                 if spec_out is None or spec_out.shape != (2, G2, sw) or spec_out.device != dev:
                     spec_out = torch.empty((2, G2, sw), device=dev, dtype=rho_fft.dtype)
                     box_cache["_spec_out"] = spec_out
-                if z_raw_buf is None or z_raw_buf.device != dev:
-                    z_raw_buf = torch.zeros(1, device=dev, dtype=torch.float64)
-                    box_cache["_z_raw_buf"] = z_raw_buf
             if used_fused and spec_out is not None and isinstance(s_cic, torch.Tensor) and rfft_spec_2d_cuda(rho_fft, ker_fft, spec_out, z_raw_buf, clear_z=False):
                 F_full = torch.fft.irfft2(spec_out, s=(G2, G2)).contiguous()
                 z_t_buf = box_cache.get("_z_t_buf")
@@ -896,8 +893,16 @@ def fft_cauchy_repulsion_2d(
                     scale_t = torch.tensor(scale_t, device=dev, dtype=torch.float32)
                 if used_fused:
                     grad_rep = torch.empty_like(Y_c)
-                    cic_gather_2d_cuda(Y_c, origin, inv_h, mass_pt, F_grid[0], F_grid[1], scale_t, grad_rep, G)
-                    return grad_rep, z_t
+                    if cic_gather_2d_cuda(Y_c, origin, inv_h, mass_pt, F_grid[0], F_grid[1], scale_t, grad_rep, G):
+                        return grad_rep, z_t
+                    top = G - 1.0001
+                    u_raw = (Y_c[:, 0] - origin[0]) * inv_h
+                    v_raw = (Y_c[:, 1] - origin[1]) * inv_h
+                    u = torch.clamp(u_raw, 0.0, top)
+                    v = torch.clamp(v_raw, 0.0, top)
+                    ix = u.long(); iy = v.long(); fx = u - ix.float(); fy = v - iy.float()
+                    w00 = (1.0 - fx) * (1.0 - fy); w10 = fx * (1.0 - fy); w01 = (1.0 - fx) * fy; w11 = fx * fy
+                    idx00 = ix * G + iy; idx10 = (ix + 1) * G + iy; idx01 = ix * G + (iy + 1); idx11 = (ix + 1) * G + (iy + 1)
             Fx_flat = F_grid[0].reshape(-1); Fy_flat = F_grid[1].reshape(-1)
             fx_i = w00 * Fx_flat[idx00] + w10 * Fx_flat[idx10] + w01 * Fx_flat[idx01] + w11 * Fx_flat[idx11]
             fy_i = w00 * Fy_flat[idx00] + w10 * Fy_flat[idx10] + w01 * Fy_flat[idx01] + w11 * Fy_flat[idx11]
