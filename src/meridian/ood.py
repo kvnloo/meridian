@@ -328,6 +328,16 @@ def place_queries_with_diagnostics(
         # Unified scale-invariant perplexity-calibrated Weiszfeld placement across all N
         from .primitives import calibrate_local_affinities
         _, sigma_q, weights = calibrate_local_affinities(d, valid=v_sl)
+        f_dual = dev_state.get("sinkhorn_dual")
+        if f_dual is not None and v_sl is None and len(f_dual) == len(dev_state["Y_ref"]):
+            # Damped square-root Sinkhorn marginal scaling (gamma = 0.5):
+            # p_{j|q} proportional to K_{qj} * exp(0.5 * f_j), where hubs have f_j < 0.
+            # score_ood and near/alpha_tan remain strictly on raw distances d.
+            exact_hit = (d <= 1e-12).any(dim=1, keepdim=True)
+            lv = 0.5 * f_dual[idx]
+            w_adj = weights * torch.exp(lv - lv.amax(dim=1, keepdim=True))
+            w_sum = w_adj.sum(dim=1, keepdim=True)
+            weights = torch.where(exact_hit | (w_sum <= 1e-12), weights, w_adj / w_sum.clamp_min(1e-12))
         width = sigma_q[:, None].clamp_min(1.e-6)
         empty_q = (v_sl.sum(dim=1) == 0) if v_sl is not None else None
         if v_sl is not None:

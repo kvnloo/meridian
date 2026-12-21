@@ -33,7 +33,7 @@ def _launch_ex(source, name, tensors, scalars, blocks, threads, *, fast_math=Fal
     driver = _get_driver()
     if driver is None:
         return False
-    dev = tensors[0].device
+    dev = next(t.device for t in tensors if t is not None)
     dev_idx = dev.index
     if dev_idx is None:
         dev_idx = torch.cuda.current_device()
@@ -43,7 +43,7 @@ def _launch_ex(source, name, tensors, scalars, blocks, threads, *, fast_math=Fal
         with torch.cuda.device(dev):
             _, kernel = _compiled(dev_idx, source, name, fast_math)
         _KERNEL_CACHE[kkey] = kernel
-    args = [ctypes.c_void_p(t.data_ptr()) for t in tensors]
+    args = [ctypes.c_void_p(0 if t is None else t.data_ptr()) for t in tensors]
     for s in scalars:
         if isinstance(s, ctypes._SimpleCData):
             args.append(s)
@@ -643,6 +643,35 @@ def bary_spread_cuda(
 
 
 _BARY_REDUCE_SRC = r"""
+extern "C" __global__ void bary_reduce_smem(
+    const float* __restrict__ Y, const long long* __restrict__ lm_idx, const float* __restrict__ B_vals,
+    float* __restrict__ Z_out, const int N, const int M, const int K, const int D
+) {
+    __shared__ float sz[512 * 4];
+    const int tid = threadIdx.x;
+    const int tot = M * D;
+    for (int t = tid; t < tot; t += blockDim.x) sz[t] = 0.f;
+    __syncthreads();
+    const long long i = (long long)blockIdx.x * blockDim.x + tid;
+    if (i < N) {
+        const long long* id_row = lm_idx + i * K;
+        const float* bw_row = B_vals + i * K;
+        const float* yi = Y + i * D;
+        for (int k = 0; k < K; ++k) {
+            const float w = bw_row[k];
+            const int base = (int)id_row[k] * D;
+            for (int d = 0; d < D; ++d) {
+                atomicAdd(&sz[base + d], w * yi[d]);
+            }
+        }
+    }
+    __syncthreads();
+    for (int t = tid; t < tot; t += blockDim.x) {
+        const float v = sz[t];
+        if (v != 0.f) atomicAdd(&Z_out[t], v);
+    }
+}
+
 extern "C" __global__ void bary_reduce_nd(
     const float* Y, const long long* lm_idx, const float* B_vals,
     float* Z_out, const int N, const int K, const int D
@@ -667,7 +696,7 @@ def bary_reduce_cuda(
     Y: torch.Tensor, lm_idx: torch.Tensor, B_vals: torch.Tensor, inv_mass: torch.Tensor,
     Z_out: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
-    """Fused Z = (B^T Y) / mass on CUDA without per-slot index_add_ loops."""
+    """Fused Z = (B^T Y) / mass on CUDA (shared-memory accumulation for M <= 512, D <= 4)."""
     N, D = Y.shape
     M = inv_mass.shape[0]
     K = lm_idx.shape[1]
@@ -675,17 +704,18 @@ def bary_reduce_cuda(
         Z_out = torch.zeros((M, D), device=Y.device, dtype=Y.dtype)
     else:
         Z_out.zero_()
-    ok = _launch_ex(
-        _BARY_REDUCE_SRC, b"bary_reduce_nd",
-        (Y.contiguous(), lm_idx.contiguous(), B_vals.contiguous(), Z_out),
-        (int(N), int(K), int(D)),
-        (N + 255) // 256, 256, fast_math=True,
-    )
+    Yc = Y if Y.is_contiguous() else Y.contiguous()
+    lic = lm_idx if lm_idx.is_contiguous() else lm_idx.contiguous()
+    bc = B_vals if B_vals.is_contiguous() else B_vals.contiguous()
+    blk = (int(N) + 255) // 256
+    if M <= 512 and D <= 4 and Yc.dtype == torch.float32 and bc.dtype == torch.float32 and lic.dtype == torch.int64 and Z_out.dtype == torch.float32 and Z_out.is_contiguous():
+        ok = _launch_ex(_BARY_REDUCE_SRC, b"bary_reduce_smem", (Yc, lic, bc, Z_out), (int(N), int(M), int(K), int(D)), blk, 256, fast_math=True)
+    else:
+        ok = _launch_ex(_BARY_REDUCE_SRC, b"bary_reduce_nd", (Yc, lic, bc, Z_out), (int(N), int(K), int(D)), blk, 256, fast_math=True)
     if not ok:
         return None
     Z_out.mul_(inv_mass.unsqueeze(1))
     return Z_out
-
 
 _RFFT_SPEC_2D_SRC = r"""
 extern "C" __global__ void rfft_spec_2d(
@@ -1202,79 +1232,82 @@ extern "C" __global__ void bary_var_global(
 """
 
 _POP_GRAD_COL_SRC = r"""
-__device__ __forceinline__ float _shifted_da(const float e, const float r, const float a, const float b2, const float r0, const float a0) {
-    return (b2 > 0.f) ? (e / ((r + r0) * (a + a0))) : a;
+__device__ __forceinline__ float _shifted_da_fast(const float e, const float b2, const float r0, const float a0) {
+    const float r = sqrtf(e + b2);
+    const float af = sqrtf(r);
+    // Exact algebraic identity when e < b2 (avoids IEEE-754 cancellation near af == a0; identical when e >= b2)
+    return (b2 > 0.f && e < b2) ? (e / ((r + r0) * (af + a0))) : (af - a0);
 }
 
-extern "C" __global__ void pop_stats_2d_col(
+__device__ __forceinline__ double _warp_sum_d(double v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+    return v;
+}
+
+extern "C" __global__ void pop_stats_2d_col3(
     const float* __restrict__ Y, const float* __restrict__ Z, const float* __restrict__ tv_ex,
     const float* __restrict__ q_lm, const float* __restrict__ B_tgt_T, const float* __restrict__ p_row,
-    double* __restrict__ sums5, const int N, const int L, const float b2, const float r0, const float a0
+    double* __restrict__ sums3, const int N, const int L, const float b2, const float r0, const float a0
 ) {
-    __shared__ double sW[256], sD[256], sD2[256], sB[256], sDB[256];
     __shared__ float szx[256], szy[256], stv[256], sq[256];
+    __shared__ double wd[8], wd2[8], wdb[8];
     const int tid = threadIdx.x;
+    const int lane = tid & 31, wid = tid >> 5;
     const long long i = (long long)blockIdx.x * blockDim.x + tid;
     const bool valid = (i < N);
     const float y0 = valid ? Y[2 * i] : 0.f;
     const float y1 = valid ? Y[2 * i + 1] : 0.f;
-    double w_s = 0.0, d_s = 0.0, d2_s = 0.0, b_s = 0.0, db_s = 0.0;
+    double d_s = 0.0, d2_s = 0.0, db_s = 0.0;
     for (int base = 0; base < L; base += 256) {
         const int ml = base + tid;
         if (ml < L) { szx[tid] = Z[2 * ml]; szy[tid] = Z[2 * ml + 1]; stv[tid] = tv_ex[ml]; sq[tid] = q_lm[ml]; }
         __syncthreads();
         const int lim = (L - base < 256) ? (L - base) : 256;
         if (valid) {
-            float tw = 0.f, td = 0.f, td2 = 0.f, tb = 0.f, tdb = 0.f;
+            float td = 0.f, td2 = 0.f, tdb = 0.f;
             const float* bp = B_tgt_T + (long long)base * (long long)N + i;
             for (int k = 0; k < lim; ++k) {
                 const float dx = y0 - szx[k], dy = y1 - szy[k];
                 const float e = fmaxf(dx * dx + dy * dy + stv[k], 0.f);
-                const float r = sqrtf(e + b2);
-                const float af = sqrtf(r);
-                const float da = _shifted_da(e, r, af, b2, r0, a0);
-                const float ql = sq[k];
-                const float qd = ql * da;
+                const float da = _shifted_da_fast(e, b2, r0, a0);
+                const float qd = sq[k] * da;
                 const float bv = bp[(long long)k * (long long)N];
-                tw += ql; td += qd; td2 += qd * da; tb += ql * bv; tdb += qd * bv;
+                td += qd; td2 += qd * da; tdb += qd * bv;
             }
-            w_s += (double)tw; d_s += (double)td; d2_s += (double)td2; b_s += (double)tb; db_s += (double)tdb;
+            d_s += (double)td; d2_s += (double)td2; db_s += (double)tdb;
         }
         __syncthreads();
     }
-    if (valid) { const double pi = (double)p_row[i]; w_s *= pi; d_s *= pi; d2_s *= pi; b_s *= pi; db_s *= pi; }
-    sW[tid] = w_s; sD[tid] = d_s; sD2[tid] = d2_s; sB[tid] = b_s; sDB[tid] = db_s;
+    if (valid) { const double pi = (double)p_row[i]; d_s *= pi; d2_s *= pi; db_s *= pi; }
+    d_s = _warp_sum_d(d_s); d2_s = _warp_sum_d(d2_s); db_s = _warp_sum_d(db_s);
+    if (lane == 0) { wd[wid] = d_s; wd2[wid] = d2_s; wdb[wid] = db_s; }
     __syncthreads();
-    for (int st = 128; st > 0; st >>= 1) {
-        if (tid < st) {
-            sW[tid] += sW[tid + st]; sD[tid] += sD[tid + st]; sD2[tid] += sD2[tid + st];
-            sB[tid] += sB[tid + st]; sDB[tid] += sDB[tid + st];
-        }
-        __syncthreads();
-    }
     if (tid == 0) {
-        atomicAdd(&sums5[0], sW[0]); atomicAdd(&sums5[1], sD[0]); atomicAdd(&sums5[2], sD2[0]);
-        atomicAdd(&sums5[3], sB[0]); atomicAdd(&sums5[4], sDB[0]);
+        double sd = 0.0, sd2 = 0.0, sdb = 0.0;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) { sd += wd[w]; sd2 += wd2[w]; sdb += wdb[w]; }
+        atomicAdd(&sums3[0], sd); atomicAdd(&sums3[1], sd2); atomicAdd(&sums3[2], sdb);
     }
 }
 
-extern "C" __global__ void pop_grad_2d_col(
+extern "C" __global__ void pop_grad_2d_col3(
     const float* __restrict__ Y, const float* __restrict__ Z, const float* __restrict__ tv_ex,
     const float* __restrict__ q_lm, const float* __restrict__ B_tgt_T,
-    const double* __restrict__ sums5, float* __restrict__ out_pt, const int N, const int L,
-    const float b2, const float r0, const float a0
+    const double* __restrict__ sums3, const double* __restrict__ sw_sb,
+    float* __restrict__ out_pt, const int N, const int L, const float b2, const float r0, const float a0
 ) {
     __shared__ float szx[256], szy[256], stv[256], sq[256];
     const int tid = threadIdx.x;
     const long long i = (long long)blockIdx.x * blockDim.x + tid;
     const bool valid = (i < N);
-    const double sw = sums5[0];
+    const double sw = sw_sb[0];
     double mu_d = 0.0, slope_d = 0.0;
     if (sw > 0.0) {
-        mu_d = sums5[1] / sw;
-        const double m2 = sums5[2] / sw;
-        const double mb = sums5[3] / sw;
-        const double mab = sums5[4] / sw;
+        mu_d = sums3[0] / sw;
+        const double m2 = sums3[1] / sw;
+        const double mb = sw_sb[1] / sw;
+        const double mab = sums3[2] / sw;
         const double var_d = fmax(m2 - mu_d * mu_d, 0.0);
         if (var_d > 1e-10 * fmax(m2, 1e-24)) slope_d = (mab - mu_d * mb) / var_d;
     }
@@ -1295,7 +1328,7 @@ extern "C" __global__ void pop_grad_2d_col(
                 const float d2 = fmaxf(e + b2, 1e-12f);
                 const float inv_r = rsqrtf(d2); const float r = d2 * inv_r;
                 const float inv_a = rsqrtf(r); const float af = r * inv_a;
-                const float da = _shifted_da(e, r, af, b2, r0, a0);
+                const float da = (b2 > 0.f) ? (e / ((r + r0) * (af + a0))) : af;
                 const float b = bp[(long long)k * (long long)N];
                 const float wp = sq[k] * (b - slope * (da - mu_a)) * (inv_a * inv_r);
                 gx += wp * dx; gy += wp * dy;
@@ -1306,70 +1339,65 @@ extern "C" __global__ void pop_grad_2d_col(
     if (valid) { out_pt[2 * i] = gx; out_pt[2 * i + 1] = gy; }
 }
 
-extern "C" __global__ void pop_stats_3d_col(
+extern "C" __global__ void pop_stats_3d_col3(
     const float* __restrict__ Y, const float* __restrict__ Z, const float* __restrict__ tv_ex,
     const float* __restrict__ q_lm, const float* __restrict__ B_tgt_T, const float* __restrict__ p_row,
-    double* __restrict__ sums5, const int N, const int L, const float b2, const float r0, const float a0
+    double* __restrict__ sums3, const int N, const int L, const float b2, const float r0, const float a0
 ) {
-    __shared__ double sW[256], sD[256], sD2[256], sB[256], sDB[256];
     __shared__ float szx[256], szy[256], szz[256], stv[256], sq[256];
+    __shared__ double wd[8], wd2[8], wdb[8];
     const int tid = threadIdx.x;
+    const int lane = tid & 31, wid = tid >> 5;
     const long long i = (long long)blockIdx.x * blockDim.x + tid;
     const bool valid = (i < N);
     const float y0 = valid ? Y[3 * i] : 0.f, y1 = valid ? Y[3 * i + 1] : 0.f, y2 = valid ? Y[3 * i + 2] : 0.f;
-    double w_s = 0.0, d_s = 0.0, d2_s = 0.0, b_s = 0.0, db_s = 0.0;
+    double d_s = 0.0, d2_s = 0.0, db_s = 0.0;
     for (int base = 0; base < L; base += 256) {
         const int ml = base + tid;
         if (ml < L) { szx[tid]=Z[3*ml]; szy[tid]=Z[3*ml+1]; szz[tid]=Z[3*ml+2]; stv[tid]=tv_ex[ml]; sq[tid]=q_lm[ml]; }
         __syncthreads();
         const int lim = (L - base < 256) ? (L - base) : 256;
         if (valid) {
-            float tw = 0.f, td = 0.f, td2 = 0.f, tb = 0.f, tdb = 0.f;
+            float td = 0.f, td2 = 0.f, tdb = 0.f;
             const float* bp = B_tgt_T + (long long)base * (long long)N + i;
             for (int k = 0; k < lim; ++k) {
                 const float dx = y0 - szx[k], dy = y1 - szy[k], dz = y2 - szz[k];
                 const float e = fmaxf(dx*dx + dy*dy + dz*dz + stv[k], 0.f);
-                const float r = sqrtf(e + b2); const float af = sqrtf(r);
-                const float da = _shifted_da(e, r, af, b2, r0, a0);
-                const float ql = sq[k]; const float qd = ql * da;
+                const float da = _shifted_da_fast(e, b2, r0, a0);
+                const float qd = sq[k] * da;
                 const float bv = bp[(long long)k * (long long)N];
-                tw += ql; td += qd; td2 += qd * da; tb += ql * bv; tdb += qd * bv;
+                td += qd; td2 += qd * da; tdb += qd * bv;
             }
-            w_s += (double)tw; d_s += (double)td; d2_s += (double)td2; b_s += (double)tb; db_s += (double)tdb;
+            d_s += (double)td; d2_s += (double)td2; db_s += (double)tdb;
         }
         __syncthreads();
     }
-    if (valid) { const double pi = (double)p_row[i]; w_s *= pi; d_s *= pi; d2_s *= pi; b_s *= pi; db_s *= pi; }
-    sW[tid] = w_s; sD[tid] = d_s; sD2[tid] = d2_s; sB[tid] = b_s; sDB[tid] = db_s;
+    if (valid) { const double pi = (double)p_row[i]; d_s *= pi; d2_s *= pi; db_s *= pi; }
+    d_s = _warp_sum_d(d_s); d2_s = _warp_sum_d(d2_s); db_s = _warp_sum_d(db_s);
+    if (lane == 0) { wd[wid] = d_s; wd2[wid] = d2_s; wdb[wid] = db_s; }
     __syncthreads();
-    for (int st = 128; st > 0; st >>= 1) {
-        if (tid < st) {
-            sW[tid] += sW[tid + st]; sD[tid] += sD[tid + st]; sD2[tid] += sD2[tid + st];
-            sB[tid] += sB[tid + st]; sDB[tid] += sDB[tid + st];
-        }
-        __syncthreads();
-    }
     if (tid == 0) {
-        atomicAdd(&sums5[0], sW[0]); atomicAdd(&sums5[1], sD[0]); atomicAdd(&sums5[2], sD2[0]);
-        atomicAdd(&sums5[3], sB[0]); atomicAdd(&sums5[4], sDB[0]);
+        double sd = 0.0, sd2 = 0.0, sdb = 0.0;
+        for (int w = 0; w < 8; ++w) { sd += wd[w]; sd2 += wd2[w]; sdb += wdb[w]; }
+        atomicAdd(&sums3[0], sd); atomicAdd(&sums3[1], sd2); atomicAdd(&sums3[2], sdb);
     }
 }
 
-extern "C" __global__ void pop_grad_3d_col(
+extern "C" __global__ void pop_grad_3d_col3(
     const float* __restrict__ Y, const float* __restrict__ Z, const float* __restrict__ tv_ex,
     const float* __restrict__ q_lm, const float* __restrict__ B_tgt_T,
-    const double* __restrict__ sums5, float* __restrict__ out_pt, const int N, const int L,
-    const float b2, const float r0, const float a0
+    const double* __restrict__ sums3, const double* __restrict__ sw_sb,
+    float* __restrict__ out_pt, const int N, const int L, const float b2, const float r0, const float a0
 ) {
     __shared__ float szx[256], szy[256], szz[256], stv[256], sq[256];
     const int tid = threadIdx.x;
     const long long i = (long long)blockIdx.x * blockDim.x + tid;
     const bool valid = (i < N);
-    const double sw = sums5[0];
+    const double sw = sw_sb[0];
     double mu_d = 0.0, slope_d = 0.0;
     if (sw > 0.0) {
-        mu_d = sums5[1] / sw;
-        const double m2 = sums5[2] / sw; const double mb = sums5[3] / sw; const double mab = sums5[4] / sw;
+        mu_d = sums3[0] / sw;
+        const double m2 = sums3[1] / sw; const double mb = sw_sb[1] / sw; const double mab = sums3[2] / sw;
         const double var_d = fmax(m2 - mu_d * mu_d, 0.0);
         if (var_d > 1e-10 * fmax(m2, 1e-24)) slope_d = (mab - mu_d * mb) / var_d;
     }
@@ -1390,7 +1418,7 @@ extern "C" __global__ void pop_grad_3d_col(
                 const float d2 = fmaxf(e + b2, 1e-12f);
                 const float inv_r = rsqrtf(d2); const float r = d2 * inv_r;
                 const float inv_a = rsqrtf(r); const float af = r * inv_a;
-                const float da = _shifted_da(e, r, af, b2, r0, a0);
+                const float da = (b2 > 0.f) ? (e / ((r + r0) * (af + a0))) : af;
                 const float b = bp[(long long)k * (long long)N];
                 const float wp = sq[k] * (b - slope * (da - mu_a)) * (inv_a * inv_r);
                 gx += wp * dx; gy += wp * dy; gz += wp * dz;
@@ -1401,18 +1429,147 @@ extern "C" __global__ void pop_grad_3d_col(
     if (valid) { out_pt[3 * i] = gx; out_pt[3 * i + 1] = gy; out_pt[3 * i + 2] = gz; }
 }
 
-extern "C" __global__ void pop_stats_cc_csr(
+extern "C" __global__ void pop_stats_cc_csr2d(
     const float* __restrict__ Y, const float* __restrict__ Z, const float* __restrict__ tv_ex,
     const float* __restrict__ q_n, const float* __restrict__ B_tgt_T, const float* __restrict__ p_n,
     const int* __restrict__ cp, const int* __restrict__ c_off, const int* __restrict__ c_cols,
-    double* __restrict__ sums, const int N, const int D, const int n_comp,
+    double* __restrict__ sums3, const int N, const int L, const int n_comp,
     const float b2, const float r0, const float a0
 ) {
-    __shared__ double sh_s[640];
+    __shared__ float szx[512], szy[512], stv[512], sq[512];
+    __shared__ double sh_s[384];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    for (int l = tid; l < L; l += blockDim.x) {
+        szx[l] = Z[2 * l]; szy[l] = Z[2 * l + 1]; stv[l] = tv_ex[l]; sq[l] = q_n[l];
+    }
+    const bool use_sh = (n_comp <= 128);
+    if (use_sh) {
+        const int tot = n_comp * 3;
+        for (int k = tid; k < tot; k += blockDim.x) sh_s[k] = 0.0;
+    }
+    __syncthreads();
+    const long long i = (long long)blockIdx.x * blockDim.x + tid;
+    int ci = -1;
+    double d_s = 0.0, d2_s = 0.0, db_s = 0.0;
+    if (i < N) {
+        ci = cp[i];
+        if (ci >= 0 && ci < n_comp) {
+            const int j0 = c_off[ci], j1 = c_off[ci + 1];
+            const float y0 = Y[2 * i], y1 = Y[2 * i + 1];
+            float td = 0.f, td2 = 0.f, tdb = 0.f;
+            for (int j = j0; j < j1; ++j) {
+                const int l = c_cols[j];
+                const float dx = y0 - szx[l], dy = y1 - szy[l];
+                const float e = fmaxf(dx * dx + dy * dy + stv[l], 0.f);
+                const float da = _shifted_da_fast(e, b2, r0, a0);
+                const float qd = sq[l] * da;
+                const float bv = B_tgt_T[(long long)l * (long long)N + i];
+                td += qd; td2 += qd * da; tdb += qd * bv;
+            }
+            const double pi = (double)p_n[i];
+            d_s = (double)td * pi; d2_s = (double)td2 * pi; db_s = (double)tdb * pi;
+        } else {
+            ci = -1;
+        }
+    }
+    unsigned int rem = __ballot_sync(0xffffffffu, ci >= 0);
+    while (rem != 0u) {
+        const int leader = __ffs(rem) - 1;
+        const int c_cur = __shfl_sync(0xffffffffu, ci, leader);
+        const bool match = (ci == c_cur);
+        const double sd = _warp_sum_d(match ? d_s : 0.0);
+        const double sd2 = _warp_sum_d(match ? d2_s : 0.0);
+        const double sdb = _warp_sum_d(match ? db_s : 0.0);
+        if (lane == 0) {
+            double* tgt = use_sh ? sh_s : sums3;
+            const long long sb = (long long)c_cur * 3;
+            atomicAdd(&tgt[sb + 0], sd);
+            atomicAdd(&tgt[sb + 1], sd2);
+            atomicAdd(&tgt[sb + 2], sdb);
+        }
+        rem &= ~__ballot_sync(0xffffffffu, match);
+    }
+    if (use_sh) {
+        __syncthreads();
+        const int tot = n_comp * 3;
+        for (int k = tid; k < tot; k += blockDim.x) {
+            if (sh_s[k] != 0.0) atomicAdd(&sums3[k], sh_s[k]);
+        }
+    }
+}
+
+extern "C" __global__ void pop_grad_cc_csr2d(
+    const float* __restrict__ Y, const float* __restrict__ Z, const float* __restrict__ tv_ex,
+    const float* __restrict__ q_n, const float* __restrict__ B_tgt_T,
+    const int* __restrict__ cp, const int* __restrict__ c_off, const int* __restrict__ c_cols,
+    const double* __restrict__ sums3, const double* __restrict__ sw_sb,
+    const float* __restrict__ pt_w, float* __restrict__ out_pt,
+    const int N, const int L, const int n_comp, const int accum,
+    const float b2, const float r0, const float a0
+) {
+    __shared__ float szx[512], szy[512], stv[512], sq[512];
+    const int tid = threadIdx.x;
+    const float neg_half_inv_n = -0.5f / (float)N;
+    for (int l = tid; l < L; l += blockDim.x) {
+        szx[l] = Z[2 * l]; szy[l] = Z[2 * l + 1]; stv[l] = tv_ex[l]; sq[l] = q_n[l] * neg_half_inv_n;
+    }
+    __syncthreads();
+    const long long i = (long long)blockIdx.x * blockDim.x + tid;
+    if (i >= N) return;
+    const int ci = cp[i];
+    if (ci < 0 || ci >= n_comp) {
+        if (!accum) { out_pt[2 * i] = 0.f; out_pt[2 * i + 1] = 0.f; }
+        return;
+    }
+    const float pw = (pt_w != nullptr) ? pt_w[i] : 1.f;
+    if (pw == 0.f) {
+        if (!accum) { out_pt[2 * i] = 0.f; out_pt[2 * i + 1] = 0.f; }
+        return;
+    }
+    const long long sb = (long long)ci * 3;
+    const double sw = sw_sb[(long long)ci * 2];
+    double mu_d = 0.0, slope_d = 0.0;
+    if (sw > 0.0) {
+        mu_d = sums3[sb + 0] / sw;
+        const double m2 = sums3[sb + 1] / sw;
+        const double mb = sw_sb[(long long)ci * 2 + 1] / sw;
+        const double mab = sums3[sb + 2] / sw;
+        const double var_d = fmax(m2 - mu_d * mu_d, 0.0);
+        if (var_d > 1e-10 * fmax(m2, 1e-24)) slope_d = (mab - mu_d * mb) / var_d;
+    }
+    const float mu_a = (float)mu_d, slope = (float)slope_d;
+    const int j0 = c_off[ci], j1 = c_off[ci + 1];
+    const float y0 = Y[2 * i], y1 = Y[2 * i + 1];
+    float gx = 0.f, gy = 0.f;
+    for (int j = j0; j < j1; ++j) {
+        const int l = c_cols[j];
+        const float dx = y0 - szx[l], dy = y1 - szy[l];
+        const float e = fmaxf(dx * dx + dy * dy + stv[l], 0.f);
+        const float d2 = fmaxf(e + b2, 1e-12f);
+        const float inv_r = rsqrtf(d2); const float r = d2 * inv_r;
+        const float inv_a = rsqrtf(r); const float af = r * inv_a;
+        const float da = (b2 > 0.f && e < b2) ? (e / ((r + r0) * (af + a0))) : (af - a0);
+        const float b = B_tgt_T[(long long)l * (long long)N + i];
+        const float wp = sq[l] * (b - slope * (da - mu_a)) * (inv_a * inv_r);
+        gx += wp * dx; gy += wp * dy;
+    }
+    if (accum) { out_pt[2 * i] += pw * gx; out_pt[2 * i + 1] += pw * gy; }
+    else { out_pt[2 * i] = pw * gx; out_pt[2 * i + 1] = pw * gy; }
+}
+
+extern "C" __global__ void pop_stats_cc_csr_nd(
+    const float* __restrict__ Y, const float* __restrict__ Z, const float* __restrict__ tv_ex,
+    const float* __restrict__ q_n, const float* __restrict__ B_tgt_T, const float* __restrict__ p_n,
+    const int* __restrict__ cp, const int* __restrict__ c_off, const int* __restrict__ c_cols,
+    double* __restrict__ sums3, const int N, const int D, const int n_comp,
+    const float b2, const float r0, const float a0
+) {
+    __shared__ double sh_s[384];
     const int tid = threadIdx.x;
     const bool use_sh = (n_comp <= 128);
     if (use_sh) {
-        const int tot = n_comp * 5;
+        const int tot = n_comp * 3;
         for (int k = tid; k < tot; k += blockDim.x) sh_s[k] = 0.0;
         __syncthreads();
     }
@@ -1421,119 +1578,83 @@ extern "C" __global__ void pop_stats_cc_csr(
         const int ci = cp[i];
         if (ci >= 0 && ci < n_comp) {
             const int j0 = c_off[ci], j1 = c_off[ci + 1];
-            double w_s = 0.0, d_s = 0.0, d2_s = 0.0, b_s = 0.0, db_s = 0.0;
-            if (D == 2) {
-                const float y0 = Y[2 * i], y1 = Y[2 * i + 1];
-                for (int j = j0; j < j1; ++j) {
-                    const int l = c_cols[j];
-                    const float ql = q_n[l];
-                    const float dx = y0 - Z[2 * l], dy = y1 - Z[2 * l + 1];
-                    const float e = fmaxf(dx * dx + dy * dy + tv_ex[l], 0.f);
-                    const float r = sqrtf(e + b2); const float af = sqrtf(r);
-                    const float da = _shifted_da(e, r, af, b2, r0, a0);
-                    const float qd = ql * da; const float bv = B_tgt_T[(long long)l * (long long)N + i];
-                    w_s += (double)ql; d_s += (double)qd; d2_s += (double)(qd * da);
-                    b_s += (double)(ql * bv); db_s += (double)(qd * bv);
-                }
-            } else {
-                const long long yb = i * (long long)D;
-                for (int j = j0; j < j1; ++j) {
-                    const int l = c_cols[j];
-                    const float ql = q_n[l];
-                    const long long zb = (long long)l * (long long)D;
-                    float e = tv_ex[l];
-                    for (int c = 0; c < D; ++c) { const float df = Y[yb + c] - Z[zb + c]; e += df * df; }
-                    e = fmaxf(e, 0.f);
-                    const float r = sqrtf(e + b2); const float af = sqrtf(r);
-                    const float da = _shifted_da(e, r, af, b2, r0, a0);
-                    const float qd = ql * da; const float bv = B_tgt_T[(long long)l * (long long)N + i];
-                    w_s += (double)ql; d_s += (double)qd; d2_s += (double)(qd * da);
-                    b_s += (double)(ql * bv); db_s += (double)(qd * bv);
-                }
+            double d_s = 0.0, d2_s = 0.0, db_s = 0.0;
+            const long long yb = i * (long long)D;
+            for (int j = j0; j < j1; ++j) {
+                const int l = c_cols[j];
+                const float ql = q_n[l];
+                const long long zb = (long long)l * (long long)D;
+                float e = tv_ex[l];
+                for (int c = 0; c < D; ++c) { const float df = Y[yb + c] - Z[zb + c]; e += df * df; }
+                e = fmaxf(e, 0.f);
+                const float da = _shifted_da_fast(e, b2, r0, a0);
+                const float qd = ql * da; const float bv = B_tgt_T[(long long)l * (long long)N + i];
+                d_s += (double)qd; d2_s += (double)(qd * da); db_s += (double)(qd * bv);
             }
             const double pi = (double)p_n[i];
-            double* tgt = use_sh ? sh_s : sums;
-            const long long sb = (long long)ci * 5;
-            atomicAdd(&tgt[sb + 0], w_s * pi);
-            atomicAdd(&tgt[sb + 1], d_s * pi);
-            atomicAdd(&tgt[sb + 2], d2_s * pi);
-            atomicAdd(&tgt[sb + 3], b_s * pi);
-            atomicAdd(&tgt[sb + 4], db_s * pi);
+            double* tgt = use_sh ? sh_s : sums3;
+            const long long sb = (long long)ci * 3;
+            atomicAdd(&tgt[sb + 0], d_s * pi);
+            atomicAdd(&tgt[sb + 1], d2_s * pi);
+            atomicAdd(&tgt[sb + 2], db_s * pi);
         }
     }
     if (use_sh) {
         __syncthreads();
-        const int tot = n_comp * 5;
+        const int tot = n_comp * 3;
         for (int k = tid; k < tot; k += blockDim.x) {
-            if (sh_s[k] != 0.0) atomicAdd(&sums[k], sh_s[k]);
+            if (sh_s[k] != 0.0) atomicAdd(&sums3[k], sh_s[k]);
         }
     }
 }
 
-extern "C" __global__ void pop_grad_cc_csr(
+extern "C" __global__ void pop_grad_cc_csr_nd(
     const float* __restrict__ Y, const float* __restrict__ Z, const float* __restrict__ tv_ex,
     const float* __restrict__ q_n, const float* __restrict__ B_tgt_T,
     const int* __restrict__ cp, const int* __restrict__ c_off, const int* __restrict__ c_cols,
-    const double* __restrict__ sums, float* __restrict__ out_pt, const int N, const int D, const int n_comp,
+    const double* __restrict__ sums3, const double* __restrict__ sw_sb,
+    const float* __restrict__ pt_w, float* __restrict__ out_pt,
+    const int N, const int D, const int n_comp, const int accum,
     const float b2, const float r0, const float a0
 ) {
     const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= N) return;
     const int ci = cp[i];
-    if (ci < 0 || ci >= n_comp) {
-        const long long yb = i * (long long)D;
-        for (int c = 0; c < D; ++c) out_pt[yb + c] = 0.f;
-        return;
-    }
-    const long long sb = (long long)ci * 5;
-    const double sw = sums[sb + 0];
+    const long long yb = i * (long long)D;
+    if (!accum) { for (int c = 0; c < D; ++c) out_pt[yb + c] = 0.f; }
+    if (ci < 0 || ci >= n_comp) return;
+    const float pw = (pt_w != nullptr) ? pt_w[i] : 1.f;
+    if (pw == 0.f) return;
+    const long long sb = (long long)ci * 3;
+    const double sw = sw_sb[(long long)ci * 2];
     double mu_d = 0.0, slope_d = 0.0;
     if (sw > 0.0) {
-        mu_d = sums[sb + 1] / sw;
-        const double m2 = sums[sb + 2] / sw; const double mb = sums[sb + 3] / sw; const double mab = sums[sb + 4] / sw;
+        mu_d = sums3[sb + 0] / sw;
+        const double m2 = sums3[sb + 1] / sw;
+        const double mb = sw_sb[(long long)ci * 2 + 1] / sw;
+        const double mab = sums3[sb + 2] / sw;
         const double var_d = fmax(m2 - mu_d * mu_d, 0.0);
         if (var_d > 1e-10 * fmax(m2, 1e-24)) slope_d = (mab - mu_d * mb) / var_d;
     }
     const float mu_a = (float)mu_d, slope = (float)slope_d;
     const float neg_half_inv_n = -0.5f / (float)N;
     const int j0 = c_off[ci], j1 = c_off[ci + 1];
-    if (D == 2) {
-        const float y0 = Y[2 * i], y1 = Y[2 * i + 1];
-        float gx = 0.f, gy = 0.f;
-        for (int j = j0; j < j1; ++j) {
-            const int l = c_cols[j];
-            const float dx = y0 - Z[2 * l], dy = y1 - Z[2 * l + 1];
-            const float e = fmaxf(dx * dx + dy * dy + tv_ex[l], 0.f);
-            const float d2 = fmaxf(e + b2, 1e-12f);
-            const float inv_r = rsqrtf(d2); const float r = d2 * inv_r;
-            const float inv_a = rsqrtf(r); const float af = r * inv_a;
-            const float da = _shifted_da(e, r, af, b2, r0, a0);
-            const float b = B_tgt_T[(long long)l * (long long)N + i];
-            const float wp = neg_half_inv_n * q_n[l] * (b - slope * (da - mu_a)) * (inv_a * inv_r);
-            gx += wp * dx; gy += wp * dy;
-        }
-        out_pt[2 * i] = gx; out_pt[2 * i + 1] = gy;
-    } else {
-        const long long yb = i * (long long)D;
-        for (int c = 0; c < D; ++c) out_pt[yb + c] = 0.f;
-        for (int j = j0; j < j1; ++j) {
-            const int l = c_cols[j];
-            const long long zb = (long long)l * (long long)D;
-            float e = tv_ex[l];
-            for (int c = 0; c < D; ++c) { const float df = Y[yb + c] - Z[zb + c]; e += df * df; }
-            e = fmaxf(e, 0.f);
-            const float d2 = fmaxf(e + b2, 1e-12f);
-            const float inv_r = rsqrtf(d2); const float r = d2 * inv_r;
-            const float inv_a = rsqrtf(r); const float af = r * inv_a;
-            const float da = _shifted_da(e, r, af, b2, r0, a0);
-            const float b = B_tgt_T[(long long)l * (long long)N + i];
-            const float wp = neg_half_inv_n * q_n[l] * (b - slope * (da - mu_a)) * (inv_a * inv_r);
-            for (int c = 0; c < D; ++c) out_pt[yb + c] += wp * (Y[yb + c] - Z[zb + c]);
-        }
+    for (int j = j0; j < j1; ++j) {
+        const int l = c_cols[j];
+        const long long zb = (long long)l * (long long)D;
+        float e = tv_ex[l];
+        for (int c = 0; c < D; ++c) { const float df = Y[yb + c] - Z[zb + c]; e += df * df; }
+        e = fmaxf(e, 0.f);
+        const float d2 = fmaxf(e + b2, 1e-12f);
+        const float inv_r = rsqrtf(d2); const float r = d2 * inv_r;
+        const float inv_a = rsqrtf(r); const float af = r * inv_a;
+        const float da = (b2 > 0.f && e < b2) ? (e / ((r + r0) * (af + a0))) : (af - a0);
+        const float b = B_tgt_T[(long long)l * (long long)N + i];
+        const float wp = pw * neg_half_inv_n * q_n[l] * (b - slope * (da - mu_a)) * (inv_a * inv_r);
+        for (int c = 0; c < D; ++c) out_pt[yb + c] += wp * (Y[yb + c] - Z[zb + c]);
     }
 }
 """
-
 
 def bary_var_cuda(
     Y: torch.Tensor, Z: torch.Tensor, lm_idx: torch.Tensor, B_vals: torch.Tensor,
@@ -1563,14 +1684,34 @@ def bary_var_cuda(
     return True
 
 
+def _compute_sw_sb_cuda(q_lm: torch.Tensor, B_tgt_T: torch.Tensor, p_row: torch.Tensor,
+                        comp_pt: torch.Tensor | None, comp_lm: torch.Tensor | None, n_comp: int) -> torch.Tensor:
+    """Compute constant (sw, sb) pair per component in float64 when caller omits precomputed sw_sb."""
+    dev = q_lm.device
+    nc_i = max(1, int(n_comp))
+    out = torch.zeros((2 * nc_i,), device=dev, dtype=torch.float64)
+    if comp_pt is None or comp_lm is None:
+        out[0] = p_row.double().sum() * q_lm.double().sum()
+        out[1] = ((q_lm.double().unsqueeze(1) * B_tgt_T.double()).sum(dim=0) * p_row.double()).sum()
+        return out.contiguous()
+    for ci in range(int(n_comp)):
+        rp = comp_pt == ci; rl = comp_lm == ci
+        if bool(rp.any().item()) and bool(rl.any().item()):
+            pc = p_row[rp].double(); qc = q_lm[rl].double()
+            out[2 * ci] = pc.sum() * qc.sum()
+            out[2 * ci + 1] = ((qc.unsqueeze(1) * B_tgt_T[rl][:, rp].double()).sum(dim=0) * pc).sum()
+    return out.contiguous()
+
+
 def pop_grad_cuda(
     Y: torch.Tensor, Z: torch.Tensor, tv_ex: torch.Tensor, q_lm: torch.Tensor,
     B_tgt_T: torch.Tensor, p_row: torch.Tensor, sums: torch.Tensor, out_pt: torch.Tensor,
     comp_pt: torch.Tensor | None = None, comp_lm: torch.Tensor | None = None, n_comp: int = 1,
     comp_off: torch.Tensor | None = None, comp_cols: torch.Tensor | None = None,
-    b2: float = 1.0,
+    b2: float = 1.0, sw_sb: torch.Tensor | None = None,
+    pt_w: torch.Tensor | None = None, accum: bool = False, zero_sums: bool = True,
 ) -> bool:
-    """Frozen one-ended whole-patch correlation gradient (col-major (L, N) B_tgt_T, shifted 5-moment)."""
+    """Frozen one-ended whole-patch correlation gradient (col-major (L, N) B_tgt_T, shifted 3-moment + precomputed sw_sb)."""
     if (comp_pt is None) != (comp_lm is None):
         return False
     if Y.dtype != torch.float32 or Z.dtype != torch.float32 or B_tgt_T.dtype != torch.float32 or out_pt.dtype != torch.float32:
@@ -1585,9 +1726,15 @@ def pop_grad_cuda(
         return False
     if not (Y.is_contiguous() and Z.is_contiguous() and tv_ex.is_contiguous() and q_lm.is_contiguous() and B_tgt_T.is_contiguous() and p_row.is_contiguous() and out_pt.is_contiguous() and sums.is_contiguous()):
         return False
-    if sums.numel() < 5 * max(1, int(n_comp)):
+    nc_eff = max(1, int(n_comp))
+    if sums.numel() < 3 * nc_eff:
         return False
-    sums.zero_()
+    if sw_sb is None:
+        sw_sb = _compute_sw_sb_cuda(q_lm, B_tgt_T, p_row, comp_pt, comp_lm, int(n_comp))
+    elif sw_sb.dtype != torch.float64 or not sw_sb.is_contiguous() or sw_sb.numel() < 2 * nc_eff:
+        return False
+    if zero_sums:
+        sums.zero_()
     b2_f = max(float(b2), 0.0)
     r0_f = float(b2_f ** 0.5)
     a0_f = float(r0_f ** 0.5)
@@ -1602,15 +1749,103 @@ def pop_grad_cuda(
             return False
         if comp_off.dtype != torch.int32 or comp_cols.dtype != torch.int32 or comp_off.shape != (nc_i + 1,) or not (comp_off.is_contiguous() and comp_cols.is_contiguous()):
             return False
-        if not _launch_ex(_POP_GRAD_COL_SRC, b"pop_stats_cc_csr", (Y, Z, tv_ex, q_lm, B_tgt_T, p_row, comp_pt, comp_off, comp_cols, sums), (N, D, nc_i, b2_f, r0_f, a0_f), blk, 256, fast_math=True):
+        ptw_arg: torch.Tensor | None = None
+        if pt_w is not None:
+            if pt_w.dtype != torch.float32 or pt_w.numel() != N or not pt_w.is_contiguous():
+                return False
+            ptw_arg = pt_w
+        acc_i = 1 if accum else 0
+        if D == 2 and L <= 512:
+            if not _launch_ex(_POP_GRAD_COL_SRC, b"pop_stats_cc_csr2d", (Y, Z, tv_ex, q_lm, B_tgt_T, p_row, comp_pt, comp_off, comp_cols, sums), (N, L, nc_i, b2_f, r0_f, a0_f), blk, 256, fast_math=True):
+                return False
+            return bool(_launch_ex(_POP_GRAD_COL_SRC, b"pop_grad_cc_csr2d", (Y, Z, tv_ex, q_lm, B_tgt_T, comp_pt, comp_off, comp_cols, sums, sw_sb, ptw_arg, out_pt), (N, L, nc_i, acc_i, b2_f, r0_f, a0_f), blk, 256, fast_math=True))
+        if not _launch_ex(_POP_GRAD_COL_SRC, b"pop_stats_cc_csr_nd", (Y, Z, tv_ex, q_lm, B_tgt_T, p_row, comp_pt, comp_off, comp_cols, sums), (N, D, nc_i, b2_f, r0_f, a0_f), blk, 256, fast_math=True):
             return False
-        return bool(_launch_ex(_POP_GRAD_COL_SRC, b"pop_grad_cc_csr", (Y, Z, tv_ex, q_lm, B_tgt_T, comp_pt, comp_off, comp_cols, sums, out_pt), (N, D, nc_i, b2_f, r0_f, a0_f), blk, 256, fast_math=True))
+        return bool(_launch_ex(_POP_GRAD_COL_SRC, b"pop_grad_cc_csr_nd", (Y, Z, tv_ex, q_lm, B_tgt_T, comp_pt, comp_off, comp_cols, sums, sw_sb, ptw_arg, out_pt), (N, D, nc_i, acc_i, b2_f, r0_f, a0_f), blk, 256, fast_math=True))
     if D == 2:
-        if not _launch_ex(_POP_GRAD_COL_SRC, b"pop_stats_2d_col", (Y, Z, tv_ex, q_lm, B_tgt_T, p_row, sums), (N, L, b2_f, r0_f, a0_f), blk, 256, fast_math=True):
+        if not _launch_ex(_POP_GRAD_COL_SRC, b"pop_stats_2d_col3", (Y, Z, tv_ex, q_lm, B_tgt_T, p_row, sums), (N, L, b2_f, r0_f, a0_f), blk, 256, fast_math=True):
             return False
-        return bool(_launch_ex(_POP_GRAD_COL_SRC, b"pop_grad_2d_col", (Y, Z, tv_ex, q_lm, B_tgt_T, sums, out_pt), (N, L, b2_f, r0_f, a0_f), blk, 256, fast_math=True))
+        return bool(_launch_ex(_POP_GRAD_COL_SRC, b"pop_grad_2d_col3", (Y, Z, tv_ex, q_lm, B_tgt_T, sums, sw_sb, out_pt), (N, L, b2_f, r0_f, a0_f), blk, 256, fast_math=True))
     if D == 3:
-        if not _launch_ex(_POP_GRAD_COL_SRC, b"pop_stats_3d_col", (Y, Z, tv_ex, q_lm, B_tgt_T, p_row, sums), (N, L, b2_f, r0_f, a0_f), blk, 256, fast_math=True):
+        if not _launch_ex(_POP_GRAD_COL_SRC, b"pop_stats_3d_col3", (Y, Z, tv_ex, q_lm, B_tgt_T, p_row, sums), (N, L, b2_f, r0_f, a0_f), blk, 256, fast_math=True):
             return False
-        return bool(_launch_ex(_POP_GRAD_COL_SRC, b"pop_grad_3d_col", (Y, Z, tv_ex, q_lm, B_tgt_T, sums, out_pt), (N, L, b2_f, r0_f, a0_f), blk, 256, fast_math=True))
+        return bool(_launch_ex(_POP_GRAD_COL_SRC, b"pop_grad_3d_col3", (Y, Z, tv_ex, q_lm, B_tgt_T, sums, sw_sb, out_pt), (N, L, b2_f, r0_f, a0_f), blk, 256, fast_math=True))
     return False
+
+
+_BARY_MOM_SRC = r"""
+extern "C" __global__ void bary_mom_smem(
+    const float* __restrict__ Y, const long long* __restrict__ lm_idx, const float* __restrict__ B_vals,
+    double* __restrict__ mom, const int N, const int M, const int K, const int D
+) {
+    __shared__ double sm[512 * 5];
+    const int tid = threadIdx.x;
+    const int stride = D + 2;
+    const int tot = M * stride;
+    for (int t = tid; t < tot; t += blockDim.x) sm[t] = 0.0;
+    __syncthreads();
+    const long long i = (long long)blockIdx.x * blockDim.x + tid;
+    if (i < N) {
+        const long long* id_row = lm_idx + i * K;
+        const float* bw_row = B_vals + i * K;
+        const float* yi = Y + i * D;
+        double y2 = 0.0;
+        for (int d = 0; d < D; ++d) { const double yd = (double)yi[d]; y2 += yd * yd; }
+        for (int k = 0; k < K; ++k) {
+            const double w = (double)bw_row[k];
+            const int base = (int)id_row[k] * stride;
+            for (int d = 0; d < D; ++d) atomicAdd(&sm[base + d], w * (double)yi[d]);
+            atomicAdd(&sm[base + D], w * y2);
+            atomicAdd(&sm[base + D + 1], w);
+        }
+    }
+    __syncthreads();
+    for (int t = tid; t < tot; t += blockDim.x) {
+        const double v = sm[t];
+        if (v != 0.0) atomicAdd(&mom[t], v);
+    }
+}
+
+extern "C" __global__ void bary_mom_fin(
+    const double* __restrict__ mom, const float* __restrict__ inv_mass,
+    float* __restrict__ Z_out, float* __restrict__ v_out,
+    const int M, const int D, const float t_var, const float b2
+) {
+    const int m = blockIdx.x * blockDim.x + threadIdx.x;
+    if (m >= M) return;
+    const int stride = D + 2;
+    const double sw = mom[m * stride + D + 1];
+    const double im = (sw > 1e-12) ? (1.0 / sw) : (double)inv_mass[m];
+    double z2 = 0.0;
+    for (int d = 0; d < D; ++d) {
+        const double zd = mom[m * stride + d] * im;
+        Z_out[m * D + d] = (float)zd;
+        z2 += zd * zd;
+    }
+    const double v = fmax(mom[m * stride + D] * im - z2, 0.0);
+    v_out[m] = (float)(v * (double)t_var + (double)b2);
+}
+"""
+
+
+def bary_moments_cuda(
+    Y: torch.Tensor, lm_idx: torch.Tensor, B_vals: torch.Tensor, inv_mass: torch.Tensor,
+    mom_buf: torch.Tensor, Z_out: torch.Tensor, v_out: torch.Tensor,
+    t_var: float = 1.0, b2: float = 0.0,
+) -> bool:
+    """Fused 1-pass float64 smem centroid + parallel-axis variance (M <= 512, D <= 3); falls back cleanly otherwise."""
+    N, D = int(Y.shape[0]), int(Y.shape[1])
+    M = int(inv_mass.shape[0])
+    K = int(lm_idx.shape[1])
+    if M > 512 or D > 3 or N == 0 or M == 0:
+        return False
+    if Y.dtype != torch.float32 or B_vals.dtype != torch.float32 or inv_mass.dtype != torch.float32 or Z_out.dtype != torch.float32 or v_out.dtype != torch.float32 or lm_idx.dtype != torch.int64 or mom_buf.dtype != torch.float64:
+        return False
+    if mom_buf.numel() < M * (D + 2) or Z_out.shape != (M, D) or v_out.shape != (M,):
+        return False
+    if not (Y.is_contiguous() and lm_idx.is_contiguous() and B_vals.is_contiguous() and inv_mass.is_contiguous() and mom_buf.is_contiguous() and Z_out.is_contiguous() and v_out.is_contiguous()):
+        return False
+    mom_buf.zero_()
+    if not _launch_ex(_BARY_MOM_SRC, b"bary_mom_smem", (Y, lm_idx, B_vals, mom_buf), (N, M, K, D), (N + 255) // 256, 256, fast_math=True):
+        return False
+    return bool(_launch_ex(_BARY_MOM_SRC, b"bary_mom_fin", (mom_buf, inv_mass, Z_out, v_out), (M, D, float(t_var), float(b2)), (M + 255) // 256, 256, fast_math=True))

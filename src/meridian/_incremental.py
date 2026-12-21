@@ -352,6 +352,7 @@ def _partial_fit_frozen(model, X_new, *, atlas_size: int, n_update_epochs: int |
         model._Y_ref = Y_ref_all.detach().cpu()
         model._ivf_assign = ivf_a_all.detach().cpu()
         model._list_links = links.detach().cpu()
+        model._sinkhorn_dual = None
         model._ood_state = fit_ood_state(routed_idx, routed_d)
         model._k_eff = int(routed_idx.shape[1])
         model._n_ref = len(X_ref_all)
@@ -542,6 +543,7 @@ def _warm_relax_reference(
         R0_final = float(torch.median(zd[zd > 1e-6]).item()) if (zd > 1e-6).any() else R0
 
     model._list_links = None
+    model._sinkhorn_dual = None
     if atlas:
         from ._atlas import fit_routes
         links, knn_idx_loc, knn_dists_loc = fit_routes(X_t, ivf_centroids, ivf_assign, knn_idx_loc, n_probe_eff)

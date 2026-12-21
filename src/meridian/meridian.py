@@ -244,6 +244,7 @@ def _run_optimization(
     patch_grad_2d_cuda = None
     bary_reduce_cuda = None
     bary_var_cuda = None
+    bary_moments_cuda = None
     pop_grad_cuda = None
     _pop_moments_torch = None
     _pop_grad_torch = None
@@ -254,13 +255,20 @@ def _run_optimization(
     if mass_pt is None:
         inv_lm_cnt = inv_lm_mass
     else:
-        _lm_cnt = torch.zeros_like(lm_mass)
-        _lm_cnt.index_add_(0, lm_idx.long().reshape(-1), B_vals.reshape(-1))
-        inv_lm_cnt = (1.0 / _lm_cnt.clamp_min(1e-8)).contiguous()
+        _lm_cnt = torch.zeros_like(lm_mass, dtype=torch.float64)
+        _lm_cnt.index_add_(0, lm_idx.long().reshape(-1), B_vals.reshape(-1).double())
+        inv_lm_cnt = (1.0 / _lm_cnt.clamp_min(1e-8)).float().contiguous()
     v_live_buf = torch.empty((int(lm_mass.shape[0]),), device=dev, dtype=Y.dtype) if (is_cuda and pop_state is not None) else None
-    _max_pop_nc = max((max(1, int(lv['n_comp'])) for lv in pop_state['levels']), default=1) if pop_state is not None else 1
-    pop_sums = torch.zeros((5 * _max_pop_nc,), device=dev, dtype=torch.float64) if (is_cuda and pop_state is not None) else None
-    g_pool_buf = torch.empty_like(Y) if (is_cuda and pop_state is not None and len(pop_state['levels']) > 1) else None
+    mom_live_buf = torch.empty((int(lm_mass.shape[0]), out_dim + 2), device=dev, dtype=torch.float64) if (is_cuda and pop_state is not None and out_dim <= 3 and int(lm_mass.shape[0]) <= 512) else None
+    _pop_sum_offs = []
+    _pop_sum_tot = 0
+    if pop_state is not None:
+        for _lv in pop_state['levels']:
+            _pop_sum_offs.append(_pop_sum_tot)
+            _pop_sum_tot += 3 * max(1, int(_lv['n_comp']))
+    pop_sums = torch.zeros((max(3, _pop_sum_tot),), device=dev, dtype=torch.float64) if (is_cuda and pop_state is not None) else None
+    _pop_sum_views = [pop_sums[_pop_sum_offs[i]:_pop_sum_offs[i] + 3 * max(1, int(lv['n_comp']))] for i, lv in enumerate(pop_state['levels'])] if (pop_sums is not None and pop_state is not None) else []
+    g_pool_buf = torch.empty_like(Y) if (is_cuda and pop_state is not None and any(lv['cp'] is None for lv in pop_state['levels'][1:])) else None
     z_live_buf = torch.empty((int(lm_mass.shape[0]), out_dim), device=dev, dtype=Y.dtype) if is_cuda else None
     g_patch_buf = torch.empty((int(lm_mass.shape[0]), out_dim), device=dev, dtype=Y.dtype) if is_cuda else None
     B_vals_w = (B_vals * mass_pt.unsqueeze(1)).contiguous() if mass_pt is not None else B_vals
@@ -271,6 +279,7 @@ def _run_optimization(
             CudaAttraction,
             bary_reduce_cuda as _bary_reduce_cuda,
             bary_spread_cuda,
+            bary_moments_cuda as _bary_moments_cuda,
             bary_var_cuda as _bary_var_cuda,
             jacobs_step_cuda,
             lmc_grad_bal_cuda,
@@ -278,6 +287,7 @@ def _run_optimization(
             pop_grad_cuda as _pop_grad_cuda,
         )
         bary_reduce_cuda = _bary_reduce_cuda
+        bary_moments_cuda = _bary_moments_cuda
         bary_var_cuda = _bary_var_cuda
         pop_grad_cuda = _pop_grad_cuda
         if out_dim in (2, 3) and edge_src.numel() > 0:
@@ -353,21 +363,31 @@ def _run_optimization(
         zl_pop = None
         if use_global:
             if pop_state is not None:
-                zl_pop = bary_reduce_cuda(Y, lm_idx, B_vals, inv_lm_cnt, z_live_buf)
-                if zl_pop is None or not bary_var_cuda(Y, zl_pop, lm_idx, B_vals, inv_lm_cnt, v_live_buf, t_var=pop_state['t_var'], b2=0.0):
-                    raise RuntimeError('bary_var_cuda failed inside steady Phase-B step')
-                g_pt_buf.zero_()
+                if mom_live_buf is not None and bary_moments_cuda is not None and bary_moments_cuda(Y, lm_idx, B_vals, inv_lm_cnt, mom_live_buf, z_live_buf, v_live_buf, t_var=pop_state['t_var'], b2=0.0):
+                    zl_pop = z_live_buf
+                else:
+                    zl_pop = bary_reduce_cuda(Y, lm_idx, B_vals, inv_lm_cnt, z_live_buf)
+                    if zl_pop is None or not bary_var_cuda(Y, zl_pop, lm_idx, B_vals, inv_lm_cnt, v_live_buf, t_var=pop_state['t_var'], b2=0.0):
+                        raise RuntimeError('bary_var_cuda failed inside steady Phase-B step')
+                pop_sums.zero_()
+                if not (len(pop_state['levels']) > 0 and pop_state['levels'][0]['cp'] is None):
+                    g_pt_buf.zero_()
                 for li_k, lv in enumerate(pop_state['levels']):
                     if lv['cp'] is not None and lv['n_comp'] <= 0:
                         continue
-                    dst_b = g_pt_buf if (li_k == 0 and lv['pt_w'] is None and len(pop_state['levels']) == 1) else (g_pt_buf if li_k == 0 else g_pool_buf)
-                    ok_lv = pop_grad_cuda(Y, zl_pop, v_live_buf, lv['q_n'], lv['B_tgt'], lv['p_n'], pop_sums, dst_b, comp_pt=lv['cp'], comp_lm=lv['cl'], n_comp=lv['n_comp'], comp_off=lv.get('comp_off'), comp_cols=lv.get('comp_cols'), b2=pop_state['b2'])
-                    if not ok_lv:
-                        raise RuntimeError('pop_grad_cuda failed inside steady Phase-B step')
-                    if lv['pt_w'] is not None:
-                        dst_b.mul_(lv['pt_w'])
-                    if li_k > 0:
-                        g_pt_buf.add_(dst_b)
+                    if lv['cp'] is not None:
+                        ok_lv = pop_grad_cuda(Y, zl_pop, v_live_buf, lv['q_n'], lv['B_tgt'], lv['p_n'], _pop_sum_views[li_k], g_pt_buf, comp_pt=lv['cp'], comp_lm=lv['cl'], n_comp=lv['n_comp'], comp_off=lv.get('comp_off'), comp_cols=lv.get('comp_cols'), b2=pop_state['b2'], sw_sb=lv.get('sw_sb'), pt_w=lv['pt_w'], accum=(li_k > 0), zero_sums=False)
+                        if not ok_lv:
+                            raise RuntimeError('pop_grad_cuda failed inside steady Phase-B step')
+                    else:
+                        dst_b = g_pt_buf if li_k == 0 else g_pool_buf
+                        ok_lv = pop_grad_cuda(Y, zl_pop, v_live_buf, lv['q_n'], lv['B_tgt'], lv['p_n'], _pop_sum_views[li_k], dst_b, b2=pop_state['b2'], sw_sb=lv.get('sw_sb'), zero_sums=False)
+                        if not ok_lv:
+                            raise RuntimeError('pop_grad_cuda failed inside steady Phase-B step')
+                        if lv['pt_w'] is not None:
+                            dst_b.mul_(lv['pt_w'])
+                        if li_k > 0:
+                            g_pt_buf.add_(dst_b)
                 gp = g_pt_buf
             else:
                 y_lm = torch.index_select(Y, 0, lm_pts, out=y_lm_buf)
@@ -598,25 +618,37 @@ def _run_optimization(
         # (c) Unified Coherent Point-to-Landmark & Mass-Weighted Patch-Centroid Correlation
         if phase_b and use_global:
             ramp = 1.0 if warm_start else min(1.0, float(epoch - n_early) / ramp_steps)
+            zl_p = None
             if pop_state is not None:
                 Yc_p = Y.contiguous()
                 g_pt = None
                 if is_cuda and g_pt_buf is not None and bary_reduce_cuda is not None and bary_var_cuda is not None and pop_grad_cuda is not None and out_dim in (2, 3) and Yc_p.dtype == torch.float32 and lm_idx.dtype == torch.int64:
-                    zl_p = bary_reduce_cuda(Yc_p, lm_idx, B_vals, inv_lm_cnt, z_live_buf)
-                    if zl_p is not None and bary_var_cuda(Yc_p, zl_p, lm_idx, B_vals, inv_lm_cnt, v_live_buf, t_var=pop_state['t_var'], b2=0.0):
-                        g_pt_buf.zero_()
+                    if mom_live_buf is not None and bary_moments_cuda is not None and bary_moments_cuda(Yc_p, lm_idx, B_vals, inv_lm_cnt, mom_live_buf, z_live_buf, v_live_buf, t_var=pop_state['t_var'], b2=0.0):
+                        zl_p = z_live_buf; ok_mom = True
+                    else:
+                        zl_p = bary_reduce_cuda(Yc_p, lm_idx, B_vals, inv_lm_cnt, z_live_buf)
+                        ok_mom = zl_p is not None and bary_var_cuda(Yc_p, zl_p, lm_idx, B_vals, inv_lm_cnt, v_live_buf, t_var=pop_state['t_var'], b2=0.0)
+                    if ok_mom:
+                        pop_sums.zero_()
+                        if not (len(pop_state['levels']) > 0 and pop_state['levels'][0]['cp'] is None):
+                            g_pt_buf.zero_()
                         ok_all = True
                         for li_k, lv in enumerate(pop_state['levels']):
                             if lv['cp'] is not None and lv['n_comp'] <= 0:
                                 continue
-                            dst_b = g_pt_buf if li_k == 0 else g_pool_buf
-                            if not pop_grad_cuda(Yc_p, zl_p, v_live_buf, lv['q_n'], lv['B_tgt'], lv['p_n'], pop_sums, dst_b, comp_pt=lv['cp'], comp_lm=lv['cl'], n_comp=lv['n_comp'], comp_off=lv.get('comp_off'), comp_cols=lv.get('comp_cols'), b2=pop_state['b2']):
-                                ok_all = False
-                                break
-                            if lv['pt_w'] is not None:
-                                dst_b.mul_(lv['pt_w'])
-                            if li_k > 0:
-                                g_pt_buf.add_(dst_b)
+                            if lv['cp'] is not None:
+                                if not pop_grad_cuda(Yc_p, zl_p, v_live_buf, lv['q_n'], lv['B_tgt'], lv['p_n'], _pop_sum_views[li_k], g_pt_buf, comp_pt=lv['cp'], comp_lm=lv['cl'], n_comp=lv['n_comp'], comp_off=lv.get('comp_off'), comp_cols=lv.get('comp_cols'), b2=pop_state['b2'], sw_sb=lv.get('sw_sb'), pt_w=lv['pt_w'], accum=(li_k > 0), zero_sums=False):
+                                    ok_all = False
+                                    break
+                            else:
+                                dst_b = g_pt_buf if li_k == 0 else g_pool_buf
+                                if not pop_grad_cuda(Yc_p, zl_p, v_live_buf, lv['q_n'], lv['B_tgt'], lv['p_n'], _pop_sum_views[li_k], dst_b, b2=pop_state['b2'], sw_sb=lv.get('sw_sb'), zero_sums=False):
+                                    ok_all = False
+                                    break
+                                if lv['pt_w'] is not None:
+                                    dst_b.mul_(lv['pt_w'])
+                                if li_k > 0:
+                                    g_pt_buf.add_(dst_b)
                         if ok_all:
                             g_pt = g_pt_buf
                 if g_pt is None:
@@ -692,7 +724,7 @@ def _run_optimization(
 
             if has_patch and W_p is not None and Bp_mat is not None and inv_m_norm is not None:
                 if is_cuda:
-                    Z_live = bary_reduce_cuda(Y, lm_idx, B_vals_w, inv_lm_mass, z_live_buf)
+                    Z_live = zl_p if (zl_p is not None and mass_pt is None) else bary_reduce_cuda(Y, lm_idx, B_vals_w, inv_lm_mass, z_live_buf)
                     if Z_live is None:
                         Z_live = _compute_barycenters(Y, lm_idx, B_vals_w, lm_mass)
                 elif landmarks is not None and mass_pt is None:
@@ -1053,7 +1085,8 @@ class MERIDIAN:
                 step_n = max(256, (1 << 26) // max(D * 8, 1))
                 for a in range(0, N, step_n):
                     b = min(a + step_n, N)
-                    blk_f32 = normalize_rows_float32(X_src[a:b], metric, x_mean, x_scale)
+                    part = X_src if (is_sp and a == 0 and b == N) else X_src[a:b]
+                    blk_f32 = normalize_rows_float32(part, metric, x_mean, x_scale)
                     X_t[a:b] = torch.as_tensor(blk_f32, device=dev, dtype=torch.float32)
 
             k_eff = min(self.n_neighbors, max(1, N - 1))
@@ -1089,6 +1122,13 @@ class MERIDIAN:
 
             knn_idx_loc = knn_idx[:, :k_eff].contiguous()
             knn_dists_loc = knn_dists[:, :k_eff].contiguous()
+            if atlas:
+                from ._atlas import fit_atlas_sinkhorn_dual
+                self._sinkhorn_dual = fit_atlas_sinkhorn_dual(
+                    knn_idx, knn_dists, sample_weights=mass_pt_t, k_tau=k_eff
+                ).cpu()
+            else:
+                self._sinkhorn_dual = None
             if mass_pt_t is not None:
                 mass_pt_t = mass_pt_t * (float(N) / mass_pt_t.sum().clamp_min(1e-12))
             edge_src, edge_dst, edge_w, sigma = calibrate_hybrid_affinities(
@@ -1385,6 +1425,8 @@ class MERIDIAN:
             R0_final = float(torch.median(zd[zd > 1e-6]).item()) if (zd > 1e-6).any() else R0_init
 
         self._list_links = None
+        if not atlas or X_t is None:
+            self._sinkhorn_dual = None
         if atlas and X_t is not None:
             from ._atlas import fit_routes
             links, knn_idx_loc, knn_dists_loc = fit_routes(X_t, ivf_centroids, ivf_assign, knn_idx_loc, n_probe_eff)
@@ -1444,6 +1486,7 @@ class MERIDIAN:
             "m_tilde": self._m_tilde.to(dev),
             "shift_ref": sr,
             "list_links": None if getattr(self, "_list_links", None) is None else self._list_links.to(dev),
+            "sinkhorn_dual": None if getattr(self, "_sinkhorn_dual", None) is None else self._sinkhorn_dual.to(dev),
             "D_macro": None if getattr(self, "_D_macro_ref", None) is None else self._D_macro_ref.to(dev),
             "macro_assign": None if getattr(self, "_macro_assign_ref", None) is None else self._macro_assign_ref.to(dev),
             "ood_state": {k: (v.to(dev) if isinstance(v, torch.Tensor) else v) for k, v in self._ood_state.items()},
@@ -1561,7 +1604,8 @@ class MERIDIAN:
         res_np = {key: np.empty((M, out_dim) if key == "Y" else M, dtype=np.float32) for key in keys}
         for a in range(0, M, q_chunk):
             b = min(a + q_chunk, M)
-            blk = normalize_rows_float32(X_src[a:b], metric, x_mean, x_scale)
+            part = X_src if (is_sp and a == 0 and b == M) else X_src[a:b]
+            blk = normalize_rows_float32(part, metric, x_mean, x_scale)
             X_q = torch.as_tensor(blk, device=dev, dtype=torch.float32)
             q_idx, q_dists = ivf_knn(
                 st["X_ref"], st["ivf_c"], st["ivf_a"], k=k, n_probe=n_probe_eff, exclude_self=False, Q=X_q

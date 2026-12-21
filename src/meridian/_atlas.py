@@ -200,3 +200,72 @@ def fit_routes(x, centers, assignment, neighbors, n_probe):
     # A tie at zero can put self outside the first k+1 candidates.
     keep[:, -1] &= ~keep.all(1)
     return links, ids[keep].view(n, k), dist[keep].view(n, k)
+
+
+@torch.no_grad()
+def fit_atlas_sinkhorn_dual(
+    knn_idx: torch.Tensor,
+    knn_dists: torch.Tensor,
+    sample_weights: torch.Tensor | None = None,
+    *,
+    k_tau: int | None = None,
+    max_iter: int = 30,
+    tol: float = 1e-4,
+) -> torch.Tensor:
+    """Fit frozen log-domain Sinkhorn dual potential f on the atlas k-NN graph.
+
+    Balances column in-degree against target atlas weights w_tilde in float64
+    log-space without extra k-NN queries. Isolated or zero-in-degree atoms keep
+    f_j = 0.0 (never NaN/Inf). Used at query time with exact symmetric
+    square-root marginal scaling p_{j|q} ~ K_{qj} exp(+f_j / 2) (gamma = 0.5; hubs have f_j < 0).
+    """
+    dev = knn_idx.device
+    n, k = int(knn_idx.shape[0]), int(knn_idx.shape[1])
+    if n < 2 or k < 1:
+        return torch.zeros((n,), device=dev, dtype=torch.float32)
+    ai = knn_idx.long()
+    d64 = knn_dists.double()
+    valid = torch.isfinite(d64) & (ai >= 0) & (ai < n)
+    if not bool(valid.any().item()):
+        return torch.zeros((n,), device=dev, dtype=torch.float32)
+    kt = k if k_tau is None else max(1, min(int(k_tau), k))
+    v_tau = valid[:, :kt]
+    d2_val = d64[:, :kt][v_tau].square() if bool(v_tau.any().item()) else d64[valid].square()
+    pos = d2_val[d2_val > 0.0]
+    tau = max(float(torch.median(pos).item()) if pos.numel() > 0 else 1.0, 1e-6)
+    c_mat = torch.where(valid, -(d64.square() / tau), torch.full_like(d64, -1e30))
+    row_has = valid.any(dim=1)
+    if sample_weights is not None:
+        wt = torch.as_tensor(sample_weights, device=dev, dtype=torch.float64).reshape(-1)
+        wt = torch.where(torch.isfinite(wt), wt, torch.ones_like(wt)).clamp_min(1e-8)
+    else:
+        wt = torch.ones((n,), device=dev, dtype=torch.float64)
+    wt = wt * (float(n) / wt.sum().clamp_min(1e-30))
+    log_w = torch.log(wt)
+    f = torch.zeros((n,), device=dev, dtype=torch.float64)
+    ai_safe = ai.clamp(0, n - 1)
+    flat_i = ai_safe.reshape(-1)
+    flat_v = valid.reshape(-1)
+    neg_inf = torch.full((n,), -1e30, device=dev, dtype=torch.float64)
+    zeros_n = torch.zeros((n,), device=dev, dtype=torch.float64)
+    for _ in range(int(max_iter)):
+        g = torch.where(row_has, log_w - torch.logsumexp(c_mat + f[ai_safe], dim=1), zeros_n)
+        val = (c_mat + g.unsqueeze(1)).reshape(-1)
+        val = torch.where(flat_v, val, torch.full_like(val, -1e30))
+        mx = neg_inf.clone()
+        mx.scatter_reduce_(0, flat_i, val, reduce="amax", include_self=True)
+        w_exp = torch.where(flat_v, torch.exp((val - mx[flat_i]).clamp(-60.0, 0.0)), torch.zeros_like(val))
+        sm = zeros_n.clone()
+        sm.scatter_add_(0, flat_i, w_exp)
+        lse = mx + torch.log(sm.clamp_min(1e-30))
+        act = sm > 1e-29
+        f_new = torch.where(act, log_w - lse, zeros_n)
+        act = act & torch.isfinite(f_new)
+        f_new = torch.where(act, f_new, zeros_n)
+        if bool(act.any().item()):
+            f_new = torch.where(act, f_new - f_new[act].mean(), zeros_n)
+        diff = float((f_new - f).abs().max().item())
+        f = f_new
+        if diff < float(tol):
+            break
+    return f.float().contiguous()

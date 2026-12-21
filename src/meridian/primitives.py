@@ -184,7 +184,7 @@ def build_soft_barycenter_weights(
     c_norm = (centroids * centroids).sum(dim=1)
     lm_idx = torch.empty((N, k_eff), device=dev, dtype=torch.long)
     B_vals = torch.empty((N, k_eff), device=dev, dtype=torch.float32)
-    lm_mass = torch.zeros(M0, device=dev, dtype=torch.float32)
+    lm_mass = torch.zeros(M0, device=dev, dtype=torch.float64)
     bs = 65536 if dev.type == "cuda" else 8192
 
     with torch.no_grad():
@@ -200,9 +200,9 @@ def build_soft_barycenter_weights(
             lm_idx[i:i + bs] = idx
             B_vals[i:i + bs] = w
             wm = (w * mass_pt[i:i + bs].unsqueeze(1)) if mass_pt is not None else w
-            lm_mass.scatter_add_(0, idx.reshape(-1), wm.reshape(-1))
+            lm_mass.scatter_add_(0, idx.reshape(-1), wm.reshape(-1).double())
 
-    return lm_idx, B_vals, lm_mass
+    return lm_idx, B_vals, lm_mass.float()
 
 
 def ivf_knn(

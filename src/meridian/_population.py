@@ -176,6 +176,7 @@ def _build_single_target(
     t_var: float = 1.0,
     col_major: bool = True,
     chunk: int = _TILE_ROWS,
+    d_star_col: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Build float32 rank-blended standardized target T (shape (L, N) if col_major else (N, L))."""
     N = int(X_t.shape[0])
@@ -204,31 +205,39 @@ def _build_single_target(
         a_cond.index_add_(0, idx_l.reshape(-1), (B_n * inv_n * alpha_pt.double().unsqueeze(1)).reshape(-1))
         a_cond = a_cond / q_safe
 
-    # Pass 1: store D* in a single (L, N) float32 allocation (no extra (N, L) fp64 matrix!)
-    buf_col = torch.empty((L, N), device=dev, dtype=torch.float32)
-    z_f = z_x.float()
-    v_f = (v_x * float(t_var)).float()
-    small = (N * L) <= _EXACT_SORT_LIMIT
-    K = int(idx_l.shape[1])
-    for a in range(0, N, chunk):
-        b = min(a + chunk, N)
-        xb = X_t[a:b]
-        if small:
-            A = torch.cdist(xb.double(), z_x, compute_mode="donot_use_mm_for_euclid_dist")
-            A = A.square().add_(v_x * float(t_var)).clamp_min(0.0).sqrt()
-        else:
-            A = torch.cdist(xb.float(), z_f, compute_mode="donot_use_mm_for_euclid_dist")
-            A = A.square().add_(v_f).clamp_min(0.0).sqrt()
-        if has_geo and d2_pt is not None and a_cond is not None and alpha_pt is not None:
-            G = torch.zeros((b - a, L), device=dev, dtype=torch.float64)
-            ib = idx_l[a:b]
-            bb = B_n[a:b]
-            for k in range(K):
-                G.addcmul_(d2_pt.index_select(0, ib[:, k]), bb[:, k : k + 1])
-            G.clamp_min_(0.0).sqrt_()
-            ap = 0.5 * (alpha_pt[a:b].double().unsqueeze(1) + a_cond.unsqueeze(0))
-            A = A.double() + ap * (G - A.double())
-        buf_col[:, a:b] = A.float().T
+    # Pass 1: store D* in a single (L, N) float32 allocation (reuse precomputed d_star_col when provided)
+    if d_star_col is not None:
+        buf_col = d_star_col
+    else:
+        buf_col = torch.empty((L, N), device=dev, dtype=torch.float32)
+        z_f = z_x.float()
+        v_f = (v_x * float(t_var)).float()
+        small = (N * L) <= _EXACT_SORT_LIMIT
+        if not small:
+            mu_0 = z_f.mean(dim=0, keepdim=True)
+            z_c = (z_f - mu_0).contiguous()
+            z2_v = (z_c * z_c).sum(dim=1) + v_f
+        K = int(idx_l.shape[1])
+        for a in range(0, N, chunk):
+            b = min(a + chunk, N)
+            xb = X_t[a:b]
+            if small:
+                A = torch.cdist(xb.double(), z_x, compute_mode="donot_use_mm_for_euclid_dist")
+                A = A.square().add_(v_x * float(t_var)).clamp_min(0.0).sqrt()
+            else:
+                xc = xb.float() - mu_0
+                x2 = (xc * xc).sum(dim=1, keepdim=True)
+                A = (x2 + z2_v.unsqueeze(0) - 2.0 * (xc @ z_c.T)).clamp_min(0.0).sqrt()
+            if has_geo and d2_pt is not None and a_cond is not None and alpha_pt is not None:
+                G = torch.zeros((b - a, L), device=dev, dtype=torch.float64)
+                ib = idx_l[a:b]
+                bb = B_n[a:b]
+                for k in range(K):
+                    G.addcmul_(d2_pt.index_select(0, ib[:, k]), bb[:, k : k + 1])
+                G.clamp_min_(0.0).sqrt_()
+                ap = 0.5 * (alpha_pt[a:b].double().unsqueeze(1) + a_cond.unsqueeze(0))
+                A = A.double() + ap * (G - A.double())
+            buf_col[:, a:b] = A.float().T
 
     def _tile_h(a: int, b: int):
         if not has_geo or a_cond is None or alpha_pt is None:
@@ -370,8 +379,85 @@ def _build_single_target(
     if comp_pt is None or comp_lm is None:
         _norm_block(None)
     else:
-        for c in range(n_comp):
-            _norm_block(c)
+        # Vectorized single-pass multi-component normalization when all active (row, col) pairs fit in _EXACT_SORT_LIMIT
+        q_ok_all = q_n > 0.0
+        pt_cnt = torch.bincount(comp_pt.clamp_min(-1).long() + 1, minlength=n_comp + 1)[1:]
+        lm_cnt = torch.bincount(torch.where(q_ok_all, comp_lm, torch.full_like(comp_lm, -1)).clamp_min(-1).long() + 1, minlength=n_comp + 1)[1:]
+        ent_c = (pt_cnt * lm_cnt).cpu().numpy()
+        small_cs = [c for c in range(n_comp) if 0 < int(ent_c[c]) <= _EXACT_SORT_LIMIT]
+        large_cs = [c for c in range(n_comp) if int(ent_c[c]) > _EXACT_SORT_LIMIT]
+        small_tot = sum(int(ent_c[c]) for c in small_cs)
+        if len(small_cs) > 1 and small_tot <= _EXACT_SORT_LIMIT:
+            cp_cpu = comp_pt.cpu().numpy(); cl_cpu = np.where(q_ok_all.cpu().numpy(), comp_lm.cpu().numpy(), -1)
+            r_parts, c_parts, cid_parts = [], [], []
+            for c in small_cs:
+                rc = np.flatnonzero(cp_cpu == c); lc = np.flatnonzero(cl_cpu == c)
+                if len(rc) == 0 or len(lc) == 0:
+                    continue
+                rr = np.repeat(rc, len(lc)); cc = np.tile(lc, len(rc))
+                r_parts.append(rr); c_parts.append(cc); cid_parts.append(np.full(len(rr), c, dtype=np.int64))
+            if r_parts:
+                r_t = torch.as_tensor(np.concatenate(r_parts), device=dev, dtype=torch.long)
+                c_t = torch.as_tensor(np.concatenate(c_parts), device=dev, dtype=torch.long)
+                g_t = torch.as_tensor(np.concatenate(cid_parts), device=dev, dtype=torch.long)
+                v = buf_col[c_t, r_t].double()
+                w = p_n.index_select(0, r_t) * q_n.index_select(0, c_t)
+                if has_geo and a_cond is not None and alpha_pt is not None:
+                    ap = 0.5 * (alpha_pt.index_select(0, r_t).double() + a_cond.index_select(0, c_t))
+                    hv = (1.0 - float(w_iso)) * (1.0 - ap)
+                else:
+                    hv = 1.0 - float(w_iso)
+                # Lexicographic sort by (g_t, v): sort by v stable, then by g_t stable!
+                _, o1 = v.sort(stable=True)
+                g1 = g_t.index_select(0, o1)
+                _, o2 = g1.sort(stable=True)
+                order = o1.index_select(0, o2)
+                gs = g_t.index_select(0, order); vs = v.index_select(0, order); ws = w.index_select(0, order)
+                # Component boundaries & within-component weighted midranks
+                cnt_g = torch.bincount(gs, minlength=n_comp)
+                off_g = torch.cat([cnt_g.new_zeros(1), cnt_g.cumsum(dim=0)])
+                w_tot_g = torch.zeros((n_comp,), device=dev, dtype=torch.float64)
+                w_tot_g.scatter_add_(0, gs, ws)
+                cs_all = torch.cat([ws.new_zeros(1), ws.cumsum(dim=0)])
+                base_w = cs_all.index_select(0, off_g.index_select(0, gs))
+                # Exact tie bounds within each component via run-start/run-end flags!
+                M_act = int(vs.numel())
+                same_prev = torch.zeros((M_act,), device=dev, dtype=torch.bool)
+                if M_act > 1:
+                    same_prev[1:] = (gs[1:] == gs[:-1]) & (vs[1:] == vs[:-1])
+                idx_seq = torch.arange(M_act, device=dev, dtype=torch.long)
+                lo = torch.cummax(torch.where(same_prev, torch.zeros_like(idx_seq), idx_seq), dim=0).values
+                same_next = torch.zeros((M_act,), device=dev, dtype=torch.bool)
+                if M_act > 1:
+                    same_next[:-1] = same_prev[1:]
+                hi_rev = torch.cummax(torch.where(same_next.flip(0), torch.zeros_like(idx_seq), idx_seq), dim=0).values
+                hi = ((M_act - 1) - hi_rev.flip(0)) + 1
+                denom_g = (2.0 * w_tot_g.index_select(0, gs)).clamp_min(1e-30)
+                u = ((cs_all.index_select(0, lo) - base_w) + (cs_all.index_select(0, hi) - base_w)) / denom_g
+                u = torch.where(w_tot_g.index_select(0, gs) > 0.0, u, torch.zeros_like(u))
+                rk = torch.empty_like(u); rk.scatter_(0, order, u)
+                wn = w / w_tot_g.index_select(0, g_t).clamp_min(1e-30)
+                wn = torch.where(w_tot_g.index_select(0, g_t) > 0.0, wn, torch.zeros_like(wn))
+                raw = v.clamp_min(0.0).sqrt()
+
+                def _zs_g(x: torch.Tensor) -> torch.Tensor:
+                    mu_g = torch.zeros((n_comp,), device=dev, dtype=torch.float64)
+                    mu_g.scatter_add_(0, g_t, wn * x)
+                    dx = x - mu_g.index_select(0, g_t)
+                    v_g = torch.zeros((n_comp,), device=dev, dtype=torch.float64)
+                    v_g.scatter_add_(0, g_t, wn * dx * dx)
+                    ok_g = (v_g > 1e-24 * mu_g.square().clamp_min(1.0)).index_select(0, g_t)
+                    sd_g = v_g.clamp_min(0.0).sqrt().index_select(0, g_t)
+                    return torch.where(ok_g, dx / sd_g.clamp_min(1e-30), torch.zeros_like(dx))
+
+                bl = _zs_g((1.0 - hv) * _zs_g(raw) + hv * _zs_g(rk))
+                bl = torch.where(w_tot_g.index_select(0, g_t) > 0.0, bl, torch.zeros_like(bl))
+                buf_col[c_t, r_t] = bl.float()
+            for c in large_cs:
+                _norm_block(c)
+        else:
+            for c in range(n_comp):
+                _norm_block(c)
         for a in range(0, N, chunk):
             b = min(a + chunk, N)
             mk_t = ((comp_pt[a:b].unsqueeze(1) >= 0) & (comp_pt[a:b].unsqueeze(1) == comp_lm.unsqueeze(0)) & (q_n > 0.0).unsqueeze(0)).T
@@ -386,28 +472,27 @@ def _fiedler_cheeger_split(Wa: np.ndarray, da: np.ndarray) -> tuple[float, np.nd
     """Return (lam2, left_idx, right_idx) of minimum-Cheeger-conductance Fiedler split."""
     inv_sd = 1.0 / np.sqrt(da)
     Lsym = np.eye(len(da), dtype=np.float64) - (inv_sd[:, None] * Wa) * inv_sd[None, :]
-    ev, evec = np.linalg.eigh(Lsym)
-    lam2 = max(0.0, float(ev[1]))
-    fvec = inv_sd * evec[:, 1]
+    if len(da) >= 32:
+        from scipy.linalg import eigh as sp_eigh
+        ev, evec = sp_eigh(Lsym, subset_by_index=[1, 1], driver="evr")
+        lam2 = max(0.0, float(ev[0]))
+        v1 = evec[:, 0]
+    else:
+        ev, evec = np.linalg.eigh(Lsym)
+        lam2 = max(0.0, float(ev[1]))
+        v1 = evec[:, 1]
+    fvec = inv_sd * v1
     if len(fvec) > 0 and fvec[int(np.argmax(np.abs(fvec)))] < 0.0:
         fvec = -fvec
     order = np.argsort(fvec, kind="mergesort")
-    tot_v = float(da.sum())
-    in_s = np.zeros(len(da), dtype=bool)
-    vol_s = 0.0
-    cut_s = 0.0
-    best_phi = float("inf")
-    best_k = 1
-    for ki, idx in enumerate(order[:-1]):
-        vol_s += float(da[idx])
-        cut_s += float(da[idx]) - 2.0 * float(Wa[idx, in_s].sum())
-        in_s[idx] = True
-        mv = min(vol_s, tot_v - vol_s)
-        if mv > 1e-12:
-            phi = cut_s / mv
-            if phi < best_phi:
-                best_phi = phi
-                best_k = ki + 1
+    if len(order) <= 2:
+        return lam2, order[:1], order[1:]
+    W_ord = Wa[np.ix_(order, order)]
+    vol_s = np.cumsum(da[order[:-1]])
+    cut_s = vol_s - 2.0 * np.cumsum(np.tril(W_ord, k=-1).sum(axis=1))[:-1]
+    mv = np.minimum(vol_s, float(da.sum()) - vol_s)
+    phi = np.where(mv > 1e-12, cut_s / np.maximum(mv, 1e-12), np.inf)
+    best_k = int(np.argmin(phi)) + 1 if np.any(np.isfinite(phi)) else 1
     return lam2, order[:best_k], order[best_k:]
 
 
@@ -602,11 +687,35 @@ def build_population_state(
     else:
         raw_levels = [{"n_comp": 1, "cp": None, "cl": None, "comp_w": None, "pt_w": None}]
 
+    d_star_shared: torch.Tensor | None = None
+    if len(raw_levels) > 1 and (N * L) <= 4_000_000 and not (alpha_pt is not None and D_init is not None):
+        dev_x = X_t.device
+        d_star_shared = torch.empty((L, N), device=dev_x, dtype=torch.float32)
+        z_f = z_x.float()
+        v_f = (v_x * float(t_var)).float()
+        small_s = (N * L) <= _EXACT_SORT_LIMIT
+        if not small_s:
+            mu_0 = z_f.mean(dim=0, keepdim=True)
+            z_c = (z_f - mu_0).contiguous()
+            z2_v = (z_c * z_c).sum(dim=1) + v_f
+        for a0 in range(0, N, _TILE_ROWS):
+            b0 = min(a0 + _TILE_ROWS, N)
+            xb = X_t[a0:b0]
+            if small_s:
+                A0 = torch.cdist(xb.double(), z_x, compute_mode="donot_use_mm_for_euclid_dist")
+                A0 = A0.square().add_(v_x * float(t_var)).clamp_min(0.0).sqrt()
+            else:
+                xc = xb.float() - mu_0
+                x2 = (xc * xc).sum(dim=1, keepdim=True)
+                A0 = (x2 + z2_v.unsqueeze(0) - 2.0 * (xc @ z_c.T)).clamp_min(0.0).sqrt()
+            d_star_shared[:, a0:b0] = A0.float().T
+
     levels: list[dict] = []
-    for lv in raw_levels:
+    for li_idx, lv in enumerate(raw_levels):
+        d_arg = None if d_star_shared is None else (d_star_shared if li_idx == len(raw_levels) - 1 else d_star_shared.clone())
         tgt, p_n, q_n = _build_single_target(
             X_t, D_init, alpha_pt, w_iso, lm_idx, B_vals, L, z_x, v_x, q_base,
-            comp_pt=lv["cp"], comp_lm=lv["cl"], t_var=t_var, col_major=col_major,
+            comp_pt=lv["cp"], comp_lm=lv["cl"], t_var=t_var, col_major=col_major, d_star_col=d_arg,
         )
         c_off = c_cols = None
         if lv["cl"] is not None and int(lv["n_comp"]) > 0:
@@ -620,9 +729,44 @@ def build_population_state(
             cols = np.concatenate(buckets) if offs[-1] > 0 else np.zeros((0,), dtype=np.int32)
             c_off = torch.as_tensor(offs, device=X_t.device, dtype=torch.int32).contiguous()
             c_cols = torch.as_tensor(cols, device=X_t.device, dtype=torch.int32).contiguous()
+        nc_lv = int(lv["n_comp"])
+        sw_sb = torch.zeros((2 * max(nc_lv, 1),), device=X_t.device, dtype=torch.float64)
+        if nc_lv == 1 and lv["cp"] is None:
+            sp = float(p_n.double().sum().item())
+            sq = float(q_n.double().sum().item())
+            sw_sb[0] = sp * sq
+            sb_acc = 0.0
+            for a0 in range(0, N, _TILE_ROWS):
+                b0 = min(a0 + _TILE_ROWS, N)
+                tb = tgt[:, a0:b0] if col_major else tgt[a0:b0, :].T
+                sb_acc += float(((q_n.double().unsqueeze(1) * tb.double()).sum(dim=0) * p_n[a0:b0].double()).sum().item())
+            sw_sb[1] = sb_acc
+        elif nc_lv > 0 and lv["cp"] is not None:
+            cp_l = lv["cp"].long(); cl_l = lv["cl"].long()
+            valid_p = cp_l >= 0; valid_l = cl_l >= 0
+            ps_c = torch.zeros((nc_lv,), device=X_t.device, dtype=torch.float64)
+            qs_c = torch.zeros((nc_lv,), device=X_t.device, dtype=torch.float64)
+            if bool(valid_p.any().item()):
+                ps_c.scatter_add_(0, cp_l[valid_p], p_n[valid_p].double())
+            if bool(valid_l.any().item()):
+                qs_c.scatter_add_(0, cl_l[valid_l], q_n[valid_l].double())
+            sw_sb[0::2] = ps_c * qs_c
+            sb_c = torch.zeros((nc_lv,), device=X_t.device, dtype=torch.float64)
+            if bool(valid_p.any().item()) and bool(valid_l.any().item()):
+                # Single streamed pass over rows avoids nc_lv Python loops on fragmented graphs (e.g. hier_tree nc=57)!
+                for a0 in range(0, N, _TILE_ROWS):
+                    b0 = min(a0 + _TILE_ROWS, N)
+                    cp_b = cp_l[a0:b0]
+                    vp_b = cp_b >= 0
+                    if not bool(vp_b.any().item()):
+                        continue
+                    tb = tgt[:, a0:b0] if col_major else tgt[a0:b0, :].T  # (L, nb), already 0 outside matching component!
+                    row_s = (q_n.double().unsqueeze(1) * tb.double()).sum(dim=0) * p_n[a0:b0].double()
+                    sb_c.scatter_add_(0, cp_b[vp_b], row_s[vp_b])
+            sw_sb[1::2] = sb_c
         levels.append({
-            "B_tgt": tgt, "p_n": p_n, "q_n": q_n,
-            "n_comp": int(lv["n_comp"]), "cp": lv["cp"], "cl": lv["cl"],
+            "B_tgt": tgt, "p_n": p_n, "q_n": q_n, "sw_sb": sw_sb.contiguous(),
+            "n_comp": nc_lv, "cp": lv["cp"], "cl": lv["cl"],
             "comp_off": c_off, "comp_cols": c_cols,
             "comp_w": lv["comp_w"], "pt_w": lv["pt_w"],
         })
