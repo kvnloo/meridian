@@ -1812,3 +1812,217 @@ def lmc_grad_bal_cpu(y, y_lm, b_tgt, w_row=None):
     has_w = 1 if w_row is not None else 0
     w_arr = w_row.contiguous().numpy() if w_row is not None else np.empty(1, dtype=np.float32)
     return torch.from_numpy(_compute(_lmc_grad_bal_cpu, y.numpy(), y_lm.numpy(), b_tgt.numpy(), w_arr, has_w))
+
+
+@njit(cache=True, parallel=True, fastmath=True)
+def _lmc_pop_grad_2d_cpu(y, z, tv_ex, q_lm, b_tgt, p_row, cp, c_off, c_cols, n_comp, has_comp, b2):
+    n = y.shape[0]
+    L = z.shape[0]
+    sw = np.zeros(n, dtype=np.float64)
+    sd = np.zeros(n, dtype=np.float64)
+    sd2 = np.zeros(n, dtype=np.float64)
+    sb = np.zeros(n, dtype=np.float64)
+    sdb = np.zeros(n, dtype=np.float64)
+    zx = np.ascontiguousarray(z[:, 0])
+    zy = np.ascontiguousarray(z[:, 1])
+    z0 = np.float32(0.0)
+    b2_f = np.float32(max(b2, 0.0))
+    r0_f = np.float32(np.sqrt(max(b2, 0.0)))
+    a0_f = np.float32(np.sqrt(np.sqrt(max(b2, 0.0))))
+    has_b = b2_f > z0
+    eps = np.float32(1e-12)
+    for i in prange(n):
+        ci = int(cp[i]) if has_comp else 0
+        if ci < 0:
+            continue
+        y0 = y[i, 0]; y1 = y[i, 1]
+        tw = z0; td = z0; td2 = z0; tb = z0; tdb = z0
+        j0 = int(c_off[ci]) if has_comp else 0
+        j1 = int(c_off[ci + 1]) if has_comp else L
+        if has_comp:
+            for j in range(j0, j1):
+                l = int(c_cols[j])
+                dx = y0 - zx[l]; dy = y1 - zy[l]
+                e = dx * dx + dy * dy + tv_ex[l]
+                if e < z0:
+                    e = z0
+                r = np.sqrt(e + b2_f); a = np.sqrt(r)
+                da = e / ((r + r0_f) * (a + a0_f)) if has_b else a
+                ql = q_lm[l]; qd = ql * da; bv = b_tgt[i, l]
+                tw += ql; td += qd; td2 += qd * da; tb += ql * bv; tdb += qd * bv
+        else:
+            for l in range(L):
+                dx = y0 - zx[l]; dy = y1 - zy[l]
+                e = dx * dx + dy * dy + tv_ex[l]
+                if e < z0:
+                    e = z0
+                r = np.sqrt(e + b2_f); a = np.sqrt(r)
+                da = e / ((r + r0_f) * (a + a0_f)) if has_b else a
+                ql = q_lm[l]; qd = ql * da; bv = b_tgt[i, l]
+                tw += ql; td += qd; td2 += qd * da; tb += ql * bv; tdb += qd * bv
+        pi = float(p_row[i])
+        sw[i] = float(tw) * pi; sd[i] = float(td) * pi; sd2[i] = float(td2) * pi
+        sb[i] = float(tb) * pi; sdb[i] = float(tdb) * pi
+    mu = np.zeros(n_comp, dtype=np.float64); slope = np.zeros(n_comp, dtype=np.float64)
+    if not has_comp:
+        w0 = sw.sum()
+        if w0 > 0.0:
+            m1 = sd.sum() / w0; m2 = sd2.sum() / w0; mb = sb.sum() / w0; mab = sdb.sum() / w0
+            var = max(m2 - m1 * m1, 0.0)
+            mu[0] = m1
+            if var > 1e-10 * max(m2, 1e-24):
+                slope[0] = (mab - m1 * mb) / var
+    else:
+        cw = np.zeros(n_comp, dtype=np.float64); cd = np.zeros(n_comp, dtype=np.float64)
+        cd2 = np.zeros(n_comp, dtype=np.float64); cb = np.zeros(n_comp, dtype=np.float64)
+        cdb = np.zeros(n_comp, dtype=np.float64)
+        for i in range(n):
+            ci = int(cp[i])
+            if ci >= 0:
+                cw[ci] += sw[i]; cd[ci] += sd[i]; cd2[ci] += sd2[i]; cb[ci] += sb[i]; cdb[ci] += sdb[i]
+        for ci in range(n_comp):
+            if cw[ci] > 0.0:
+                m1 = cd[ci] / cw[ci]; m2 = cd2[ci] / cw[ci]; mb = cb[ci] / cw[ci]; mab = cdb[ci] / cw[ci]
+                var = max(m2 - m1 * m1, 0.0)
+                mu[ci] = m1
+                if var > 1e-10 * max(m2, 1e-24):
+                    slope[ci] = (mab - m1 * mb) / var
+    neg_half_inv_n = np.float32(-0.5 / float(max(n, 1)))
+    one = np.float32(1.0)
+    out = np.zeros_like(y)
+    for i in prange(n):
+        ci = int(cp[i]) if has_comp else 0
+        if ci < 0:
+            continue
+        mu_c = np.float32(mu[ci]); sl_c = np.float32(slope[ci])
+        y0 = y[i, 0]; y1 = y[i, 1]
+        gx = z0; gy = z0
+        j0 = int(c_off[ci]) if has_comp else 0
+        j1 = int(c_off[ci + 1]) if has_comp else L
+        if has_comp:
+            for j in range(j0, j1):
+                l = int(c_cols[j])
+                dx = y0 - zx[l]; dy = y1 - zy[l]
+                e = dx * dx + dy * dy + tv_ex[l]
+                if e < z0:
+                    e = z0
+                d2 = e + b2_f
+                if d2 < eps:
+                    d2 = eps
+                r = np.sqrt(d2); a = np.sqrt(r)
+                da = e / ((r + r0_f) * (a + a0_f)) if has_b else a
+                denom = a * r
+                if denom < eps:
+                    denom = eps
+                wp = neg_half_inv_n * q_lm[l] * (b_tgt[i, l] - sl_c * (da - mu_c)) * (one / denom)
+                gx += wp * dx; gy += wp * dy
+        else:
+            for l in range(L):
+                dx = y0 - zx[l]; dy = y1 - zy[l]
+                e = dx * dx + dy * dy + tv_ex[l]
+                if e < z0:
+                    e = z0
+                d2 = e + b2_f
+                if d2 < eps:
+                    d2 = eps
+                r = np.sqrt(d2); a = np.sqrt(r)
+                da = e / ((r + r0_f) * (a + a0_f)) if has_b else a
+                denom = a * r
+                if denom < eps:
+                    denom = eps
+                wp = neg_half_inv_n * q_lm[l] * (b_tgt[i, l] - sl_c * (da - mu_c)) * (one / denom)
+                gx += wp * dx; gy += wp * dy
+        out[i, 0] = gx; out[i, 1] = gy
+    return out
+
+
+@njit(cache=True, parallel=True, fastmath=True)
+def _lmc_pop_grad_cpu(y, z, tv_ex, q_lm, b_tgt, p_row, cp, c_off, c_cols, n_comp, has_comp, b2):
+    n, d = y.shape
+    L = z.shape[0]
+    sw = np.zeros(n, dtype=np.float64); sd = np.zeros(n, dtype=np.float64); sd2 = np.zeros(n, dtype=np.float64)
+    sb = np.zeros(n, dtype=np.float64); sdb = np.zeros(n, dtype=np.float64)
+    b2_d = max(float(b2), 0.0); r0 = np.sqrt(b2_d); a0 = np.sqrt(r0); has_b = b2_d > 0.0
+    for i in prange(n):
+        ci = int(cp[i]) if has_comp else 0
+        if ci < 0:
+            continue
+        pi = float(p_row[i])
+        tw = 0.0; td = 0.0; td2 = 0.0; tb = 0.0; tdb = 0.0
+        j0 = int(c_off[ci]) if has_comp else 0
+        j1 = int(c_off[ci + 1]) if has_comp else L
+        for j in range(j0, j1):
+            l = int(c_cols[j]) if has_comp else j
+            ql = float(q_lm[l])
+            if ql <= 0.0:
+                continue
+            e = float(tv_ex[l])
+            for c in range(d):
+                df = float(y[i, c] - z[l, c]); e += df * df
+            if e < 0.0:
+                e = 0.0
+            r = np.sqrt(e + b2_d); a = np.sqrt(r)
+            da = e / ((r + r0) * (a + a0)) if has_b else a
+            qd = ql * da; bv = float(b_tgt[i, l])
+            tw += ql; td += qd; td2 += qd * da; tb += ql * bv; tdb += qd * bv
+        sw[i] = tw * pi; sd[i] = td * pi; sd2[i] = td2 * pi; sb[i] = tb * pi; sdb[i] = tdb * pi
+    mu = np.zeros(n_comp, dtype=np.float64); slope = np.zeros(n_comp, dtype=np.float64)
+    cw = np.zeros(n_comp, dtype=np.float64); cd = np.zeros(n_comp, dtype=np.float64)
+    cd2 = np.zeros(n_comp, dtype=np.float64); cb = np.zeros(n_comp, dtype=np.float64); cdb = np.zeros(n_comp, dtype=np.float64)
+    for i in range(n):
+        ci = int(cp[i]) if has_comp else 0
+        if ci >= 0:
+            cw[ci] += sw[i]; cd[ci] += sd[i]; cd2[ci] += sd2[i]; cb[ci] += sb[i]; cdb[ci] += sdb[i]
+    for ci in range(n_comp):
+        if cw[ci] > 0.0:
+            m1 = cd[ci] / cw[ci]; m2 = cd2[ci] / cw[ci]; mb = cb[ci] / cw[ci]; mab = cdb[ci] / cw[ci]
+            var = max(m2 - m1 * m1, 0.0)
+            mu[ci] = m1
+            if var > 1e-10 * max(m2, 1e-24):
+                slope[ci] = (mab - m1 * mb) / var
+    neg_half_inv_n = np.float32(-0.5 / float(max(n, 1)))
+    out = np.zeros_like(y)
+    for i in prange(n):
+        ci = int(cp[i]) if has_comp else 0
+        if ci < 0:
+            continue
+        mu_c = np.float32(mu[ci]); sl_c = np.float32(slope[ci])
+        j0 = int(c_off[ci]) if has_comp else 0
+        j1 = int(c_off[ci + 1]) if has_comp else L
+        for j in range(j0, j1):
+            l = int(c_cols[j]) if has_comp else j
+            ql = float(q_lm[l])
+            if ql <= 0.0:
+                continue
+            e = float(tv_ex[l])
+            for c in range(d):
+                df = float(y[i, c] - z[l, c]); e += df * df
+            if e < 0.0:
+                e = 0.0
+            d2 = max(e + b2_d, 1e-12)
+            r = np.sqrt(d2); a = np.sqrt(r)
+            da = e / ((r + r0) * (a + a0)) if has_b else a
+            denom = max(a * r, 1e-12)
+            wp = np.float32((-0.5 / float(max(n, 1))) * ql * (float(b_tgt[i, l]) - float(sl_c) * (da - float(mu_c))) / denom)
+            for c in range(d):
+                out[i, c] += wp * (y[i, c] - z[l, c])
+    return out
+
+
+def lmc_pop_grad_cpu(y, z, tv_ex, q_lm, b_tgt, p_row, comp_pt=None, comp_lm=None, n_comp: int = 1, comp_off=None, comp_cols=None, b2: float = 1.0):
+    """Frozen one-ended whole-patch correlation gradient on CPU (row-major (N, L) b_tgt)."""
+    has_comp = 1 if (comp_pt is not None and comp_lm is not None) else 0
+    if has_comp and int(n_comp) <= 0:
+        return torch.zeros_like(y)
+    if has_comp and (comp_off is None or comp_cols is None):
+        cl_np = comp_lm.contiguous().numpy(); nc_i = int(n_comp)
+        bks = [np.flatnonzero(cl_np == ci).astype(np.int32) for ci in range(nc_i)]
+        offs = np.zeros((nc_i + 1,), dtype=np.int32)
+        for ci, bk in enumerate(bks): offs[ci + 1] = offs[ci] + len(bk)
+        co_a = offs; cc_a = np.concatenate(bks) if offs[-1] > 0 else np.zeros((0,), dtype=np.int32)
+    else:
+        co_a = comp_off.contiguous().numpy() if has_comp else np.zeros(1, dtype=np.int32)
+        cc_a = comp_cols.contiguous().numpy() if has_comp else np.zeros(1, dtype=np.int32)
+    cp_a = comp_pt.contiguous().numpy() if has_comp else np.zeros(1, dtype=np.int32)
+    fn = _lmc_pop_grad_2d_cpu if int(y.shape[1]) == 2 else _lmc_pop_grad_cpu
+    return torch.from_numpy(_compute(fn, y.contiguous().numpy(), z.contiguous().numpy(), tv_ex.contiguous().numpy(), q_lm.contiguous().numpy(), b_tgt.contiguous().numpy(), p_row.contiguous().numpy(), cp_a, co_a, cc_a, int(max(n_comp, 1)), has_comp, float(b2)))

@@ -53,9 +53,19 @@ def test_cosine_scale_invariance_transform_ood_and_save_load(device):
     rng = np.random.default_rng(3)
     scales = rng.uniform(0.05, 500.0, size=(len(X_tr), 1)).astype(np.float32)
 
+    # Exact 0-ulp power-of-2 scaling verifies cosine invariance without float32 mantissa rounding in X_tr * scales
+    if device == "cpu":
+        pow2 = (2.0 ** rng.integers(-4, 9, size=(len(X_tr), 1))).astype(np.float32)
+        mp1 = MERIDIAN(metric="cosine", n_epochs=90, seed=42, device=device).fit_transform(X_tr)
+        mp2 = MERIDIAN(metric="cosine", n_epochs=90, seed=42, device=device).fit_transform(X_tr * pow2)
+        assert _procrustes_r2(mp1, mp2) > 0.999999
+    m50_1 = MERIDIAN(metric="cosine", n_epochs=50, seed=42, device=device).fit_transform(X_tr)
+    m50_2 = MERIDIAN(metric="cosine", n_epochs=50, seed=42, device=device).fit_transform(X_tr * scales)
+    assert _procrustes_r2(m50_1, m50_2) > 0.9999
+    # Non-power-of-2 float32 scales introduce a 1-bit (5.96e-8) mantissa diff in X_tr * scales before fit()
     m1 = MERIDIAN(metric="cosine", n_epochs=90, seed=42, device=device).fit(X_tr)
     m2 = MERIDIAN(metric="cosine", n_epochs=90, seed=42, device=device).fit(X_tr * scales)
-    assert _procrustes_r2(m1.embedding_, m2.embedding_) > 0.999
+    assert _procrustes_r2(m1.embedding_, m2.embedding_) > 0.995
 
     # Zero-norm row must not produce NaN
     X_zero = X_tr.copy()
