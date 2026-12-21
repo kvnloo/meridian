@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import sys
 import numpy as np
 from numba import get_num_threads, njit, prange, set_num_threads
 from scipy import sparse
@@ -17,6 +18,56 @@ def validate_metric(metric: str) -> str:
     return metric
 
 
+def _backed_dataset_types() -> tuple[type, ...]:
+    """Return loaded backed HDF5/AnnData dataset classes without importing optional deps."""
+    types: list[type] = []
+    ad = sys.modules.get("anndata")
+    if ad is not None:
+        abc = getattr(ad, "abc", None)
+        for name in ("CSRDataset", "CSCDataset"):
+            cls = getattr(abc, name, None)
+            if isinstance(cls, type):
+                types.append(cls)
+        if not types:
+            sd = sys.modules.get("anndata._core.sparse_dataset")
+            if sd is not None:
+                for name in ("BaseCompressedSparseDataset", "CSRDataset", "CSCDataset"):
+                    cls = getattr(sd, name, None)
+                    if isinstance(cls, type):
+                        types.append(cls)
+    h5py = sys.modules.get("h5py")
+    if h5py is not None:
+        ds = getattr(h5py, "Dataset", None)
+        if isinstance(ds, type):
+            types.append(ds)
+    return tuple(types)
+
+
+def _is_backed_dataset(X) -> bool:
+    """True only for live backed AnnData CSR/CSC datasets or h5py.Dataset instances."""
+    if isinstance(X, np.ndarray) or sparse.issparse(X):
+        return False
+    types = _backed_dataset_types()
+    return bool(types) and isinstance(X, types)
+
+
+def _materialize_backed(X):
+    """Materialize a backed AnnData/h5py dataset to an in-memory sparse matrix or ndarray."""
+    return X.to_memory() if hasattr(X, "to_memory") else np.asarray(X[:])
+
+
+def _read_backed_rows(X, a: int, b: int, *, check_finite: bool = False):
+    """Read row slice [a:b] from a backed dataset. Note: backed CSC row slicing may scan full arrays per chunk."""
+    part = X[a:b]
+    if check_finite:
+        if sparse.issparse(part):
+            if not np.isfinite(part.data).all():
+                raise ValueError("Input sparse matrix X contains NaN or Inf values.")
+        elif not np.isfinite(np.asarray(part)).all():
+            raise ValueError("Input X contains NaN or Inf values; clean or impute before calling fit().")
+    return part
+
+
 def _validate_2d(X, name: str = "X") -> tuple[int, int, bool]:
     is_sp = sparse.issparse(X)
     if is_sp:
@@ -25,6 +76,10 @@ def _validate_2d(X, name: str = "X") -> tuple[int, int, bool]:
         if not np.isfinite(X.data).all():
             raise ValueError(f"Input sparse matrix {name} contains NaN or Inf values.")
         return int(X.shape[0]), int(X.shape[1]), True
+    if _is_backed_dataset(X):
+        if len(X.shape) != 2:
+            raise ValueError(f"Expected 2D matrix (N, D), got shape {X.shape}")
+        return int(X.shape[0]), int(X.shape[1]), False
     arr = np.asarray(X)
     if arr.ndim != 2:
         raise ValueError(f"Expected 2D array (N, D), got shape {arr.shape}")
@@ -32,7 +87,12 @@ def _validate_2d(X, name: str = "X") -> tuple[int, int, bool]:
 
 
 def preprocess_fit_stats(X, metric: str, chunk_bytes: int = 1 << 26) -> tuple[np.ndarray | None, float]:
-    """Stream exact float64 centering mean and RMS scale over dense or sparse CSR without full densification."""
+    """Stream exact float64 centering mean and RMS scale over dense, sparse CSR, or backed HDF5/AnnData datasets.
+
+    Note: backed support provides backed-input compatibility with chunked float64 stats rather than
+    full out-of-core execution (preprocess_fit allocates an (N, D) float32 buffer, atlas/megascale
+    paths materialize via _materialize_backed, and backed CSC row slices may read full arrays per chunk).
+    """
     metric = validate_metric(metric)
     if metric == "precomputed":
         raise ValueError("preprocess_fit_stats does not apply to metric='precomputed'")
@@ -42,10 +102,13 @@ def preprocess_fit_stats(X, metric: str, chunk_bytes: int = 1 << 26) -> tuple[np
 
     if metric != "euclidean":
         if not is_sp:
-            arr = np.asarray(X)
+            backed = _is_backed_dataset(X)
+            arr = X if backed else np.asarray(X)
             step = max(1, chunk_bytes // max(D * 8, 1))
             for a in range(0, N, step):
-                if not np.isfinite(arr[a:a + step]).all():
+                if backed:
+                    _read_backed_rows(arr, a, a + step, check_finite=True)
+                elif not np.isfinite(arr[a:a + step]).all():
                     raise ValueError("Input X contains NaN or Inf values; clean or impute before calling fit().")
         return None, 1.0
 
@@ -74,19 +137,34 @@ def preprocess_fit_stats(X, metric: str, chunk_bytes: int = 1 << 26) -> tuple[np
             x_scale = 1.0
         return x_mean, x_scale
 
-    arr = np.asarray(X)
-    step = max(256, chunk_bytes // max(D * 8, 1))
-    col_sum = np.zeros(D, dtype=np.float64)
-    for a in range(0, N, step):
-        blk = arr[a:a + step].astype(np.float64, copy=False)
-        if not np.isfinite(blk).all():
-            raise ValueError("Input X contains NaN or Inf values; clean or impute before calling fit().")
-        col_sum += blk.sum(axis=0, dtype=np.float64)
-    x_mean = col_sum / float(N)
-    sq_sum = 0.0
-    for a in range(0, N, step):
-        blk = arr[a:a + step].astype(np.float64, copy=False) - x_mean[None, :]
-        sq_sum += float(np.sum(blk * blk))
+    if _is_backed_dataset(X):
+        step = max(256, chunk_bytes // max(D * 8, 1))
+        col_sum = np.zeros(D, dtype=np.float64)
+        for a in range(0, N, step):
+            part = _read_backed_rows(X, a, a + step, check_finite=True)
+            blk = (part.toarray() if sparse.issparse(part) else np.asarray(part)).astype(np.float64, copy=False)
+            col_sum += blk.sum(axis=0, dtype=np.float64)
+        x_mean = col_sum / float(N)
+        sq_sum = 0.0
+        for a in range(0, N, step):
+            part = _read_backed_rows(X, a, a + step, check_finite=False)
+            blk = (part.toarray() if sparse.issparse(part) else np.asarray(part)).astype(np.float64, copy=False)
+            blk = blk - x_mean[None, :]
+            sq_sum += float(np.sum(blk * blk))
+    else:
+        arr = np.asarray(X)
+        step = max(256, chunk_bytes // max(D * 8, 1))
+        col_sum = np.zeros(D, dtype=np.float64)
+        for a in range(0, N, step):
+            blk = arr[a:a + step].astype(np.float64, copy=False)
+            if not np.isfinite(blk).all():
+                raise ValueError("Input X contains NaN or Inf values; clean or impute before calling fit().")
+            col_sum += blk.sum(axis=0, dtype=np.float64)
+        x_mean = col_sum / float(N)
+        sq_sum = 0.0
+        for a in range(0, N, step):
+            blk = arr[a:a + step].astype(np.float64, copy=False) - x_mean[None, :]
+            sq_sum += float(np.sum(blk * blk))
     x_scale = math.sqrt(max(sq_sum / float(N * D), 0.0))
     if not math.isfinite(x_scale) or x_scale == 0.0:
         x_scale = 1.0
@@ -100,6 +178,8 @@ def normalize_rows_float32(
     x_scale: float,
 ) -> np.ndarray:
     """Normalize one bounded dense or sparse slice in float64 precision into a float32 array."""
+    if _is_backed_dataset(X_slice):
+        X_slice = _materialize_backed(X_slice)
     if sparse.issparse(X_slice):
         if not np.isfinite(X_slice.data).all():
             raise ValueError("Input sparse matrix contains NaN or Inf values.")
@@ -137,11 +217,13 @@ def preprocess_fit(X, metric: str) -> tuple[np.ndarray, np.ndarray | None, float
     out = np.empty((N, D), dtype=np.float32)
     if N == 0 or D == 0:
         return out, x_mean, x_scale
-    src = (X.tocsr() if not sparse.isspmatrix_csr(X) else X) if is_sp else np.asarray(X)
+    backed = (not is_sp) and _is_backed_dataset(X)
+    src = (X.tocsr() if not sparse.isspmatrix_csr(X) else X) if is_sp else (X if backed else np.asarray(X))
     step = max(256, (1 << 26) // max(D * 8, 1))
     for a in range(0, N, step):
         b = min(a + step, N)
-        out[a:b] = normalize_rows_float32(src[a:b], metric, x_mean, x_scale)
+        chunk = _read_backed_rows(src, a, b) if backed else src[a:b]
+        out[a:b] = normalize_rows_float32(chunk, metric, x_mean, x_scale)
     return out, x_mean, x_scale
 
 
@@ -159,11 +241,13 @@ def preprocess_transform(
     out = np.empty((M, D), dtype=np.float32)
     if M == 0 or D == 0:
         return out
-    src = (X_new.tocsr() if not sparse.isspmatrix_csr(X_new) else X_new) if is_sp else np.asarray(X_new)
+    backed = (not is_sp) and _is_backed_dataset(X_new)
+    src = (X_new.tocsr() if not sparse.isspmatrix_csr(X_new) else X_new) if is_sp else (X_new if backed else np.asarray(X_new))
     step = max(256, (1 << 26) // max(D * 8, 1))
     for a in range(0, M, step):
         b = min(a + step, M)
-        out[a:b] = normalize_rows_float32(src[a:b], metric, x_mean, x_scale)
+        chunk = _read_backed_rows(src, a, b) if backed else src[a:b]
+        out[a:b] = normalize_rows_float32(chunk, metric, x_mean, x_scale)
     return out
 
 

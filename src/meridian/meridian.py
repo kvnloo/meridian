@@ -23,6 +23,8 @@ import torch
 
 from ._macro import macro_target, pair_scale
 from ._metrics import (
+    _is_backed_dataset,
+    _materialize_backed,
     normalize_rows_float32,
     parse_precomputed_fit,
     parse_precomputed_query,
@@ -779,8 +781,9 @@ class MERIDIAN:
         if metric == "precomputed":
             return self._fit_reference(X, atlas=False)
 
-        if sparse.issparse(X):
-            if X.ndim != 2:
+        is_backed = _is_backed_dataset(X)
+        if sparse.issparse(X) or is_backed:
+            if len(X.shape) != 2:
                 raise ValueError(f"Expected 2D sparse matrix (N, D), got shape {X.shape}")
             if X.shape[1] == 0:
                 return self._fit_empty_latent(X.shape[0])
@@ -788,7 +791,7 @@ class MERIDIAN:
                 raise ValueError(f"MERIDIAN requires at least 4 samples, got N={X.shape[0]}")
             if X.shape[0] > self.atlas_size:
                 from .megascale import fit_meridian_megascale
-                return fit_meridian_megascale(self, X, atlas_size=self.atlas_size)
+                return fit_meridian_megascale(self, _materialize_backed(X) if is_backed else X, atlas_size=self.atlas_size)
             return self._fit_reference(X, atlas=False)
 
         X_arr = np.asarray(X)
@@ -887,9 +890,9 @@ class MERIDIAN:
         else:
             # Chunked float64 statistics + single float32 device/host buffer (6x lower RAM/VRAM on wide dense & sparse CSR!)
             is_sp = sparse.issparse(X_arr)
-            if is_sp:
+            if is_sp or _is_backed_dataset(X_arr):
                 N, D = int(X_arr.shape[0]), int(X_arr.shape[1])
-                X_src = X_arr.tocsr() if not sparse.isspmatrix_csr(X_arr) else X_arr
+                X_src = X_arr.tocsr() if (is_sp and not sparse.isspmatrix_csr(X_arr)) else X_arr
             else:
                 X_src = np.asarray(X_arr)
                 if X_src.ndim != 2:
@@ -1383,8 +1386,9 @@ class MERIDIAN:
             return {name: value.cpu().numpy() for name, value in out.items()}
 
         is_sp = sparse.issparse(X_new)
+        is_backed = _is_backed_dataset(X_new)
         if not getattr(self, "has_latent_structure_", True):
-            shp = X_new.shape if is_sp else np.asarray(X_new).shape
+            shp = X_new.shape if (is_sp or is_backed) else np.asarray(X_new).shape
             if len(shp) != 2:
                 raise ValueError(f"Expected 2D matrix (M, 0), got shape {shp}")
             if shp[1] != 0:
@@ -1401,15 +1405,21 @@ class MERIDIAN:
                 out_e["in_dist_support"] = np.zeros(M, dtype=bool)
                 out_e["distortion_kl"] = np.full(M, np.nan, dtype=np.float32)
             return out_e
-        if is_sp:
-            if X_new.ndim != 2:
+        if is_sp or is_backed:
+            if len(X_new.shape) != 2:
                 raise ValueError(f"Expected 2D matrix (M, D), got shape {X_new.shape}")
             if X_new.shape[1] != self._X_ref.shape[1]:
                 raise ValueError(f"Expected {self._X_ref.shape[1]} features, got {X_new.shape[1]}")
             if getattr(self, "_is_atlas", False):
                 from .megascale import project_atlas
-                return project_atlas(self, X_new, n_newton=n_newton, compute_ift=compute_ift, diagnostics=return_diagnostics)
-            X_src = X_new.tocsr() if not sparse.isspmatrix_csr(X_new) else X_new
+                return project_atlas(
+                    self,
+                    _materialize_backed(X_new) if is_backed else X_new,
+                    n_newton=n_newton,
+                    compute_ift=compute_ift,
+                    diagnostics=return_diagnostics,
+                )
+            X_src = X_new.tocsr() if (is_sp and not sparse.isspmatrix_csr(X_new)) else X_new
             M, D = int(X_src.shape[0]), int(X_src.shape[1])
         else:
             X_src = np.asarray(X_new)
