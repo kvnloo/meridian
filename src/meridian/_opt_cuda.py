@@ -554,11 +554,16 @@ def cic_gather_3d_cuda(Y, origin, inv_h_t, mass, Fx, Fy, Fz, scale_t, out, G):
 _SUMS3_F64_CACHE: dict[int, torch.Tensor] = {}
 
 
-def lmc_grad_bal_cuda(Y, Y_lm, B_tgt, sums3, out_pt, w_row=None):
+def lmc_grad_bal_cuda(Y, Y_lm, B_tgt, sums3, out_pt, w_row=None, b_col: bool = False):
     """Balanced landmark-correlation point gradient; callers providing w_row must ensure sum(w_row) == N."""
     N, D = Y.shape
     L = Y_lm.shape[0]
-    if D not in (2, 3):
+    if D not in (2, 3) or N == 0 or L == 0:
+        return False
+    if b_col:
+        if D != 2 or (not B_tgt.is_contiguous()) or B_tgt.shape != (L, N) or Y.dtype != torch.float32 or Y_lm.dtype != torch.float32 or B_tgt.dtype != torch.float32:
+            return False
+    elif B_tgt.shape != (N, L):
         return False
     if sums3.dtype != torch.float64:
         di = Y.device.index if Y.device.index is not None else torch.cuda.current_device()
@@ -572,6 +577,13 @@ def lmc_grad_bal_cuda(Y, Y_lm, B_tgt, sums3, out_pt, w_row=None):
     w_t = w_row.contiguous() if w_row is not None else Y
     blocks = (N + 255) // 256
     if D == 2:
+        if b_col:
+            ok1 = _launch_ex(_LMC_STATS_2D_COL_SRC, b"lmc_stats_2d_col",
+                             (Y, Y_lm, B_tgt, w_t, sums3), (N, L, has_w), blocks, 256, fast_math=True)
+            if not ok1:
+                return False
+            return _launch_ex(_LMC_GRAD_BAL_2D_COL_SRC, b"lmc_grad_bal_2d_col",
+                              (Y, Y_lm, B_tgt, sums3, out_pt), (N, L), blocks, 256, fast_math=True)
         ok1 = _launch_ex(_LMC_STATS_2D_SRC, b"lmc_stats_2d",
                          (Y, Y_lm, B_tgt, w_t, sums3), (N, L, has_w), blocks, 256, fast_math=True)
         if not ok1:
@@ -799,4 +811,328 @@ def rfft_spec_2d_cuda(rho_fft, ker_fft, spec_out, z_raw_out, *, clear_z=True):
         _RFFT_SPEC_2D_SRC, b"rfft_spec_2d",
         (rho_fft, ker_fft, spec_out, z_raw_out),
         (G2, W, sr0, sr1), (G2 * W + 255) // 256, 256, fast_math=True,
+    ))
+
+
+_LMC_STATS_2D_COL_SRC = r"""
+extern "C" __global__ void lmc_stats_2d_col(
+    const float* __restrict__ Y,
+    const float* __restrict__ Y_lm,
+    const float* __restrict__ B_tgt_T,
+    const float* __restrict__ w_row,
+    double* __restrict__ sums3,
+    const int N, const int L, const int has_w
+) {
+    __shared__ double sA[256], sA2[256], sAB[256];
+    __shared__ float syx[256], syy[256];
+    const int tid = threadIdx.x;
+    const long long i = (long long)blockIdx.x * blockDim.x + tid;
+    const bool valid = (i < N);
+    const float y0 = valid ? Y[2 * i] : 0.f;
+    const float y1 = valid ? Y[2 * i + 1] : 0.f;
+    double a_sum = 0.0, a2_sum = 0.0, ab_sum = 0.0;
+    for (int base = 0; base < L; base += 256) {
+        const int ml = base + tid;
+        if (ml < L) {
+            syx[tid] = Y_lm[2 * ml];
+            syy[tid] = Y_lm[2 * ml + 1];
+        }
+        __syncthreads();
+        const int lim = (L - base < 256) ? (L - base) : 256;
+        if (valid) {
+            float ta = 0.f, ta2 = 0.f, tab = 0.f;
+            const float* bp = B_tgt_T + (long long)base * (long long)N + i;
+            for (int k = 0; k < lim; ++k) {
+                const float dx = y0 - syx[k];
+                const float dy = y1 - syy[k];
+                const float r = sqrtf(dx * dx + dy * dy + 1e-6f);
+                const float rp = r + 1e-2f;
+                const float af = sqrtf(rp);
+                ta += af;
+                ta2 += rp;
+                tab += af * bp[(long long)k * (long long)N];
+            }
+            a_sum += (double)ta;
+            a2_sum += (double)ta2;
+            ab_sum += (double)tab;
+        }
+        __syncthreads();
+    }
+    if (valid && has_w) {
+        const double wi = (double)w_row[i];
+        a_sum *= wi; a2_sum *= wi; ab_sum *= wi;
+    }
+    sA[tid] = a_sum; sA2[tid] = a2_sum; sAB[tid] = ab_sum;
+    __syncthreads();
+    for (int st = 128; st > 0; st >>= 1) {
+        if (tid < st) {
+            sA[tid] += sA[tid + st];
+            sA2[tid] += sA2[tid + st];
+            sAB[tid] += sAB[tid + st];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        atomicAdd(&sums3[0], sA[0]);
+        atomicAdd(&sums3[1], sA2[0]);
+        atomicAdd(&sums3[2], sAB[0]);
+    }
+}
+"""
+
+_LMC_GRAD_BAL_2D_COL_SRC = r"""
+extern "C" __global__ void lmc_grad_bal_2d_col(
+    const float* __restrict__ Y,
+    const float* __restrict__ Y_lm,
+    const float* __restrict__ B_tgt_T,
+    const double* __restrict__ sums3,
+    float* __restrict__ out_pt,
+    const int N, const int L
+) {
+    __shared__ float syx[256], syy[256];
+    const int tid = threadIdx.x;
+    const long long i = (long long)blockIdx.x * blockDim.x + tid;
+    const bool valid = (i < N);
+    const double inv_nl_d = 1.0 / ((double)N * (double)L);
+    const double mu_a_d = sums3[0] * inv_nl_d;
+    const double var_d = sums3[1] * inv_nl_d - mu_a_d * mu_a_d;
+    const float inv_nl = (float)inv_nl_d;
+    const float mu_a = (float)mu_a_d;
+    const float sig_a = (float)sqrt(var_d > 1e-12 ? var_d : 1e-12);
+    const float r_inv_sig = (float)((sums3[2] * inv_nl_d) / (double)sig_a) / sig_a;
+    const float y0 = valid ? Y[2 * i] : 0.f;
+    const float y1 = valid ? Y[2 * i + 1] : 0.f;
+    float gx = 0.f, gy = 0.f;
+    for (int base = 0; base < L; base += 256) {
+        const int ml = base + tid;
+        if (ml < L) {
+            syx[tid] = Y_lm[2 * ml];
+            syy[tid] = Y_lm[2 * ml + 1];
+        }
+        __syncthreads();
+        const int lim = (L - base < 256) ? (L - base) : 256;
+        if (valid) {
+            for (int k = 0; k < lim; ++k) {
+                const float dx = y0 - syx[k];
+                const float dy = y1 - syy[k];
+                const float r = sqrtf(dx * dx + dy * dy + 1e-6f);
+                const float a = sqrtf(r + 1e-2f);
+                const float b = B_tgt_T[(long long)(base + k) * (long long)N + i];
+                const float gA = -(b - r_inv_sig * (a - mu_a)) * inv_nl;
+                const float wp = gA / (2.f * a * (r + 1e-2f));
+                gx += wp * dx;
+                gy += wp * dy;
+            }
+        }
+        __syncthreads();
+    }
+    if (valid) {
+        out_pt[2 * i] = gx;
+        out_pt[2 * i + 1] = gy;
+    }
+}
+"""
+
+_EXACT_CAUCHY_2D_SRC = r"""
+extern "C" __global__ void exact_cauchy_rep_2d(
+    const float* __restrict__ Y,
+    const float* __restrict__ mass,
+    float* __restrict__ F_out,
+    double* __restrict__ z_out,
+    const int N, const int has_m, const int bx_n
+) {
+    __shared__ float sx[128], sy[128], sm[128];
+    __shared__ double sz[128];
+    const int bx = blockIdx.x % bx_n;
+    const int by = blockIdx.x / bx_n;
+    const int tid = threadIdx.x;
+    const int i = bx * 128 + tid;
+    const int base = by * 128;
+    const bool valid = (i < N);
+    const float y0 = valid ? Y[2 * i] : 0.f;
+    const float y1 = valid ? Y[2 * i + 1] : 0.f;
+    const float mi = (valid && has_m) ? mass[i] : 1.f;
+    const int j = base + tid;
+    if (j < N) {
+        sx[tid] = Y[2 * j];
+        sy[tid] = Y[2 * j + 1];
+        sm[tid] = has_m ? mass[j] : 1.f;
+    }
+    __syncthreads();
+    float fx = 0.f, fy = 0.f, zi = 0.f;
+    const int lim = (N - base < 128) ? (N - base) : 128;
+    if (valid) {
+        #pragma unroll 8
+        for (int k = 0; k < lim; ++k) {
+            const float dx = y0 - sx[k];
+            const float dy = y1 - sy[k];
+            const float inv = __frcp_rn(1.f + dx * dx + dy * dy);
+            const float kw = inv * sm[k];
+            zi += kw;
+            const float dk = inv * kw;
+            fx += dk * dx;
+            fy += dk * dy;
+        }
+        // Subtract self-term k == i when i falls inside this tile (dx=dy=0 -> inv=1, kw=mi)
+        if (i >= base && i < base + lim) zi -= mi;
+        atomicAdd(&F_out[2 * i], fx * mi);
+        atomicAdd(&F_out[2 * i + 1], fy * mi);
+    }
+    sz[tid] = valid ? ((double)zi * (double)mi) : 0.0;
+    __syncthreads();
+    for (int st = 64; st > 0; st >>= 1) {
+        if (tid < st) sz[tid] += sz[tid + st];
+        __syncthreads();
+    }
+    if (tid == 0) atomicAdd(&z_out[0], sz[0]);
+}
+
+extern "C" __global__ void scale_by_inv_z(
+    float* __restrict__ F_out,
+    const double* __restrict__ z_out,
+    float* __restrict__ z_f32_out,
+    const float num_scale,
+    const int N2
+) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const double z = z_out[0] > 1e-12 ? z_out[0] : 1e-12;
+    if (idx == 0) z_f32_out[0] = (float)z;
+    if (idx < N2) F_out[idx] *= (float)((double)num_scale / z);
+}
+"""
+
+_PATCH_GRAD_2D_SRC = r"""
+extern "C" __global__ void patch_stats_2d(
+    const float* __restrict__ Z,
+    const float* __restrict__ W_p,
+    const float* __restrict__ Bp,
+    double* __restrict__ sums3,
+    const int M
+) {
+    __shared__ double s0[256], s1[256], s2[256];
+    const int i = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float z0 = Z[2 * i], z1 = Z[2 * i + 1];
+    const long long row = (long long)i * (long long)M;
+    double a_s = 0.0, a2_s = 0.0, ab_s = 0.0;
+    for (int j = tid; j < M; j += 256) {
+        const float w = W_p[row + j];
+        if (w != 0.f) {
+            const float dx = z0 - Z[2 * j];
+            const float dy = z1 - Z[2 * j + 1];
+            const float rz = sqrtf(dx * dx + dy * dy + 1e-6f);
+            const double a = (double)sqrtf(rz + 1e-2f);
+            const double wd = (double)w;
+            a_s += wd * a;
+            a2_s += wd * a * a;
+            ab_s += wd * a * (double)Bp[row + j];
+        }
+    }
+    s0[tid] = a_s; s1[tid] = a2_s; s2[tid] = ab_s;
+    __syncthreads();
+    for (int st = 128; st > 0; st >>= 1) {
+        if (tid < st) { s0[tid] += s0[tid + st]; s1[tid] += s1[tid + st]; s2[tid] += s2[tid + st]; }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        atomicAdd(&sums3[0], s0[0]);
+        atomicAdd(&sums3[1], s1[0]);
+        atomicAdd(&sums3[2], s2[0]);
+    }
+}
+
+extern "C" __global__ void patch_grad_2d(
+    const float* __restrict__ Z,
+    const float* __restrict__ W_p,
+    const float* __restrict__ Bp,
+    const float* __restrict__ inv_m_norm,
+    const double* __restrict__ sums3,
+    float* __restrict__ gz_out,
+    const int M
+) {
+    __shared__ float sx[256], sy[256];
+    const int i = blockIdx.x;
+    const int tid = threadIdx.x;
+    const double mu = sums3[0];
+    const double var = sums3[1] - mu * mu;
+    const float mu_f = (float)mu;
+    const float sz = (float)sqrt(var > 1e-12 ? var : 1e-12);
+    const float inv_sz = 1.f / sz;
+    const float rc = (float)(sums3[2] / (double)sz);
+    const float r_inv = rc * inv_sz;
+    const float z0 = Z[2 * i], z1 = Z[2 * i + 1];
+    const long long row = (long long)i * (long long)M;
+    float gx = 0.f, gy = 0.f;
+    for (int j = tid; j < M; j += 256) {
+        const float w = W_p[row + j];
+        if (w != 0.f && j != i) {
+            const float dx = z0 - Z[2 * j];
+            const float dy = z1 - Z[2 * j + 1];
+            const float rz = sqrtf(dx * dx + dy * dy + 1e-6f);
+            const float az = sqrtf(rz + 1e-2f);
+            const float wz = (-w * (Bp[row + j] - r_inv * (az - mu_f))) / (az * (rz + 1e-2f));
+            gx += wz * dx;
+            gy += wz * dy;
+        }
+    }
+    sx[tid] = gx; sy[tid] = gy;
+    __syncthreads();
+    for (int st = 128; st > 0; st >>= 1) {
+        if (tid < st) { sx[tid] += sx[tid + st]; sy[tid] += sy[tid + st]; }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        const float sc = inv_m_norm[i];
+        gz_out[2 * i] = sx[0] * sc;
+        gz_out[2 * i + 1] = sy[0] * sc;
+    }
+}
+"""
+
+
+def exact_cauchy_repulsion_2d_cuda(Y, beta_rep: float, mass_pt, F_out, z_f64_buf, z_f32_buf) -> bool:
+    """Shared-memory-tiled exact O(N^2) 2D Cauchy repulsion (excludes j == i, zero N x N matrix)."""
+    if Y.dtype != torch.float32 or not Y.is_contiguous() or Y.shape[1] != 2:
+        return False
+    N = int(Y.shape[0])
+    if N == 0 or (mass_pt is not None and mass_pt.dtype != torch.float32):
+        return False
+    has_m = 1 if mass_pt is not None else 0
+    m_t = mass_pt.contiguous() if mass_pt is not None else Y
+    F_out.zero_()
+    z_f64_buf.zero_()
+    bx_n = (N + 127) // 128
+    ok1 = _launch_ex(
+        _EXACT_CAUCHY_2D_SRC, b"exact_cauchy_rep_2d",
+        (Y, m_t, F_out, z_f64_buf), (N, has_m, bx_n), bx_n * bx_n, 128, fast_math=True,
+    )
+    if not ok1:
+        return False
+    n2 = 2 * N
+    return bool(_launch_ex(
+        _EXACT_CAUCHY_2D_SRC, b"scale_by_inv_z",
+        (F_out, z_f64_buf, z_f32_buf), (float(-4.0 * beta_rep), n2),
+        (n2 + 255) // 256, 256, fast_math=True,
+    ))
+
+
+def patch_grad_2d_cuda(zl, W_p, Bp_mat, inv_m_norm, sums3, gz_out) -> bool:
+    """Fused 2-pass 2D patch-centroid distance correlation gradient."""
+    if zl.dtype != torch.float32 or not zl.is_contiguous() or zl.shape[1] != 2:
+        return False
+    M = int(zl.shape[0])
+    if M == 0 or not W_p.is_contiguous() or not Bp_mat.is_contiguous() or not inv_m_norm.is_contiguous():
+        return False
+    if W_p.dtype != torch.float32 or Bp_mat.dtype != torch.float32 or inv_m_norm.dtype != torch.float32:
+        return False
+    sums3.zero_()
+    ok1 = _launch_ex(
+        _PATCH_GRAD_2D_SRC, b"patch_stats_2d",
+        (zl, W_p, Bp_mat, sums3), (M,), M, 256, fast_math=True,
+    )
+    if not ok1:
+        return False
+    return bool(_launch_ex(
+        _PATCH_GRAD_2D_SRC, b"patch_grad_2d",
+        (zl, W_p, Bp_mat, inv_m_norm, sums3, gz_out), (M,), M, 256, fast_math=True,
     ))

@@ -212,14 +212,16 @@ def _frozen_reference_relax_new(
             # Full-map repulsion on [Y_ref_frozen, Y_new]; apply ONLY to Y_new!
             out_dim_r = Y_comb.shape[1]
             if out_dim_r == 2:
+                g_inc = (1024 if Y_comb.is_cuda else 512) if model.grid_size is None else int(model.grid_size)
                 grad_rep_all, _ = fft_cauchy_repulsion_2d(
-                    Y_comb, grid_size=model.grid_size, beta_rep=beta_rep,
+                    Y_comb, grid_size=g_inc, beta_rep=beta_rep,
                     return_grid=False, mass_pt=None, core=model.core, step_size=lr,
                 )
             elif out_dim_r == 3:
                 from ._nd import fft_cauchy_repulsion_3d
+                g_inc3 = min(1024 if model.grid_size is None else int(model.grid_size), 80)
                 grad_rep_all, _ = fft_cauchy_repulsion_3d(
-                    Y_comb, grid_size=min(int(model.grid_size), 80),
+                    Y_comb, grid_size=g_inc3,
                     beta_rep=beta_rep, return_grid=False, mass_pt=None, core=model.core, step_size=lr,
                 )
             else:
@@ -526,7 +528,7 @@ def _warm_relax_reference(
             comp=comp, target_comp=target_comp, W_comp=W_comp,
             n_total=n_steps, n_early=0, ramp_steps=1.0,
             early_exag=float(model.early_exag), gamma_macro=float(model.gamma_macro),
-            grid_size=int(model.grid_size), core=bool(model.core), seed=int(model.seed),
+            grid_size=model.grid_size, core=bool(model.core), seed=int(model.seed),
             warm_start=True, self_stop_tol=5e-4,
         )
 

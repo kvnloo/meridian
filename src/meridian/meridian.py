@@ -163,6 +163,15 @@ def _intrinsic_dim_w2d(
         return d_hat, w_iso
 
 
+def _resolve_grid_size(grid_size: int | None, n: int, is_cuda: bool) -> int:
+    """Resolve 2D mesh resolution: 1024 on CUDA; 256 (n <= 16384) / 512 on CPU when None."""
+    if grid_size is not None:
+        return int(grid_size)
+    if is_cuda:
+        return 1024
+    return 256 if n <= 16384 else 512
+
+
 def _run_optimization(
     *,
     Y: torch.Tensor,
@@ -189,7 +198,7 @@ def _run_optimization(
     ramp_steps: float,
     early_exag: float,
     gamma_macro: float,
-    grid_size: int,
+    grid_size: int | None,
     core: bool,
     seed: int,
     warm_start: bool = False,
@@ -226,6 +235,10 @@ def _run_optimization(
     g_pt_buf = None
     y_lm_buf = None
     sums3 = None
+    B_tgt_T = None
+    p_sums3 = None
+    gz_buf = None
+    patch_grad_2d_cuda = None
     bary_reduce_cuda = None
     inv_lm_mass = (1.0 / lm_mass.clamp_min(1e-8)).contiguous()
     z_live_buf = torch.empty((int(lm_mass.shape[0]), out_dim), device=dev, dtype=Y.dtype) if is_cuda else None
@@ -240,6 +253,7 @@ def _run_optimization(
             bary_spread_cuda,
             jacobs_step_cuda,
             lmc_grad_bal_cuda,
+            patch_grad_2d_cuda,
         )
         bary_reduce_cuda = _bary_reduce_cuda
         if out_dim in (2, 3) and edge_src.numel() > 0:
@@ -250,6 +264,9 @@ def _run_optimization(
             sums3 = torch.empty(3, device=dev, dtype=torch.float64)
             if lm_pts is not None:
                 y_lm_buf = torch.empty((int(lm_pts.shape[0]), out_dim), device=dev, dtype=Y.dtype)
+            B_tgt_T = B_tgt.T.contiguous() if (out_dim == 2 and B_tgt is not None and B_mask is None) else None
+            p_sums3 = torch.empty(3, device=dev, dtype=torch.float64) if (out_dim == 2 and has_patch) else None
+            gz_buf = torch.empty((int(W_p.shape[0]), 2), device=dev, dtype=Y.dtype) if (out_dim == 2 and has_patch and W_p is not None) else None
 
 
     vel = torch.zeros_like(Y)
@@ -257,8 +274,8 @@ def _run_optimization(
     lr = max(float(N) / 12.0, 1.0)
     w_glob_eff = 4.8 * gamma_macro
     w_patch_eff = 1.5 * gamma_macro
-    G_main_2d = min(int(grid_size), 256) if N <= 16384 else int(grid_size)
-    grid_3d = min(int(grid_size), 64)
+    G_main_2d = _resolve_grid_size(grid_size, N, is_cuda)
+    grid_3d = min(1024 if grid_size is None else int(grid_size), 64)
     box_cache: dict = {}
 
     mom_switch = min(15, n_total // 3) if warm_start else (n_early + 25)
@@ -275,13 +292,15 @@ def _run_optimization(
         and (not torch.cuda.is_current_stream_capturing())
     )
     cuda_graph: torch.cuda.CUDAGraph | None = None
+    cuda_graph_ref: torch.cuda.CUDAGraph | None = None
     graph_failed = False
+    graph_ref_failed = False
 
-    def _run_steady_phase_b_step():
+    def _run_steady_phase_b_step(refresh_box: bool = False):
         if out_dim == 2:
             gr, _ = fft_cauchy_repulsion_2d(
                 Y, grid_size=G_main_2d, beta_rep=1.0, return_grid=False,
-                mass_pt=mass_pt, core=core, box_cache=box_cache, refresh_box=False,
+                mass_pt=mass_pt, core=core, box_cache=box_cache, refresh_box=refresh_box,
                 exact_small=True,
             )
             zp3, mh3 = 1.0, 0.0
@@ -308,7 +327,12 @@ def _run_optimization(
             g.mul_(inv_mass_col)
         if use_global:
             y_lm = torch.index_select(Y, 0, lm_pts, out=y_lm_buf)
-            lmc_grad_bal_cuda(Y, y_lm, B_tgt, sums3, g_pt_buf, w_row=mass_pt)
+            if B_tgt_T is not None:
+                ok_lmc = lmc_grad_bal_cuda(Y, y_lm, B_tgt_T, sums3, g_pt_buf, w_row=mass_pt, b_col=True)
+            else:
+                ok_lmc = lmc_grad_bal_cuda(Y, y_lm, B_tgt, sums3, g_pt_buf, w_row=mass_pt)
+            if not ok_lmc:
+                raise RuntimeError('lmc_grad_bal_cuda failed inside steady Phase-B step')
             gp = g_pt_buf
             gpb = bary_reduce_cuda(gp, lm_idx, B_vals_w, inv_lm_mass, g_patch_buf)
             bary_spread_cuda(gpb, lm_idx, B_vals, gp, alpha_self=0.5, alpha_spread=0.5)
@@ -319,14 +343,17 @@ def _run_optimization(
             g.add_(gp, alpha=w_glob_eff)
             if has_patch and W_p is not None and Bp_mat is not None and inv_m_norm is not None:
                 zl = bary_reduce_cuda(Y, lm_idx, B_vals_w, inv_lm_mass, z_live_buf)
-                zn = (zl * zl).sum(dim=1)
-                rz_d = torch.sqrt((zn.unsqueeze(1) + zn.unsqueeze(0) - 2.0 * (zl @ zl.T)).clamp_min_(0.0) + 1e-6)
-                az = torch.sqrt(rz_d + 1e-2)
-                az_c = az - (W_p * az).sum()
-                sz = torch.sqrt((W_p * az_c.square()).sum() + 1e-12)
-                rc = (W_p * az_c * Bp_mat).sum() / sz
-                wz = (-W_p * (Bp_mat - rc * (az_c / sz))) / (az * (rz_d + 1e-2))
-                gz = (wz.sum(dim=1, keepdim=True) * zl - (wz @ zl)) * inv_m_norm
+                if patch_grad_2d_cuda is not None and gz_buf is not None and p_sums3 is not None and patch_grad_2d_cuda(zl, W_p, Bp_mat, inv_m_norm, p_sums3, gz_buf):
+                    gz = gz_buf
+                else:
+                    zn = (zl * zl).sum(dim=1)
+                    rz_d = torch.sqrt((zn.unsqueeze(1) + zn.unsqueeze(0) - 2.0 * (zl @ zl.T)).clamp_min_(0.0) + 1e-6)
+                    az = torch.sqrt(rz_d + 1e-2)
+                    az_c = az - (W_p * az).sum()
+                    sz = torch.sqrt((W_p * az_c.square()).sum() + 1e-12)
+                    rc = (W_p * az_c * Bp_mat).sum() / sz
+                    wz = (-W_p * (Bp_mat - rc * (az_c / sz))) / (az * (rz_d + 1e-2))
+                    gz = (wz.sum(dim=1, keepdim=True) * zl - (wz @ zl)) * inv_m_norm
                 bary_spread_cuda(gz, lm_idx, B_vals, g, alpha_self=1.0, alpha_spread=w_patch_eff)
         jacobs_step_cuda(Y, vel, gains, g.contiguous(), lr, 0.8)
         if w_frac is not None:
@@ -334,6 +361,10 @@ def _run_optimization(
         else:
             Y.sub_(Y.mean(dim=0, keepdim=True))
 
+    has_exact_cuda = False
+    if is_cuda and out_dim == 2 and (not core) and Y.dtype == torch.float32:
+        from ._opt_cuda import _get_driver
+        has_exact_cuda = _get_driver() is not None
     Y = Y.contiguous()
     for epoch in range(1, n_total + 1):
         if not warm_start and epoch == n_early + 1:
@@ -343,7 +374,52 @@ def _run_optimization(
         att_scale = 4.0 if phase_b else (4.0 * early_exag)
         c_tail = 0.010 if phase_b else 0.0
         mom = 0.5 if epoch <= mom_switch else 0.8
-        refresh = (epoch <= refresh_until) or ((epoch % 8) == 1)
+        use_exact_2d = (N <= 16384) if has_exact_cuda else (is_cuda and out_dim == 2 and (not core) and N <= 3072)
+        refresh = (epoch <= refresh_until) or ((not use_exact_2d) and ((epoch % 8) == 1))
+        if can_graph and epoch > steady_after and refresh and out_dim == 2 and (not graph_ref_failed) and ("origin" in box_cache) and ("_ker_fft" in box_cache):
+            ran_ref = False
+            if cuda_graph_ref is not None:
+                with torch.cuda.device(dev):
+                    cuda_graph_ref.replay()
+                ran_ref = True
+            else:
+                try:
+                    from ._opt_cuda import _get_driver
+                    if _get_driver() is None or (cuda_att is None and edge_src.numel() > 0):
+                        raise RuntimeError("CUDA graph unavailable")
+                    with torch.cuda.device(dev):
+                        g_pool, s_cap = _get_cuda_graph_ctx(dev)
+                        s_cap.wait_stream(torch.cuda.current_stream(dev))
+                        with torch.cuda.stream(s_cap):
+                            _run_steady_phase_b_step(refresh_box=True)
+                        torch.cuda.current_stream(dev).wait_stream(s_cap)
+                        ran_ref = True
+                        g_cap = torch.cuda.CUDAGraph()
+                        with torch.cuda.stream(s_cap):
+                            g_cap.capture_begin(pool=g_pool)
+                            try:
+                                _run_steady_phase_b_step(refresh_box=True)
+                            finally:
+                                g_cap.capture_end()
+                        cuda_graph_ref = g_cap
+                except RuntimeError:
+                    graph_ref_failed = True
+                    cuda_graph_ref = None
+            if ran_ref:
+                if self_stop_tol > 0.0 and epoch >= stop_after and (epoch % 10) == 0:
+                    if w_frac is not None:
+                        v_rms = float(torch.sqrt((w_frac.squeeze(1) * (vel * vel).sum(dim=1)).sum()).item())
+                        y_rms = max(float(torch.sqrt((w_frac.squeeze(1) * (Y * Y).sum(dim=1)).sum()).item()), 1e-6)
+                    else:
+                        v_rms = float(torch.sqrt((vel * vel).sum(dim=1).mean()).item())
+                        y_rms = max(float(torch.sqrt((Y * Y).sum(dim=1).mean()).item()), 1e-6)
+                    if (v_rms / y_rms) < self_stop_tol:
+                        settled += 1
+                        if settled >= 3:
+                            break
+                    else:
+                        settled = 0
+                continue
         if can_graph and (not graph_failed) and (not refresh) and epoch > steady_after:
             ran_step = False
             if cuda_graph is not None:
@@ -487,7 +563,7 @@ def _run_optimization(
                 r_c = ((A_c * B_tgt).sum() / cnt_m) / sig_a
                 w_l = (-(B_tgt - r_c * (A_c / sig_a)) * mf / cnt_m) / (2.0 * A_l * (R_l + 1e-2))
                 g_pt = (w_l.unsqueeze(-1) * diff_l).sum(dim=1)
-            elif is_cuda and g_pt_buf is not None and lmc_grad_bal_cuda(Y.contiguous(), Y_lm, B_tgt, sums3, g_pt_buf, w_row=mass_pt):
+            elif is_cuda and g_pt_buf is not None and (lmc_grad_bal_cuda(Y.contiguous(), Y_lm, B_tgt_T, sums3, g_pt_buf, w_row=mass_pt, b_col=True) if B_tgt_T is not None else lmc_grad_bal_cuda(Y.contiguous(), Y_lm, B_tgt, sums3, g_pt_buf, w_row=mass_pt)):
                 g_pt = g_pt_buf
             elif dev.type == "cpu":
                 g_pt = lmc_grad_bal_cpu(Y.contiguous(), Y_lm, B_tgt, w_row=mass_pt)
@@ -538,15 +614,18 @@ def _run_optimization(
                     Z_live = landmarks.reduce(Y)
                 else:
                     Z_live = _compute_barycenters(Y, lm_idx, B_vals_w, lm_mass)
-                zn = (Z_live * Z_live).sum(dim=1)
-                Rz = torch.sqrt((zn.unsqueeze(1) + zn.unsqueeze(0) - 2.0 * (Z_live @ Z_live.T)).clamp_min_(0.0) + 1e-6)
-                Az = torch.sqrt(Rz + 1e-2)
-                Az_c = Az - (W_p * Az).sum()
-                sig_z = torch.sqrt((W_p * Az_c.square()).sum() + 1e-12)
-                rz = (W_p * Az_c * Bp_mat).sum() / sig_z
-                wz = (-W_p * (Bp_mat - rz * (Az_c / sig_z))) / (Az * (Rz + 1e-2))
-                gZ = wz.sum(dim=1, keepdim=True) * Z_live - (wz @ Z_live)
-                gZ_pt = gZ * inv_m_norm
+                if patch_grad_2d_cuda is not None and gz_buf is not None and p_sums3 is not None and patch_grad_2d_cuda(Z_live, W_p, Bp_mat, inv_m_norm, p_sums3, gz_buf):
+                    gZ_pt = gz_buf
+                else:
+                    zn = (Z_live * Z_live).sum(dim=1)
+                    Rz = torch.sqrt((zn.unsqueeze(1) + zn.unsqueeze(0) - 2.0 * (Z_live @ Z_live.T)).clamp_min_(0.0) + 1e-6)
+                    Az = torch.sqrt(Rz + 1e-2)
+                    Az_c = Az - (W_p * Az).sum()
+                    sig_z = torch.sqrt((W_p * Az_c.square()).sum() + 1e-12)
+                    rz = (W_p * Az_c * Bp_mat).sum() / sig_z
+                    wz = (-W_p * (Bp_mat - rz * (Az_c / sig_z))) / (Az * (Rz + 1e-2))
+                    gZ = wz.sum(dim=1, keepdim=True) * Z_live - (wz @ Z_live)
+                    gZ_pt = gZ * inv_m_norm
                 if is_cuda and bary_spread_cuda(gZ_pt, lm_idx, B_vals, grad, alpha_self=1.0, alpha_spread=w_patch_eff * ramp):
                     pass
                 elif landmarks is not None:
@@ -604,6 +683,10 @@ def _run_optimization(
         with torch.cuda.device(dev):
             cuda_graph.reset()
         cuda_graph = None
+    if cuda_graph_ref is not None:
+        with torch.cuda.device(dev):
+            cuda_graph_ref.reset()
+        cuda_graph_ref = None
     return Y
 
 
@@ -621,7 +704,7 @@ class MERIDIAN:
         gamma_macro: float = 1.0,
         early_exag: float = 12.0,
         init_radius: float = 1.0,
-        grid_size: int = 512,
+        grid_size: int | None = None,
         n_epochs: int = 700,
         init: str = "pca",
         n_probe: int = 32,
@@ -638,7 +721,7 @@ class MERIDIAN:
             raise ValueError(f"n_components must be an integer >= 2, got {n_components!r}")
         if atlas_size < 4:
             raise ValueError(f"atlas_size must be >= 4, got {atlas_size}")
-        if grid_size < 4:
+        if grid_size is not None and grid_size < 4:
             raise ValueError(f"grid_size must be >= 4, got {grid_size}")
         if not (0.0 <= float(compression) < 1.0):
             raise ValueError(f"compression must be in [0, 1), got {compression}")
@@ -1187,7 +1270,7 @@ class MERIDIAN:
                 comp=comp, target_comp=target_comp, W_comp=W_comp,
                 n_total=n_total, n_early=n_early, ramp_steps=ramp_steps,
                 early_exag=float(self.early_exag), gamma_macro=float(self.gamma_macro),
-                grid_size=int(self.grid_size), core=bool(self.core), seed=int(self.seed),
+                grid_size=self.grid_size, core=bool(self.core), seed=int(self.seed),
                 warm_start=False, self_stop_tol=5e-4,
                 mass_pt=mass_pt_t, B_mask=B_mask,
             )

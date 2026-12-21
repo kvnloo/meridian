@@ -226,12 +226,12 @@ def test_smacof_cpu_null_mode_truncated_and_matches_cuda_rule():
     """CPU _smacof must truncate the Laplacian zero mode at 1e-12 (monotone stress, matching CUDA eigh)."""
     from meridian.geodesic import _smacof, _classical_mds2, _pairdist
 
-    rng = np.random.default_rng(11)
-    n = 60
+    rng = np.random.default_rng(3)
+    n = 384
     pts = rng.uniform(0.0, 20.0, (n, 2))
     G = _pairdist(pts) * (1.0 + 0.05 * rng.standard_normal((n, n)))
     G = 0.5 * (G + G.T); np.fill_diagonal(G, 0.0); G = np.maximum(G, 0.0)
-    m = rng.uniform(10.0, 500.0, n)
+    m = rng.uniform(10.0, 110.0, n)
     W = m[:, None] * m[None, :]; np.fill_diagonal(W, 0.0)
     Z0 = _classical_mds2(G, m)
 
@@ -251,3 +251,8 @@ def test_smacof_cpu_null_mode_truncated_and_matches_cuda_rule():
     null_gain = float(np.ones(n) @ L_pinv @ np.ones(n)) / n
     assert abs(null_gain) < 1e-12
     assert float(np.max(np.abs(np.linalg.pinv(L, rcond=1e-12, hermitian=True) - L_pinv))) < 1e-14
+
+    # Direct convergence property: after 400 steps, one more step moves the chart by < 1e-6
+    Z400 = _smacof(G, W, Z0, steps=400, dev=torch.device("cpu"))
+    Z401 = _smacof(G, W, Z400, steps=1, dev=torch.device("cpu"))
+    assert float(np.linalg.norm(Z401 - Z400)) <= 1e-6 * max(float(np.linalg.norm(Z400)), 1.0)

@@ -79,7 +79,7 @@ def _batch_budget_bytes(dev: torch.device, override: int | None = None) -> int:
     if dev.type == "cuda":
         try:
             free_b, _ = torch.cuda.mem_get_info(dev)
-            return max(0, int(free_b) // 8)
+            return max(0, min(int(free_b) // 8, 64 * 1024 * 1024))
         except Exception:
             return _CPU_BATCH_BUDGET_BYTES
     return _CPU_BATCH_BUDGET_BYTES

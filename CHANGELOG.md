@@ -2,6 +2,18 @@
 
 All notable changes to MERIDIAN (`meridian-embed`). Benchmarks for each release are in the [README](README.md).
 
+## 0.12.0 — 2026-12-20
+
+Major GPU speed, memory, and resolution upgrade with zero new dataset-specific tuning knobs.
+
+### Changed
+- **Peak GPU VRAM cut 2–3×:** Bounded `ivf_knn` CUDA query chunking to a 256 MiB buffer (`[256, 4096]`, multiple of 256) and freed `d2` after `topk`; freed dead intermediates in `calibrate_hybrid_affinities` with in-place `p_gauss` scaling; capped `geodesic.py` CUDA batch budget to `min(free_vram // 8, 64 MiB)` (1.3M mouse brain: 6,555 → 2,229 MiB; 13.9M atlas: 6,766 → 2,459 MiB; 71-dataset mean: 0.694 → 0.391 GB, mean-of-max 3.936 → 2.325 GB, worst seed 4.849 → 2.325 GB).
+- **Fused CUDA kernels and graphed box refresh:** Added 2D-tiled shared-memory `exact_cauchy_repulsion_2d_cuda` (`128×128` blocks, zero N×N matrix), column-major coalesced `lmc_grad_bal_cuda(..., b_col=True)` with tiled landmarks, tile-level float→double accumulation, and 64-bit offsets, fused 2-pass `patch_grad_2d_cuda`, two contiguous `torch.topk` calls in `robust_quantile_bounds` (when `k_lo2 <= 2048`), and a second CUDA graph (`cuda_graph_ref`) for steady-state `refresh_box=True` epochs sharing `g_pool` with `cuda_graph`.
+- **Higher default resolution and exact repulsion crossover:** Raised tiled exact CUDA 2D Cauchy repulsion crossover from N ≤ 3,072 to N ≤ 16,384 (keeping PyTorch GEMM fallback strictly at N ≤ 3,072), changed default `grid_size` to `None`, resolving to `1024` on CUDA (removing the `256`-cell cap) and `256` (`N <= 16,384`) / `512` (`N > 16,384`) on CPU (preserving 0.11.0 CPU speed and bit-identity; frozen-reference `partial_fit` resolves `None` to 512 on CPU as in 0.11.0; explicit `grid_size = K` — including 512 in saved 0.11.0 checkpoints — is always honored). Added pre-loop `has_exact_cuda` guard in `_run_optimization`.
+- **71-dataset benchmark:** Overall #1/15 rank improved 3.8763 → 3.8390 (3-seed 3.9256 vs. AnchorMap 4.2669), winning 7/7 ranking metrics by mean rank (including `knn10` 0.4784 vs. 0.4765); median wall time dropped 35.7% (0.425 → 0.274 s), mean wall time dropped 20.0% (0.527 → 0.422 s).
+- **Test and docs polish:** Strengthened `test_smacof_cpu_null_mode_truncated_and_matches_cuda_rule` to `n = 384, seed = 3, uniform(10, 110)` (verified to fail on pre-fix `63bd5286`) plus direct one-step residual `< 1e-6` after 400 steps; added `tests/test_v012_perf_parity.py` (6 parity/resolution/guard tests; 157/157 pytest passed); documented `256 MiB`, `64 MiB`, `k_lo2 <= 2048`, `N <= 16,384`, `grid_size = 1024`, `cuda_graph_ref`, and the 80-step SMACOF sweep in `docs/design-constants.md`.
+- **Open constant cliffs remaining:** 3 (`_incremental.py:608-609`, `meridian.py:319,321,375`, `geodesic.py:36`).
+
 ## 0.11.0 — 2026-12-20
 
 Focused release delivering seed-independent, dimension-aware geodesic unrolling (with device-batched, zero-fixed-D smaller-side `eigvalsh` and sparse patch counts, cutting 71-dataset mean wall time by 10.7% vs. 0.10.1), joint `partial_fit` support for unrolling sheets, empty `(N, 0)` latent handling, and two kernel bug fixes. Keeps 0.10.1's exact global-Z repulsion, `grid_size = 512`, and Phase-B `c_tail = 0.010` untouched (outputs are bit-identical to 0.10.1 on warm-cache single-thread CPU whenever `alpha_geo = 0`).

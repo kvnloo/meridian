@@ -249,7 +249,11 @@ def ivf_knn(
         q_norm = x_norm if not query_mode else (Q_t * Q_t).sum(dim=1)
         knn_idx = torch.empty((M_q, k_eff), device=dev, dtype=torch.long)
         knn_dists = torch.empty((M_q, k_eff), device=dev, dtype=torch.float32)
-        bs = 4096 if dev.type == "cuda" else 1024
+        if dev.type == "cuda":
+            raw_bs = (256 * 1024 * 1024) // max(N * 4, 1)
+            bs = max(256, min(4096, (raw_bs // 256) * 256))
+        else:
+            bs = 1024
         far_norm = far_norm_threshold(X.dtype) if query_mode else 0.0
         far_sq = far_norm * far_norm
         any_far = bool((~(q_norm <= far_sq)).any().item()) if query_mode else False
@@ -292,8 +296,10 @@ def ivf_knn(
                 rows = torch.arange(j - i, device=dev)
                 d2[rows, rows + i] = float("inf")
             vals, idx = torch.topk(d2, k=k_eff, dim=1, largest=False)
+            del d2
             knn_idx[i:j] = idx
             knn_dists[i:j] = torch.sqrt(vals.clamp_min_(0.0))
+            del vals, idx
     return knn_idx, knn_dists
 
 
@@ -539,10 +545,12 @@ def calibrate_hybrid_affinities(
             logits = torch.where(safe_valid, -d2_rel * torch.exp(-0.5 * (log_lo + log_hi)), neg_inf)
             p_gauss = torch.softmax(logits, dim=1) * vf
 
-        p_comb = (1.0 - mix) * p_gauss
-        p_comb[:, :kl] = p_comb[:, :kl] + mix * p_loc
+        p_gauss.mul_(1.0 - mix)
+        p_gauss[:, :kl].add_(p_loc, alpha=mix)
+        del p_loc, p_loc_raw, d2_rel
+        p_comb = p_gauss
         if mass_pt is not None:
-            p_comb = p_comb * mass_pt.unsqueeze(1)
+            p_comb.mul_(mass_pt.unsqueeze(1))
 
         src = torch.arange(N, device=dev, dtype=torch.long).unsqueeze(1).expand(N, k_all).reshape(-1)
         dst = knn_idx.reshape(-1)
@@ -550,6 +558,7 @@ def calibrate_hybrid_affinities(
         if valid is not None:
             mask = valid.reshape(-1) & (src != dst)
             src, dst, w = src[mask], dst[mask], w[mask]
+            del mask
             if src.numel() == 0:
                 empty_i = torch.empty(0, device=dev, dtype=torch.long)
                 empty_w = torch.empty(0, device=dev, dtype=torch.float32)
@@ -557,27 +566,32 @@ def calibrate_hybrid_affinities(
 
         u = torch.minimum(src, dst)
         v = torch.maximum(src, dst)
+        del src, dst
         keys = u * N + v
         order = torch.argsort(keys)
         keys_s = keys[order]
-        u_s = u[order]
-        v_s = v[order]
-        w_s = w[order]
-
+        del keys
         same_next = torch.zeros(keys_s.shape[0], device=dev, dtype=torch.bool)
         same_next[:-1] = keys_s[:-1] == keys_s[1:]
+        del keys_s
         same_prev = torch.zeros_like(same_next)
         same_prev[1:] = same_next[:-1]
-
-        w_merged = w_s.clone()
-        idx_dup = torch.nonzero(same_next, as_tuple=False).squeeze(1)
-        if idx_dup.numel() > 0:
-            w_merged[idx_dup] = w_s[idx_dup] + w_s[idx_dup + 1]
-
         keep = ~same_prev
-        u_u = u_s[keep]
-        v_u = v_s[keep]
-        w_u = w_merged[keep]
+        del same_prev
+        idx_dup = torch.nonzero(same_next, as_tuple=False).squeeze(1)
+        del same_next
+        w_s = w[order]
+        del p_comb, p_gauss, w
+        if idx_dup.numel() > 0:
+            w_s[idx_dup] = w_s[idx_dup] + w_s[idx_dup + 1]
+        del idx_dup
+        w_u = w_s[keep]
+        del w_s
+        ord_k = order[keep]
+        del order, keep
+        u_u = u[ord_k]
+        v_u = v[ord_k]
+        del u, v, ord_k
 
         edge_src = torch.cat([u_u, v_u], dim=0)
         edge_dst = torch.cat([v_u, u_u], dim=0)
@@ -695,6 +709,15 @@ def robust_quantile_bounds(Y: torch.Tensor, q: float = 0.001) -> tuple[torch.Ten
     k_lo2 = max(1, min(N, idx0 + 2))
     k_hi1 = max(1, min(N, N - idx0))
     k_hi2 = max(1, min(N, N - idx0 - 1))
+    if Y.device.type == "cuda" and k_lo2 <= 2048:
+        Yt = Y.transpose(0, 1).contiguous()
+        vl = torch.topk(Yt, k=k_lo2, dim=1, largest=False, sorted=True).values
+        vh = torch.topk(Yt, k=k_lo2, dim=1, largest=True, sorted=True).values
+        i1 = k_lo1 - 1
+        i2 = k_lo2 - 1
+        lo = (1.0 - frac) * vl[:, i1] + frac * vl[:, i2]
+        hi = (1.0 - frac) * vh[:, i1] + frac * vh[:, i2]
+        return lo, hi
     lo = (1.0 - frac) * torch.kthvalue(Y, k_lo1, dim=0).values + frac * torch.kthvalue(Y, k_lo2, dim=0).values
     hi = (1.0 - frac) * torch.kthvalue(Y, k_hi1, dim=0).values + frac * torch.kthvalue(Y, k_hi2, dim=0).values
     return lo, hi
@@ -717,7 +740,7 @@ def fft_cauchy_repulsion_2d(
 ) -> tuple[torch.Tensor, float] | tuple[torch.Tensor, float, dict]:
     """2D particle-mesh Cauchy repulsion on a robust quantile bulk-support domain.
 
-    When exact_small=True on CUDA for N <= 3072 (pure Cauchy mode, no frozen grid
+    When exact_small=True on CUDA for N <= 16384 (tiled CUDA kernel; PyTorch fallback <= 3072,
     requested), evaluates exact O(N^2) pairwise Cauchy repulsion via GEMM. Otherwise,
     defines the FFT mesh over the robust bulk domain [q_0.001, q_0.999] with 14%
     margin (exact [min, max] for N < 16) so extreme heavy-tailed outliers never
@@ -730,6 +753,25 @@ def fft_cauchy_repulsion_2d(
     G2 = 2 * G
 
     with torch.no_grad():
+        if exact_small and dev.type == "cuda" and not return_grid and not core and N <= 16384:
+            from ._opt_cuda import exact_cauchy_repulsion_2d_cuda
+            if Y.dtype == torch.float32:
+                Yc = Y if Y.is_contiguous() else Y.contiguous()
+                if box_cache is not None and box_cache.get("_ex_n") == N and box_cache["_ex_f"].device == dev:
+                    f_buf = box_cache["_ex_f"]
+                    z64_buf = box_cache["_ex_z64"]
+                    z32_buf = box_cache["_ex_z32"]
+                else:
+                    f_buf = torch.empty_like(Yc)
+                    z64_buf = torch.empty(1, device=dev, dtype=torch.float64)
+                    z32_buf = torch.empty(1, device=dev, dtype=torch.float32)
+                    if box_cache is not None:
+                        box_cache["_ex_n"] = N
+                        box_cache["_ex_f"] = f_buf
+                        box_cache["_ex_z64"] = z64_buf
+                        box_cache["_ex_z32"] = z32_buf
+                if exact_cauchy_repulsion_2d_cuda(Yc, beta_rep, mass_pt, f_buf, z64_buf, z32_buf):
+                    return f_buf, z32_buf.reshape(())
         if exact_small and dev.type == "cuda" and not return_grid and not core and N <= 3072:
             yn = (Y * Y).sum(dim=1)
             r2 = (yn.unsqueeze(1) + yn.unsqueeze(0) - 2.0 * (Y @ Y.T)).clamp_min_(0.0)
