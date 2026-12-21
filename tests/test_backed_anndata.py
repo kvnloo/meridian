@@ -24,14 +24,18 @@ def test_backed_h5ad_parity_fit_transform_and_embed_anndata(tmp_path, fmt: str):
     X_dense = _make_clusters()
     X_in = {"csr": sparse.csr_matrix(X_dense), "csc": sparse.csc_matrix(X_dense), "dense": X_dense}[fmt]
     path = tmp_path / f"meridian_{fmt}.h5ad"
+    q_path = tmp_path / f"meridian_query_{fmt}.h5ad"
     ad.AnnData(X=X_in).write_h5ad(path)
+    ad.AnnData(X=X_in[:15]).write_h5ad(q_path)
 
     backed = ad.read_h5ad(path, backed="r")
+    backed_q = ad.read_h5ad(q_path, backed="r")
     try:
-        assert _is_backed_dataset(backed.X)
+        assert _is_backed_dataset(backed.X) and _is_backed_dataset(backed_q.X)
         mem = backed.to_memory()
         m_mem = MERIDIAN(metric="euclidean", n_epochs=20, seed=7, device="cpu").fit(mem.X)
         y_mem = m_mem.transform(mem.X[:15])
+        d_mem = m_mem.transform_with_diagnostics(mem.X[:15])
 
         mean_m, scale_m = preprocess_fit_stats(mem.X, "euclidean")
         mean_b, scale_b = preprocess_fit_stats(backed.X, "euclidean")
@@ -40,8 +44,11 @@ def test_backed_h5ad_parity_fit_transform_and_embed_anndata(tmp_path, fmt: str):
 
         m_backed = MERIDIAN(metric="euclidean", n_epochs=20, seed=7, device="cpu").fit(backed.X)
         np.testing.assert_allclose(m_backed.embedding_, m_mem.embedding_, rtol=1e-5, atol=1e-5)
-        np.testing.assert_allclose(m_backed.transform(backed.X[:15]), y_mem, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(m_backed.transform(backed_q.X), y_mem, rtol=1e-5, atol=1e-5)
+        d_backed = m_backed.transform_with_diagnostics(backed_q.X)
+        np.testing.assert_allclose(d_backed['Y'], d_mem['Y'], rtol=1e-5, atol=1e-5)
     finally:
+        backed_q.file.close()
         backed.file.close()
 
     backed_rw = ad.read_h5ad(path, backed="r+")
@@ -114,3 +121,37 @@ def test_backed_h5ad_atlas_fallback(tmp_path, fmt: str):
         assert yq.shape == (len(X_dense), 2) and np.isfinite(yq).all()
     finally:
         backed.file.close()
+
+
+@pytest.mark.parametrize("fmt", ["csr", "csc", "dense"])
+def test_backed_multi_chunk_stats_and_later_chunk_nan_rejection(tmp_path, fmt: str):
+    ad = pytest.importorskip("anndata")
+    X_dense = _make_clusters(n_per=100, d=8, seed=29)  # N=300 > 256-row minimum chunk step
+    X_in = {"csr": sparse.csr_matrix(X_dense), "csc": sparse.csc_matrix(X_dense), "dense": X_dense}[fmt]
+    path = tmp_path / f"multichunk_{fmt}.h5ad"
+    ad.AnnData(X=X_in).write_h5ad(path)
+
+    backed = ad.read_h5ad(path, backed="r")
+    try:
+        # chunk_bytes=1 forces step=256 (2 chunks: [0:256] and [256:300]) for euclidean, step=1 for cosine
+        mean_m, scale_m = preprocess_fit_stats(X_in, "euclidean", chunk_bytes=1)
+        mean_b, scale_b = preprocess_fit_stats(backed.X, "euclidean", chunk_bytes=1)
+        np.testing.assert_allclose(mean_b, mean_m, rtol=1e-6, atol=1e-6)
+        assert scale_b == pytest.approx(scale_m, rel=1e-6)
+        assert preprocess_fit_stats(backed.X, "cosine", chunk_bytes=16384) == (None, 1.0)
+    finally:
+        backed.file.close()
+
+    X_bad = X_dense.copy()
+    X_bad[275, 3] = np.nan  # strictly in the second chunk (row >= 256)
+    X_bad_in = {"csr": sparse.csr_matrix(X_bad), "csc": sparse.csc_matrix(X_bad), "dense": X_bad}[fmt]
+    bad_path = tmp_path / f"multichunk_nan_{fmt}.h5ad"
+    ad.AnnData(X=X_bad_in).write_h5ad(bad_path)
+    backed_bad = ad.read_h5ad(bad_path, backed="r")
+    try:
+        with pytest.raises(ValueError, match="NaN or Inf"):
+            preprocess_fit_stats(backed_bad.X, "euclidean", chunk_bytes=1)
+        with pytest.raises(ValueError, match="NaN or Inf"):
+            preprocess_fit_stats(backed_bad.X, "cosine", chunk_bytes=16384)
+    finally:
+        backed_bad.file.close()

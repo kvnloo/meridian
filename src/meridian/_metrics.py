@@ -217,11 +217,13 @@ def preprocess_fit(X, metric: str) -> tuple[np.ndarray, np.ndarray | None, float
     out = np.empty((N, D), dtype=np.float32)
     if N == 0 or D == 0:
         return out, x_mean, x_scale
-    src = (X.tocsr() if not sparse.isspmatrix_csr(X) else X) if is_sp else (X if _is_backed_dataset(X) else np.asarray(X))
+    backed = (not is_sp) and _is_backed_dataset(X)
+    src = (X.tocsr() if not sparse.isspmatrix_csr(X) else X) if is_sp else (X if backed else np.asarray(X))
     step = max(256, (1 << 26) // max(D * 8, 1))
     for a in range(0, N, step):
         b = min(a + step, N)
-        out[a:b] = normalize_rows_float32(src[a:b], metric, x_mean, x_scale)
+        chunk = _read_backed_rows(src, a, b) if backed else src[a:b]
+        out[a:b] = normalize_rows_float32(chunk, metric, x_mean, x_scale)
     return out, x_mean, x_scale
 
 
@@ -239,11 +241,13 @@ def preprocess_transform(
     out = np.empty((M, D), dtype=np.float32)
     if M == 0 or D == 0:
         return out
-    src = (X_new.tocsr() if not sparse.isspmatrix_csr(X_new) else X_new) if is_sp else (X_new if _is_backed_dataset(X_new) else np.asarray(X_new))
+    backed = (not is_sp) and _is_backed_dataset(X_new)
+    src = (X_new.tocsr() if not sparse.isspmatrix_csr(X_new) else X_new) if is_sp else (X_new if backed else np.asarray(X_new))
     step = max(256, (1 << 26) // max(D * 8, 1))
     for a in range(0, M, step):
         b = min(a + step, M)
-        out[a:b] = normalize_rows_float32(src[a:b], metric, x_mean, x_scale)
+        chunk = _read_backed_rows(src, a, b) if backed else src[a:b]
+        out[a:b] = normalize_rows_float32(chunk, metric, x_mean, x_scale)
     return out
 
 
