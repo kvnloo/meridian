@@ -152,17 +152,6 @@ def _choose_atlas_weighted(x, size, device, seed, metric="euclidean"):
     return sample, pick.astype(np.int64, copy=False), w_tilde, full_mean, full_scale
 
 
-def _choose_atlas_with_indices(x, size, device, seed, metric="euclidean"):
-    """Full-corpus streaming density-tempered sample without replacement (dense or sparse CSR)."""
-    sample, pick, _, _, _ = _choose_atlas_weighted(x, size, device, seed, metric=metric)
-    return sample, pick
-
-
-def _choose_atlas(x, size, device, seed, metric="euclidean"):
-    """A density-tempered sample without replacement, not a coverage guarantee."""
-    return _choose_atlas_with_indices(x, size, device, seed, metric=metric)[0]
-
-
 @torch.no_grad()
 def project_atlas(model, x, *, n_newton=10, compute_ift=False, diagnostics=True,
                   chunk_size=262144):

@@ -8,7 +8,7 @@ from __future__ import annotations
 import torch
 
 from ._cuda import squared_topk
-from .primitives import far_norm_threshold
+from .primitives import far_norm_threshold, far_rank_scores
 
 
 class AtlasIndex:
@@ -80,7 +80,7 @@ class AtlasIndex:
         q64 = q_far.double()
         c64 = self.centers.double()
         c_norms64 = (c64 * c64).sum(1)
-        cell = ((c_norms64.unsqueeze(0) - 2.0 * (q64 @ c64.T)) / q_len_far[:, None]).argmin(1)
+        cell = far_rank_scores(q64, c64, c_norms64, q_len_far).argmin(1)
         out_idx = torch.empty((len(q_far), k), device=dev, dtype=torch.long)
         out_dist = torch.empty((len(q_far), k), device=dev, dtype=out_dtype)
         for c_id in torch.unique(cell).tolist():
@@ -98,7 +98,7 @@ class AtlasIndex:
             for a in range(0, len(rows), r_step):
                 rb = rows[a:a + r_step]
                 qf = q64[rb]
-                scores = (ref_n64.unsqueeze(0) - 2.0 * (qf @ ref64.T)) / q_len_far[rb, None]
+                scores = far_rank_scores(qf, ref64, ref_n64, q_len_far[rb])
                 _, sel = torch.topk(scores, k=k, dim=1, largest=False)
                 win = cand_ids[sel]
                 d64 = torch.linalg.vector_norm(qf.unsqueeze(1) - self.x[win].double(), dim=-1)

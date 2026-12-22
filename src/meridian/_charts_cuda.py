@@ -4,8 +4,26 @@ from __future__ import annotations
 import torch
 
 from ._opt_cuda import _launch_ex
+from ._charts import _CHART_CONST as _CC
 
-_SOURCE = r"""
+_CHART_DEFINES = (
+    f"#define _C_TFLOOR {_CC['t_floor_c']!r}f\n"
+    f"#define _C_LR0 {_CC['lr_base_0']!r}f\n"
+    f"#define _C_LRW {_CC['lr_base_w']!r}f\n"
+    f"#define _C_ATTW {_CC['att_mult_w']!r}f\n"
+    f"#define _C_BWIT {int(_CC['bw_iters'])}\n"
+    f"#define _C_BWTOL {_CC['bw_tol']!r}f\n"
+    f"#define _C_BWDMIN {_CC['bw_deriv_min']!r}f\n"
+    f"#define _C_BWCAP {_CC['bw_step_cap']!r}f\n"
+    f"#define _C_EDW {_CC['ed_w']!r}f\n"
+    f"#define _C_MOMB {_CC['mom_b']!r}f\n"
+    f"#define _C_MOM1 {round(1.0 - _CC['mom_b'], 6)!r}f\n"
+    f"#define _C_RMSB {_CC['rms_b']!r}f\n"
+    f"#define _C_RMS1 {round(1.0 - _CC['rms_b'], 6)!r}f\n"
+)
+
+
+_SOURCE = _CHART_DEFINES + r"""
 constexpr int N = 512;
 
 __device__ float average(float value, float* scratch) {
@@ -45,15 +63,15 @@ extern "C" __global__ __launch_bounds__(N) void chart_nu(
     const int row = blockIdx.x * N + i, first = row * k;
     const float frac = float(k) / N;
     const float nu = 1.f + w_iso;
-    const float t_floor = 0.35f * (1.f - w_iso);
-    const float lr_base = 0.15f + 0.35f * w_iso;
-    const float att_mult = 1.f - 0.5f * w_iso;
+    const float t_floor = _C_TFLOOR * (1.f - w_iso);
+    const float lr_base = _C_LR0 + _C_LRW * w_iso;
+    const float att_mult = 1.f - _C_ATTW * w_iso;
     float2 z = positions[row];
     initial[i] = z;
     float log_h2 = logf(fmaxf(average(z.x*z.x + z.y*z.y, scratch) * frac, 1e-12f));
     const float log_k = logf(float(k));
     float count = 1.f;
-    for (int t = 0; t < 6; ++t) {
+    for (int t = 0; t < _C_BWIT; ++t) {
         const float inverse = expf(-log_h2);
         float mass = 0.f, dq = 0.f;
         #pragma unroll 8
@@ -67,10 +85,10 @@ extern "C" __global__ __launch_bounds__(N) void chart_nu(
             }
         }
         count = fmaxf(average(mass, scratch), 1e-6f);
-        if (fabsf(log_k - logf(count)) < 0.02f) break;
-        if (t < 5) {
-            const float deriv = fmaxf(nu * average(dq, scratch) / count, 0.15f);
-            const float step_h = fminf(fmaxf((log_k - logf(count)) / deriv, -2.5f), 2.5f);
+        if (fabsf(log_k - logf(count)) < _C_BWTOL) break;
+        if (t < _C_BWIT - 1) {
+            const float deriv = fmaxf(nu * average(dq, scratch) / count, _C_BWDMIN);
+            const float step_h = fminf(fmaxf((log_k - logf(count)) / deriv, -_C_BWCAP), _C_BWCAP);
             log_h2 += step_h;
         }
     }
@@ -117,8 +135,8 @@ extern "C" __global__ __launch_bounds__(N) void chart_nu(
                 rpx += wr * (z.x - a.x);
                 rpy += wr * (z.y - a.y);
             }
-            const float we = 0.25f / (1.f + r);
-            const float ue = 0.25f / (1.f + s);
+            const float we = _C_EDW / (1.f + r);
+            const float ue = _C_EDW / (1.f + s);
             edx += we * (z.x - a.x) - ue * (z.x - b.x);
             edy += we * (z.y - a.y) - ue * (z.y - b.y);
         }
@@ -126,8 +144,8 @@ extern "C" __global__ __launch_bounds__(N) void chart_nu(
         const float rep_scale = (2.f - w_iso) / ((1.f - w_iso) * z_mean + w_iso * count);
         const float dx = ax + reverse[i].x - rep_scale * rpx - edx / count + tether * (z.x - initial[i].x);
         const float dy = ay + reverse[i].y - rep_scale * rpy - edy / count + tether * (z.y - initial[i].y);
-        mx = .8f*mx + .2f*dx; my = .8f*my + .2f*dy;
-        v = .95f*v + .05f*(dx*dx + dy*dy);
+        mx = _C_MOMB*mx + _C_MOM1*dx; my = _C_MOMB*my + _C_MOM1*dy;
+        v = _C_RMSB*v + _C_RMS1*(dx*dx + dy*dy);
         const float u = float(t) / steps;
         const float step = lr_base * (1.f - u*u) / (sqrtf(v) + 1e-6f);
         z.x -= step*mx; z.y -= step*my;
@@ -136,7 +154,7 @@ extern "C" __global__ __launch_bounds__(N) void chart_nu(
 }
 """
 
-_SOURCE_3D = r"""
+_SOURCE_3D = _CHART_DEFINES + r"""
 constexpr int N = 512;
 
 __device__ float average3(float value, float* scratch) {
@@ -176,15 +194,15 @@ extern "C" __global__ __launch_bounds__(N) void chart3d_nu(
     const int row = blockIdx.x * N + i, first = row * k;
     const float frac = float(k) / N;
     const float nu = 1.f + w_iso;
-    const float t_floor = 0.35f * (1.f - w_iso);
-    const float lr_base = 0.15f + 0.35f * w_iso;
-    const float att_mult = 1.f - 0.5f * w_iso;
+    const float t_floor = _C_TFLOOR * (1.f - w_iso);
+    const float lr_base = _C_LR0 + _C_LRW * w_iso;
+    const float att_mult = 1.f - _C_ATTW * w_iso;
     float3 z = positions[row];
     initial[i] = z;
     float log_h2 = logf(fmaxf(average3(z.x*z.x + z.y*z.y + z.z*z.z, scratch) * powf(frac, 2.f / 3.f), 1e-12f));
     const float log_k = logf(float(k));
     float count = 1.f;
-    for (int t = 0; t < 6; ++t) {
+    for (int t = 0; t < _C_BWIT; ++t) {
         const float inverse = expf(-log_h2);
         float mass = 0.f, dq = 0.f;
         #pragma unroll 8
@@ -198,10 +216,10 @@ extern "C" __global__ __launch_bounds__(N) void chart3d_nu(
             }
         }
         count = fmaxf(average3(mass, scratch), 1e-6f);
-        if (fabsf(log_k - logf(count)) < 0.02f) break;
-        if (t < 5) {
-            const float deriv = fmaxf(nu * average3(dq, scratch) / count, 0.15f);
-            const float step_h = fminf(fmaxf((log_k - logf(count)) / deriv, -2.5f), 2.5f);
+        if (fabsf(log_k - logf(count)) < _C_BWTOL) break;
+        if (t < _C_BWIT - 1) {
+            const float deriv = fmaxf(nu * average3(dq, scratch) / count, _C_BWDMIN);
+            const float step_h = fminf(fmaxf((log_k - logf(count)) / deriv, -_C_BWCAP), _C_BWCAP);
             log_h2 += step_h;
         }
     }
@@ -250,8 +268,8 @@ extern "C" __global__ __launch_bounds__(N) void chart3d_nu(
                 rpy += wr * (z.y - a.y);
                 rpz += wr * (z.z - a.z);
             }
-            const float we = 0.25f / (1.f + r);
-            const float ue = 0.25f / (1.f + s);
+            const float we = _C_EDW / (1.f + r);
+            const float ue = _C_EDW / (1.f + s);
             edx += we * (z.x - a.x) - ue * (z.x - b.x);
             edy += we * (z.y - a.y) - ue * (z.y - b.y);
             edz += we * (z.z - a.z) - ue * (z.z - b.z);
@@ -261,8 +279,8 @@ extern "C" __global__ __launch_bounds__(N) void chart3d_nu(
         const float dx = ax + reverse[i].x - rep_scale * rpx - edx / count + tether * (z.x - initial[i].x);
         const float dy = ay + reverse[i].y - rep_scale * rpy - edy / count + tether * (z.y - initial[i].y);
         const float dz = az + reverse[i].z - rep_scale * rpz - edz / count + tether * (z.z - initial[i].z);
-        mx = .8f*mx + .2f*dx; my = .8f*my + .2f*dy; mz = .8f*mz + .2f*dz;
-        v = .95f*v + .05f*(dx*dx + dy*dy + dz*dz);
+        mx = _C_MOMB*mx + _C_MOM1*dx; my = _C_MOMB*my + _C_MOM1*dy; mz = _C_MOMB*mz + _C_MOM1*dz;
+        v = _C_RMSB*v + _C_RMS1*(dx*dx + dy*dy + dz*dz);
         const float u = float(t) / steps;
         const float step = lr_base * (1.f - u*u) / (sqrtf(v) + 1e-6f);
         z.x -= step*mx; z.y -= step*my; z.z -= step*mz;
@@ -271,7 +289,7 @@ extern "C" __global__ __launch_bounds__(N) void chart3d_nu(
 }
 """
 
-_SOURCE_ND_TEMPLATE = r"""
+_SOURCE_ND_TEMPLATE = _CHART_DEFINES + r"""
 constexpr int N = 512;
 constexpr int D = __DIM__;
 constexpr int TILE = 32;
@@ -312,9 +330,9 @@ extern "C" __global__ __launch_bounds__(N) void chart_nd_nu(
     const int first = row * k;
     const float frac = float(k) / N;
     const float nu = 1.f + w_iso;
-    const float t_floor = 0.35f * (1.f - w_iso);
-    const float lr_base = 0.15f + 0.35f * w_iso;
-    const float att_mult = 1.f - 0.5f * w_iso;
+    const float t_floor = _C_TFLOOR * (1.f - w_iso);
+    const float lr_base = _C_LR0 + _C_LRW * w_iso;
+    const float att_mult = 1.f - _C_ATTW * w_iso;
 
     float z0[D], z[D], m[D];
     float z2 = 0.f;
@@ -326,7 +344,7 @@ extern "C" __global__ __launch_bounds__(N) void chart_nd_nu(
     float log_h2 = logf(fmaxf(average_nd(z2, scratch) * powf(frac, 2.f / float(D)), 1e-12f));
     const float log_k = logf(float(k));
     float count = 1.f;
-    for (int t = 0; t < 6; ++t) {
+    for (int t = 0; t < _C_BWIT; ++t) {
         const float inverse = expf(-log_h2);
         float mass = 0.f, dq = 0.f;
         for (int b = 0; b < N; b += TILE) {
@@ -355,10 +373,10 @@ extern "C" __global__ __launch_bounds__(N) void chart_nd_nu(
             __syncthreads();
         }
         count = fmaxf(average_nd(mass, scratch), 1e-6f);
-        if (fabsf(log_k - logf(count)) < 0.02f) break;
-        if (t < 5) {
-            const float deriv = fmaxf(nu * average_nd(dq, scratch) / count, 0.15f);
-            const float step_h = fminf(fmaxf((log_k - logf(count)) / deriv, -2.5f), 2.5f);
+        if (fabsf(log_k - logf(count)) < _C_BWTOL) break;
+        if (t < _C_BWIT - 1) {
+            const float deriv = fmaxf(nu * average_nd(dq, scratch) / count, _C_BWDMIN);
+            const float step_h = fminf(fmaxf((log_k - logf(count)) / deriv, -_C_BWCAP), _C_BWCAP);
             log_h2 += step_h;
         }
     }
@@ -445,7 +463,7 @@ extern "C" __global__ __launch_bounds__(N) void chart_nd_nu(
                     #pragma unroll
                     for (int c = 0; c < D; ++c) rpf[c] += wr * (z[c] - tile_a[tj * D + c]);
                 }
-                const float we = 0.25f / (1.f + r), ue = 0.25f / (1.f + s);
+                const float we = _C_EDW / (1.f + r), ue = _C_EDW / (1.f + s);
                 #pragma unroll
                 for (int c = 0; c < D; ++c) edf[c] += we * (z[c] - tile_a[tj * D + c]) - ue * (z[c] - tile_b[tj * D + c]);
             }
@@ -459,12 +477,12 @@ extern "C" __global__ __launch_bounds__(N) void chart_nd_nu(
             const float g = acc[c] + work_rev[row * D + c] - rep_scale * rpf[c] - edf[c] / count + tether * (z[c] - z0[c]);
             df[c] = g; f2 += g * g;
         }
-        v = .95f * v + .05f * f2;
+        v = _C_RMSB * v + _C_RMS1 * f2;
         const float u = float(t) / steps;
         const float step = lr_base * (1.f - u * u) / (sqrtf(v) + 1e-6f);
         #pragma unroll
         for (int c = 0; c < D; ++c) {
-            m[c] = .8f * m[c] + .2f * df[c];
+            m[c] = _C_MOMB * m[c] + _C_MOM1 * df[c];
             z[c] -= step * m[c];
         }
     }

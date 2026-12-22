@@ -21,10 +21,10 @@ from scipy.sparse.csgraph import connected_components
 _EXACT_SORT_LIMIT = 1 << 20   # exact float64 stable sort for <= 1,048,576 entries
 _HIST_BINS = 1 << 22          # streamed log1p-warped float64 weighted histogram CDF (32 MiB)
 _TILE_ROWS = 16384            # bounded row tile size during target build
-_POOL_SKIP_WEIGHT = 0.99      # INFRA/TILE: skip allocating second pooled buffer when w_pool >= 0.99
+_POOL_SKIP_WEIGHT = 0.99      # fold <1% pooled remainder into partner to avoid negligible sub-level
 _MIN_SPLIT_PATCHES = 4        # minimum active patches in a subgraph before Fiedler bisection
 _MAX_SPLIT_DEPTH = 16         # recursion guard for fragmented patch graphs
-_MAX_BLEND_DEPTHS = 4         # INFRA/TILE: cap simultaneous active spectral-blend depth buffers
+_MAX_BLEND_DEPTHS = 4         # cap simultaneous active spectral-blend depth buffers (remaining weight folded)
 _SOFT_SPEC_SCALE_MULT = 1.0   # multiplier on derived single-edge conductance c = 1 / (k_knn * |C|)
 
 

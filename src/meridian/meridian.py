@@ -1,4 +1,4 @@
-"""MERIDIAN v0.9: Universal Multi-Scale Particle-Mesh Manifold Embedding.
+"""MERIDIAN: Universal Multi-Scale Particle-Mesh Manifold Embedding.
 
 Unified continuous formulation with zero dataset-specific tuning knobs:
   1. Multi-scale hybrid local affinities (50/50 Shannon-Gaussian on 4k shell +
@@ -28,7 +28,6 @@ from ._metrics import (
     normalize_rows_float32,
     parse_precomputed_fit,
     parse_precomputed_query,
-    preprocess_fit,
     preprocess_fit_stats,
     preprocess_transform,
     validate_metric,
@@ -39,6 +38,7 @@ from .primitives import (
     build_soft_barycenter_weights,
     burer_monteiro_init,
     calibrate_hybrid_affinities,
+    default_n_macro,
     density_tempered_seeding,
     fft_cauchy_repulsion_2d,
     get_device,
@@ -114,18 +114,6 @@ def _macro_cauchy_grad(
         row_s = coeff.sum(dim=1, keepdim=True)
         grad_Z = row_s * Z - (coeff @ Z)
     return grad_Z, R0
-
-
-def _project_macro(z: torch.Tensor, force: torch.Tensor, mass_fraction: torch.Tensor) -> torch.Tensor:
-    """Remove translation and radial dilation from a patch-level force."""
-    weighted_mean = (mass_fraction * force).sum(dim=0, keepdim=True)
-    force = force - weighted_mean
-    z_centered = z - (mass_fraction * z).sum(dim=0, keepdim=True)
-    denom = (mass_fraction * z_centered.square()).sum()
-    if denom > 1e-12:
-        radial = (mass_fraction * force * z_centered).sum() / denom
-        force = force - radial * z_centered
-    return force
 
 
 def _intrinsic_dim_w2d(
@@ -334,14 +322,14 @@ def _run_optimization(
     def _run_steady_phase_b_step(refresh_box: bool = False):
         if out_dim == 2:
             gr, _ = fft_cauchy_repulsion_2d(
-                Y, grid_size=G_main_2d, beta_rep=1.0, return_grid=False,
+                Y, grid_size=G_main_2d, beta_rep=1.0,
                 mass_pt=mass_pt, core=core, box_cache=box_cache, refresh_box=refresh_box,
                 exact_small=True,
             )
             zp3, mh3 = 1.0, 0.0
         else:
             gr, zp3, mh3, _ = _fft_cauchy_repulsion_3d_impl(
-                Y, grid_size=grid_3d, beta_rep=1.0, return_grid=False,
+                Y, grid_size=grid_3d, beta_rep=1.0,
                 mass_pt=mass_pt, core=core, box_cache=box_cache, refresh_box=False,
                 exact_small=True,
             )
@@ -542,14 +530,14 @@ def _run_optimization(
         if out_dim == 2:
             G_cur = G_main_2d if phase_b else min(128, G_main_2d)
             grad_rep, _ = fft_cauchy_repulsion_2d(
-                Y, grid_size=G_cur, beta_rep=1.0, return_grid=False,
+                Y, grid_size=G_cur, beta_rep=1.0,
                 mass_pt=mass_pt, core=core, box_cache=box_cache, refresh_box=refresh,
                 exact_small=True,
             )
         elif out_dim == 3:
             G_cur3 = grid_3d if phase_b else min(32, grid_3d)
             grad_rep, z_part3, mesh_h3, _ = _fft_cauchy_repulsion_3d_impl(
-                Y, grid_size=G_cur3, beta_rep=1.0, return_grid=False,
+                Y, grid_size=G_cur3, beta_rep=1.0,
                 mass_pt=mass_pt, core=core, box_cache=box_cache, refresh_box=refresh,
                 exact_small=True,
             )
@@ -808,7 +796,7 @@ def _run_optimization(
 
 
 class MERIDIAN:
-    """MERIDIAN v0.9: Universal Multi-Scale Particle-Mesh Manifold Embedding."""
+    """MERIDIAN: Universal Multi-Scale Particle-Mesh Manifold Embedding."""
 
     def __init__(
         self,
@@ -1094,11 +1082,7 @@ class MERIDIAN:
             self._k_eff = k_eff
             self._n_ref = N
 
-            if self.n_macro is None:
-                M_macro = min(384, max(48, int(round(1.5 * math.sqrt(N)))))
-            else:
-                M_macro = min(self.n_macro, max(8, N // 16))
-            M_macro = min(M_macro, max(4, N // 2))
+            M_macro = default_n_macro(N, self.n_macro)
             M_ivf = min(self.n_ivf, max(4, N // 2))
             probes = max(self.n_probe, math.isqrt(M_ivf)) if not is_cuda else self.n_probe
             n_probe_eff = min(probes, M_ivf)

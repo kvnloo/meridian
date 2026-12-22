@@ -208,30 +208,6 @@ def test_megascale_10d_refinement_and_zero_drift_transform(tmp_path):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_cuda_parseval_symmetry_fft_matches_explicit():
-    from meridian.primitives import fft_cauchy_repulsion_2d
-
-    gen = torch.Generator().manual_seed(733)
-    y2 = torch.randn((3000, 2), generator=gen).cuda()
-    y2[42] *= 50.0
-    mass = (0.2 + torch.rand(len(y2), generator=gen)).cuda()
-    for core, m in ((True, mass), (False, None)):
-        ref, z_ref, _ = fft_cauchy_repulsion_2d(y2, grid_size=128, beta_rep=0.3, mass_pt=m, core=core, return_grid=True)
-        got, z_got = fft_cauchy_repulsion_2d(y2, grid_size=128, beta_rep=0.3, mass_pt=m, core=core, return_grid=False)
-        z_v = float(z_got.item()) if isinstance(z_got, torch.Tensor) else float(z_got)
-        assert abs(z_v - z_ref) / z_ref < 5e-6
-        assert float(torch.norm(got - ref) / torch.norm(ref)) < 5e-6
-
-    y3 = torch.randn((3000, 3), generator=gen).cuda()
-    y3[42] *= 50.0
-    for core, m in ((True, mass), (False, None)):
-        ref, z_ref, _ = fft_cauchy_repulsion_3d(y3, grid_size=48, beta_rep=0.3, mass_pt=m, core=core, return_grid=True)
-        got, z_got = fft_cauchy_repulsion_3d(y3, grid_size=48, beta_rep=0.3, mass_pt=m, core=core, return_grid=False)
-        assert abs(z_got - z_ref) / z_ref < 5e-6
-        assert float(torch.norm(got - ref) / torch.norm(ref)) < 5e-6
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_refine_on_device_bounds_vram_for_high_dim_fallback():
     """Regression test: refine_on_device must chunk high-d PyTorch fallback to keep peak VRAM low."""
     from meridian._charts import refine_on_device
@@ -244,3 +220,32 @@ def test_refine_on_device_bounds_vram_for_high_dim_fallback():
     peak_gb = torch.cuda.max_memory_allocated() / 1e9
     assert out.shape == v.shape and torch.isfinite(out).all()
     assert peak_gb < 2.0, f"refine_on_device VRAM blew up to {peak_gb:.2f} GB"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_cuda_parseval_symmetry_fft_matches_explicit():
+    from meridian.primitives import fft_cauchy_repulsion_2d
+    import importlib.util, pathlib
+    _sp = importlib.util.spec_from_file_location('_tc', str(pathlib.Path(__file__).with_name('test_cpu.py')))
+    _tc = importlib.util.module_from_spec(_sp); _sp.loader.exec_module(_tc)
+    _explicit_padded_fft_2d, _explicit_padded_fft_3d = _tc._explicit_padded_fft_2d, _tc._explicit_padded_fft_3d
+
+    gen = torch.Generator().manual_seed(733)
+    y2 = torch.randn((3000, 2), generator=gen).cuda()
+    y2[42] *= 50.0
+    mass = (0.2 + torch.rand(len(y2), generator=gen)).cuda()
+    for core, m in ((True, mass), (False, None)):
+        ref, z_ref = _explicit_padded_fft_2d(y2, 128, 0.3, m, core)
+        got, z_got = fft_cauchy_repulsion_2d(y2, grid_size=128, beta_rep=0.3, mass_pt=m, core=core)
+        z_v = float(z_got.item()) if isinstance(z_got, torch.Tensor) else float(z_got)
+        assert abs(z_v - z_ref) / z_ref < 5e-6
+        assert float(torch.norm(got - ref) / torch.norm(ref)) < 5e-6
+
+    y3 = torch.randn((3000, 3), generator=gen).cuda()
+    y3[42] *= 50.0
+    for core, m in ((True, mass), (False, None)):
+        ref, z_ref = _explicit_padded_fft_3d(y3, 48, 0.3, m, core)
+        got, z_got = fft_cauchy_repulsion_3d(y3, grid_size=48, beta_rep=0.3, mass_pt=m, core=core)
+        z_v = float(z_got.item()) if isinstance(z_got, torch.Tensor) else float(z_got)
+        assert abs(z_v - z_ref) / z_ref < 5e-6
+        assert float(torch.norm(got - ref) / torch.norm(ref)) < 5e-6

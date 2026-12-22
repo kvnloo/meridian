@@ -8,18 +8,20 @@ clouds incur intrinsic distortion whenever flattened into R^2.
 
 For each connected component of the symmetric mutual-kNN patch graph, this
 module fits one 2D isometric chart Z by stress majorization on shortest-path
-distances G and measures four dimensionless RMS length ratios:
+distances G and measures five dimensionless ratios:
 
   e_chart : ||D(Z) - G|| / ||G||         (global geodesic-to-chart distortion)
   e_edge  : ||D_E(Z) - D_E(X)|| / ||D_E|| (local edge-length distortion)
   e_thick : median_u sqrt(E_{>2} / E_all) (local out-of-2D-tangent-plane ratio)
+  e_1d    : max(e_topo, e_spec) where e_topo = max(0, 1 - (|E|-|V|+1)/|V|) (Euler Betti-1)
+            and e_spec = (1 - H_2(p))^2, p = lam_2/(lam_1+lam_2) (2-hop tangent entropy deficit)
   e_bend  : ||G - D(X)|| / ||G||          (extrinsic bending vs ambient chords)
 
 The continuous developability weight is simply:
 
-    alpha = sqrt(max(0, 1 - (e_chart + e_edge + e_thick) / e_bend))
+    alpha = sqrt(max(0, 1 - (e_chart + e_edge + e_thick + e_1d) / e_bend))
 
-with minimal structural connectivity guards (MIN_MUTUAL = 2, >= 6 patches, >= 4 neighbors) and zero retry ladders:
+with minimal structural connectivity guards (MIN_MUTUAL = 2, >= 6 patches, >= 4 points for rank-3 SVD) and zero degree vetoes or retry ladders:
 whenever flattening into R^2 costs at least as much intrinsic distortion as the
 extrinsic bending it removes, alpha is exactly 0 and ambient distances are kept
 unchanged.
@@ -33,7 +35,6 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components, shortest_path
 
 MIN_MUTUAL = 2
-MIN_SHEET_MEDIAN_DEG = 4.0
 _CPU_BATCH_BUDGET_BYTES = 128 * 1024 * 1024
 
 try:
@@ -384,6 +385,67 @@ def _batched_centroid_thickness(C_t: torch.Tensor, ii: np.ndarray, sub: csr_matr
     return float(np.median(vals))
 
 
+def _apsp_gpu(sub: csr_matrix, dev: torch.device) -> np.ndarray:
+    """Exact float64 all-pairs shortest paths via edge-batched GPU Bellman-Ford (bit-identical to Dijkstra)."""
+    n = int(sub.shape[0])
+    coo = sub.tocoo()
+    u = torch.as_tensor(coo.row, device=dev, dtype=torch.long)
+    v = torch.as_tensor(coo.col, device=dev, dtype=torch.long)
+    w = torch.as_tensor(coo.data, device=dev, dtype=torch.float64)
+    D = torch.full((n, n), float("inf"), device=dev, dtype=torch.float64)
+    D.fill_diagonal_(0.0)
+    if len(u) == 0:
+        return D.cpu().numpy()
+    bs_max = min(n, max(1, (8 * 1024 * 1024) // max(int(len(u)), 1)))
+    idx_v = v.unsqueeze(0)
+    for s0 in range(0, n, bs_max):
+        s1 = min(n, s0 + bs_max)
+        ds = D[s0:s1]
+        vi = idx_v.expand(s1 - s0, -1)
+        for _ in range(n):
+            cand = ds.index_select(1, u) + w
+            prev = ds.clone()
+            ds.scatter_reduce_(1, vi, cand, reduce="amin", include_self=True)
+            if torch.equal(ds, prev):
+                break
+    return D.cpu().numpy()
+
+
+def _centroid_1d_deficit(mu_c_np: np.ndarray, sub: csr_matrix) -> float:
+    """Dimensionless squared Shannon binary-entropy deficit e_1d = (1 - H_2(p))^2 on 2-hop centroid neighborhoods.
+
+    Symmetric with e_thick = sigma_{>2} / sigma_all: 0 on an isotropic 2-D tangent plane,
+    1 on a 1-D curve or degenerate/collinear component (replaces hard degree vetoes).
+    """
+    n_c = len(mu_c_np)
+    if n_c < 4:
+        return 1.0
+    s2_c: list[float] = []
+    indptr, indices = sub.indptr, sub.indices
+    for u in range(n_c):
+        n1 = indices[indptr[u]:indptr[u + 1]]
+        if len(n1) == 0:
+            continue
+        parts = [n1, np.array([u], dtype=indices.dtype)]
+        for v in n1:
+            parts.append(indices[indptr[v]:indptr[v + 1]])
+        n2 = np.unique(np.concatenate(parts))
+        if len(n2) < 4:
+            continue
+        pts = mu_c_np[n2].astype(np.float64, copy=False)
+        pc = pts - pts.mean(axis=0, keepdims=True)
+        gram = pc @ pc.T if pc.shape[0] < pc.shape[1] else pc.T @ pc
+        ev = np.sort(np.maximum(np.linalg.eigvalsh(gram), 0.0))
+        if len(ev) >= 2 and ev[-1] > 1e-12:
+            s2_c.append(min(1.0, max(0.0, float(ev[-2] / ev[-1]))))
+    if not s2_c:
+        return 1.0
+    s_med = min(1.0, max(0.0, float(np.median(s2_c))))
+    p = s_med / (1.0 + s_med)
+    h = 0.0 if (p <= 1e-15 or p >= 1.0 - 1e-15) else -(p * math.log2(p) + (1.0 - p) * math.log2(1.0 - p))
+    return (1.0 - h) ** 2
+
+
 def compute_developable_macro_metric(
     centroids: torch.Tensor,
     assign: torch.Tensor,
@@ -400,8 +462,8 @@ def compute_developable_macro_metric(
     straddle two disconnected turns of a tightly coiled or high-aspect-ratio sheet),
     and local out-of-2D-tangent-plane thickness e_thick is measured directly from each
     patch's own points in X. Uses minimal structural connectivity guards (MIN_MUTUAL = 2,
-    >= 6 patches, >= 4 neighbors, median component degree >= 4 for 2D sheets) and zero
-    retry ladders.
+    >= 6 patches, >= 4 points for rank-3 SVD) and continuous Euler-Betti + Shannon
+    1-D deficit with zero degree vetoes or retry ladders.
     """
     dev = centroids.device
     dtype = centroids.dtype
@@ -497,7 +559,13 @@ def compute_developable_macro_metric(
     cand_comps: list[np.ndarray] = []
     for c in range(n_comp):
         ii_c = np.where(labels == c)[0]
-        if len(ii_c) >= 6 and (not has_X or float(np.median(deg_all[ii_c])) >= MIN_SHEET_MEDIAN_DEG):
+        if len(ii_c) >= 6:
+            if has_X:
+                # Exact algebraic short-circuit: a tree has beta_1 = |E| - |V| + 1 = 0 -> e_topo = 1.0 >= e_bend
+                # (since G >= D by Euclidean triangle inequality, e_bend = ||G - D|| / ||G|| <= 1.0 always).
+                n_e_c = int(A_topo[ii_c][:, ii_c].nnz // 2)
+                if (n_e_c - len(ii_c) + 1) <= 0:
+                    continue
             cand_comps.append(ii_c)
     if not cand_comps:
         return _ret_amb0()
@@ -539,14 +607,9 @@ def compute_developable_macro_metric(
         shape=(M, M),
     )
 
-    # Precompute point-level thickness ONLY for active patches (deg >= 4 inside candidate components)
+    # Point-level thickness is computed lazily only for components surviving e_topo < e_bend
     local_thick: np.ndarray | None = None
-    if did_split and has_X and cnt_sub is not None and vp_idx_t is not None and asg_t is not None and mu_unw is not None:
-        act_list = [ii_c[deg_all[ii_c] >= 4] for ii_c in cand_comps]
-        active_pu = np.unique(np.concatenate(act_list)) if act_list else np.empty(0, dtype=np.int64)
-        local_thick = _batched_patch_thickness(
-            X, vp_idx_t, asg_t, mu_unw, cnt_sub, active_pu, M, _batch_budget_bytes(X.device, _batch_budget)
-        )
+    lt_computed = False
 
     D_out: np.ndarray | None = None
     anchor: np.ndarray | None = None
@@ -570,7 +633,7 @@ def compute_developable_macro_metric(
     for ii in cand_comps:
         sub = A[ii][:, ii]
         degs_c = np.diff(sub.indptr)
-        G_geo = shortest_path(sub, directed=False)
+        G_geo = _apsp_gpu(sub, dev) if (dev.type == "cuda" and 128 <= len(ii) <= 2048) else shortest_path(sub, directed=False)
         if not np.isfinite(G_geo).all():
             continue
         ii_t = torch.as_tensor(ii, device=dev, dtype=torch.long)
@@ -579,13 +642,45 @@ def compute_developable_macro_metric(
         W_sub = m_sub[:, None] * m_sub[None, :]
         np.fill_diagonal(W_sub, 0.0)
 
-        # Out-of-2D-tangent-plane RMS thickness ratio
+        iu = np.triu_indices(len(ii), 1)
+        g_u = G_geo[iu]
+        da_u = D_sub[iu]
+        g_norm2 = max(float(np.sum(g_u * g_u)), 1e-12)
+        e_bend = math.sqrt(float(np.sum((g_u - da_u) ** 2)) / g_norm2)
+
+        if has_X:
+            eu_c, ev_c = sub.nonzero()
+            n_e_sub = int(np.count_nonzero(eu_c < ev_c))
+            n_v_sub = len(ii)
+            e_topo = max(0.0, 1.0 - float(max(0, n_e_sub - n_v_sub + 1)) / float(max(n_v_sub, 1)))
+        else:
+            e_topo = 0.0
+
+        # Exact algebraic short-circuit: e_thick >= 0, so e_topo >= e_bend guarantees alpha = 0 without patch SVD
+        e_1d = e_topo
+        if e_topo >= e_bend or e_bend <= 1e-12:
+            e_thick = _batched_centroid_thickness(mu_t, ii, sub, _batch_budget_bytes(dev, _batch_budget))
+            comp_diags.append({
+                "n": len(ii), "mass": round(float(m_sub.sum() / m.sum()), 4),
+                "e_chart": 0.0, "e_edge": 0.0, "e_thick": round(e_thick, 4),
+                "e_1d": round(e_1d, 4), "e_bend": round(e_bend, 4), "alpha": 0.0,
+            })
+            continue
+
+        # Out-of-2D-tangent-plane RMS thickness ratio (computed lazily only when e_topo < e_bend)
         if did_split and has_X and cnt_sub is not None:
+            if not lt_computed and vp_idx_t is not None and asg_t is not None and mu_unw is not None:
+                act_list = [ii_c[deg_all[ii_c] >= 2] for ii_c in cand_comps]
+                active_pu = np.unique(np.concatenate(act_list)) if act_list else np.empty(0, dtype=np.int64)
+                local_thick = _batched_patch_thickness(
+                    X, vp_idx_t, asg_t, mu_unw, cnt_sub, active_pu, M, _batch_budget_bytes(X.device, _batch_budget)
+                )
+                lt_computed = True
             if local_thick is None:
                 local_thick = np.full(M, -1.0, dtype=np.float64)
             thick = []
             for u in range(len(ii)):
-                if degs_c[u] < 4:
+                if degs_c[u] < 2:
                     continue
                 pu = int(ii[u])
                 if local_thick[pu] < 0.0:
@@ -612,33 +707,34 @@ def compute_developable_macro_metric(
         else:
             e_thick = _batched_centroid_thickness(mu_t, ii, sub, _batch_budget_bytes(dev, _batch_budget))
 
-        iu = np.triu_indices(len(ii), 1)
-        g_u = G_geo[iu]
-        da_u = D_sub[iu]
-        g_norm2 = max(float(np.sum(g_u * g_u)), 1e-12)
-        e_bend = math.sqrt(float(np.sum((g_u - da_u) ** 2)) / g_norm2)
-
-        if e_thick >= e_bend or e_bend <= 1e-12:
+        if (e_thick + e_topo) >= e_bend or e_bend <= 1e-12:
             e_chart = 0.0
             e_edge = 0.0
             a = 0.0
         else:
-            Z = _smacof(G_geo, W_sub, _classical_mds2(G_geo, m_sub, dev=dev), dev=dev)
-            Dz = _pairdist(Z)
-            dz_u = Dz[iu]
-            e_chart = math.sqrt(float(np.sum((dz_u - g_u) ** 2)) / g_norm2)
-
-            eu, ev = sub.nonzero()
-            keep = eu < ev
-            eu, ev = eu[keep], ev[keep]
-            if len(eu) > 0:
-                de_x = D_sub[eu, ev]
-                de_z = Dz[eu, ev]
-                e_edge = math.sqrt(float(np.sum((de_z - de_x) ** 2)) / max(float(np.sum(de_x * de_x)), 1e-12))
+            e_spec = _centroid_1d_deficit(mu_t.index_select(0, ii_t).cpu().numpy(), sub) if has_X else 0.0
+            e_1d = max(e_topo, e_spec)
+            if (e_thick + e_1d) >= e_bend:
+                e_chart = 0.0
+                e_edge = 0.0
+                a = 0.0
             else:
-                e_edge = 1.0
+                Z = _smacof(G_geo, W_sub, _classical_mds2(G_geo, m_sub, dev=dev), dev=dev)
+                Dz = _pairdist(Z)
+                dz_u = Dz[iu]
+                e_chart = math.sqrt(float(np.sum((dz_u - g_u) ** 2)) / g_norm2)
 
-            a = math.sqrt(max(0.0, 1.0 - (e_chart + e_edge + e_thick) / max(e_bend, 1e-12)))
+                eu, ev = sub.nonzero()
+                keep = eu < ev
+                eu, ev = eu[keep], ev[keep]
+                if len(eu) > 0:
+                    de_x = D_sub[eu, ev]
+                    de_z = Dz[eu, ev]
+                    e_edge = math.sqrt(float(np.sum((de_z - de_x) ** 2)) / max(float(np.sum(de_x * de_x)), 1e-12))
+                else:
+                    e_edge = 1.0
+
+                a = math.sqrt(max(0.0, 1.0 - (e_chart + e_edge + e_thick + e_1d) / max(e_bend, 1e-12)))
         alpha_patch[ii] = a
         if a > 0.0:
             _ensure_full_arrays()
@@ -657,6 +753,7 @@ def compute_developable_macro_metric(
             "e_chart": round(e_chart, 4),
             "e_edge": round(e_edge, 4),
             "e_thick": round(e_thick, 4),
+            "e_1d": round(e_1d, 4),
             "e_bend": round(e_bend, 4),
             "alpha": round(a, 4),
         })

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import ctypes
-import numpy as np
 import torch
 
 from ._cuda import _checked, _compiled

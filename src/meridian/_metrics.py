@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 import sys
 import numpy as np
-from numba import get_num_threads, njit, prange, set_num_threads
+from numba import njit, prange
 from scipy import sparse
 from scipy.sparse.csgraph import connected_components
 import torch
@@ -681,11 +681,8 @@ def parse_precomputed_fit(
         knn_dists_np = (knn_dists_np / d_scale).astype(np.float32)
         D_work = D_work / d_scale
 
-    if n_macro is None:
-        M_macro = min(384, max(48, int(round(1.5 * math.sqrt(N)))))
-    else:
-        M_macro = min(n_macro, max(8, N // 16))
-    M_macro = min(M_macro, max(4, N // 2))
+    from .primitives import default_n_macro
+    M_macro = default_n_macro(N, n_macro)
 
     # Build landmarks, macro_assign, soft barycenters, and D_macro
     rng = np.random.default_rng(seed)

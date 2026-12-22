@@ -6,15 +6,15 @@ import numpy as np
 import torch
 
 from ._metrics import preprocess_fit, preprocess_transform, validate_metric
-from .ood import fit_ood_state, fit_open_space, score_ood
+from .ood import fit_ood_state
 from .primitives import (
     build_soft_barycenter_weights,
     calibrate_local_affinities,
+    default_n_macro,
     density_tempered_seeding,
     fft_cauchy_repulsion_2d,
     get_device,
     ivf_knn,
-    symmetrize_knn_edges,
 )
 
 
@@ -215,14 +215,14 @@ def _frozen_reference_relax_new(
                 g_inc = (1024 if Y_comb.is_cuda else 512) if model.grid_size is None else int(model.grid_size)
                 grad_rep_all, _ = fft_cauchy_repulsion_2d(
                     Y_comb, grid_size=g_inc, beta_rep=beta_rep,
-                    return_grid=False, mass_pt=None, core=model.core, step_size=lr,
+                    mass_pt=None, core=model.core, step_size=lr,
                 )
             elif out_dim_r == 3:
                 from ._nd import fft_cauchy_repulsion_3d
                 g_inc3 = min(1024 if model.grid_size is None else int(model.grid_size), 80)
                 grad_rep_all, _ = fft_cauchy_repulsion_3d(
                     Y_comb, grid_size=g_inc3,
-                    beta_rep=beta_rep, return_grid=False, mass_pt=None, core=model.core, step_size=lr,
+                    beta_rep=beta_rep, mass_pt=None, core=model.core, step_size=lr,
                 )
             else:
                 from ._nd import rff_cauchy_repulsion_nd
@@ -392,11 +392,7 @@ def _warm_relax_reference(
     k_shell = min(4 * k_eff, max(1, N - 1))
     model._k_eff = k_eff
 
-    if model.n_macro is None:
-        M_macro = min(384, max(48, int(round(1.5 * math.sqrt(N)))))
-    else:
-        M_macro = min(model.n_macro, max(8, N // 16))
-    M_macro = min(M_macro, max(4, N // 2))
+    M_macro = default_n_macro(N, model.n_macro)
     M_ivf = min(model.n_ivf, max(4, N // 2))
     probes = max(model.n_probe, math.isqrt(M_ivf)) if not is_cuda else model.n_probe
     n_probe_eff = min(probes, M_ivf)
@@ -474,28 +470,40 @@ def _warm_relax_reference(
         lm_pts = None; B_tgt = None; has_patch = False
         W_p = None; Bp_mat = None; inv_m_norm = None
         target_comp = None; W_comp = None
+        pop_state = None
         if use_global:
-            L = min(64, N)
-            lm_pts = torch.randperm(N, generator=torch.Generator(device="cpu").manual_seed(model.seed + 23))[:L].to(dev)
-            T_amb = torch.cdist(X_t, X_t[lm_pts], compute_mode="donot_use_mm_for_euclid_dist")
-            if alpha_pt is not None:
-                D_m_lm = (D_init[:, lm_idx[lm_pts]] * B_vals[lm_pts].unsqueeze(0)).sum(dim=2)
-                T_geo = (B_vals.unsqueeze(2) * D_m_lm[lm_idx]).sum(dim=1)
-                alpha_pair = 0.5 * (alpha_pt.unsqueeze(1) + alpha_pt[lm_pts].unsqueeze(0))
-                T_mat = (1.0 - alpha_pair) * T_amb + alpha_pair * T_geo
+            if comp == 0.0 and M_macro >= 4:
+                from ._population import build_population_state
+                pop_state = build_population_state(
+                    X_t=X_t, D_init=(D_init if alpha_pt is not None else None),
+                    alpha_pt=alpha_pt, w_iso=float(w_2d), lm_idx=lm_idx, B_vals=B_vals,
+                    L=int(M_macro), edge_src=edge_src, edge_dst=edge_dst, edge_w=edge_w,
+                    k_knn=int(k_eff), t_var=1.0, blur=1.0,
+                    use_spectral=True, col_major=(dev.type == "cuda"), out_dim=out_dim,
+                )
             else:
-                T_mat = T_amb
-            flat = T_mat.reshape(-1)
-            order = torch.argsort(flat)
-            ranks = torch.empty_like(flat)
-            ranks[order] = torch.linspace(0.0, 1.0, flat.numel(), device=dev, dtype=torch.float32)
-            B_rk = ranks.view(N, L)
-            B_raw = torch.sqrt(T_mat + 1e-6)
-            B_rk = (B_rk - B_rk.mean()) / B_rk.std().clamp_min(1e-6)
-            B_raw = (B_raw - B_raw.mean()) / B_raw.std().clamp_min(1e-6)
-            hd_w = (1.0 - w_2d) * (1.0 - alpha_pair) if alpha_pt is not None else high_dim
-            B_tgt = (1.0 - hd_w) * B_raw + hd_w * B_rk
-            B_tgt = ((B_tgt - B_tgt.mean()) / B_tgt.std().clamp_min(1e-6)).contiguous()
+                L = min(64, N)
+                lm_pts = torch.randperm(N, generator=torch.Generator(device="cpu").manual_seed(model.seed + 23))[:L].to(dev)
+                T_amb = torch.cdist(X_t, X_t[lm_pts], compute_mode="donot_use_mm_for_euclid_dist")
+                if alpha_pt is not None:
+                    D_m_lm = (D_init[:, lm_idx[lm_pts]] * B_vals[lm_pts].unsqueeze(0)).sum(dim=2)
+                    T_geo = (B_vals.unsqueeze(2) * D_m_lm[lm_idx]).sum(dim=1)
+                    alpha_pair = 0.5 * (alpha_pt.unsqueeze(1) + alpha_pt[lm_pts].unsqueeze(0))
+                    T_mat = (1.0 - alpha_pair) * T_amb + alpha_pair * T_geo
+                else:
+                    T_mat = T_amb
+                flat = T_mat.reshape(-1)
+                order = torch.argsort(flat)
+                ranks = torch.empty_like(flat)
+                ranks[order] = torch.linspace(0.0, 1.0, flat.numel(), device=dev, dtype=torch.float32)
+                B_rk = ranks.view(N, L)
+                B_raw = torch.sqrt(T_mat + 1e-6)
+                B_rk = (B_rk - B_rk.mean()) / B_rk.std().clamp_min(1e-6)
+                B_raw = (B_raw - B_raw.mean()) / B_raw.std().clamp_min(1e-6)
+                hd_w = (1.0 - w_2d) * (1.0 - alpha_pair) if alpha_pt is not None else high_dim
+                B_tgt = (1.0 - hd_w) * B_raw + hd_w * B_rk
+                B_tgt = ((B_tgt - B_tgt.mean()) / B_tgt.std().clamp_min(1e-6)).contiguous()
+
 
             m_w = lm_mass / lm_mass.sum().clamp_min(1e-12)
             W_p = (m_w.unsqueeze(1) * m_w.unsqueeze(0)) * (1.0 - torch.eye(M_macro, device=dev, dtype=torch.float32)) * finite_macro.to(torch.float32)
@@ -524,7 +532,7 @@ def _warm_relax_reference(
             Y=Y, N=N, out_dim=out_dim, dev=dev,
             edge_src=edge_src, edge_dst=edge_dst, edge_w=edge_w,
             lm_idx=lm_idx, B_vals=B_vals, lm_mass=lm_mass,
-            lm_pts=lm_pts, B_tgt=B_tgt,
+            lm_pts=lm_pts, B_tgt=B_tgt, pop_state=pop_state,
             has_patch=has_patch, W_p=W_p, Bp_mat=Bp_mat, inv_m_norm=inv_m_norm,
             comp=comp, target_comp=target_comp, W_comp=W_comp,
             n_total=n_steps, n_early=0, ramp_steps=1.0,

@@ -1,6 +1,16 @@
 # Changelog
 
-All notable changes to MERIDIAN (`meridian-embed`). Benchmarks for each release are in the [README](README.md).
+## 0.15.0 (2026-12-21)
+
+### Changed & Canonicalized
+- **Continuous Euler-Betti + Shannon-entropy 1-D geodesic deficit & exact GPU APSP (`src/meridian/geodesic.py`):** Deleted the hard `MIN_SHEET_MEDIAN_DEG = 4.0` integer degree veto and replaced it with continuous `e_1d = max(e_topo, e_spec)` (exponent `2` at `geodesic.py:446` tracked openly as non-derived constant #4), combining Euler's first-Betti surface deficit `e_topo = max(0, 1 - (|E| - |V| + 1) / |V|)` (exact algebraic short-circuit for trees since `e_bend <= 1.0`) with the 2-hop tangent-plane squared Shannon binary-entropy deficit `e_spec = (1 - H_2(p))^2`. Added exact `float64` GPU Bellman-Ford APSP (`128 <= n_c <= 2048`, bit-identical to `scipy.shortest_path`) and lazy patch thickness evaluation (`e_topo < e_bend` only) to recover megascale and suite speed. Eliminates 3/3 false triggers on noisy 3-D helices (`sigma = 0.15`) while keeping 46/46 curved sheets, 0/20 rings/trefoil, 0/21 1-D curves, and 49/50 on the extended unrolling battery.
+- **Unified joint incremental objective (`src/meridian/_incremental.py`):** `partial_fit(freeze_reference=False)` now builds the identical whole-patch `build_population_state` objective as `fit()` when `compression == 0` and `M_macro >= 4` (matching full refits on `hier16` and `digits`; leaving only `metric="precomputed"` and opt-in `compression > 0` on the legacy 64-anchor law).
+- **Codebase deduplication, CPU `float64` repulsion fix & dead-code retirement (`_charts.py`, `_charts_cuda.py`, `_cpu.py`, `primitives.py`, `_atlas.py`, `_nd.py`, `meridian.py`, `megascale.py`):** Centralized all 13 local chart constants into `_CHART_CONST` across all 7 backends, deduplicated `default_n_macro` and `far_rank_scores`, routed CPU `float64` repulsion cleanly through the unified PyTorch FFT path, removed 11 unused imports and stale `v0.9` docstrings, and retired unreachable legacy internal symbol groups (−402 net lines in `src/`: +426 / −828).
+
+### Verification & Open Constants
+- **Benchmarks (`0.14.0 → 0.15.0`):** `suite71` rank #1 (`s0` 3.7387 → 3.7556, 3-seed 3.7582 ± 0.0241 → 3.7714 ± 0.0153, 7/7 sweep vs. AnchorMap, VRAM tied 0.432 GB, wall 0.454 → 0.465 s); Open-21 5-repeat median `mean_recall15` 0.6061 → 0.6057, `mean_global_spearman` 0.7920 → 0.7924, `eval_wall_s` 166.80 → 168.60 s; 1.3M mouse brain exact accuracy parity (`Recall@15` 0.1296 → 0.1299, `Global Sp` 0.9137, `p99` 36.0, VRAM 1,977 MiB, wall 4.249 → 4.407 s); 13.9M atlas faster 36.80 → 36.68 s with lower peak bin (`39,948 → 33,363`); CPU-4T blobs faster 3/3; new 100-D `Gamma(0.5)` skewed null 0/9 false unrolls; CPU stability 270/270 0 thrown (`max_ratio` 2.475×); CUDA 90-epoch repeatability 10/10 DD, DS & L58.
+- **Tests:** CPU-4T CI 161 passed / 38 skipped / 0 failed (added 7 tests in `tests/test_v015_geodesic.py`, 1 in `tests/test_v013_population.py`, and 1 CPU `float64` repulsion test in `tests/test_cpu.py`; retained all 4 live padded-FFT repulsion kernel tests via a local test helper; retired 4 dead-internal unit tests); no-`anndata` skip 18/18; full CUDA+CPU 198/199 (sole fail pre-existing `blobs8_voids` smoke flare).
+- **Open non-derived / cliff constants remaining:** 4 (`src/meridian/_incremental.py:618-619`, `src/meridian/meridian.py:342,344,427`, `src/meridian/ood.py:337`, `src/meridian/geodesic.py:446`).
 
 ## 0.14.0 — 2026-12-21
 

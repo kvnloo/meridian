@@ -5,7 +5,17 @@ import torch
 from scipy.spatial.distance import cdist
 
 from meridian._cpu import Attraction, ivf_knn
-from meridian.primitives import density_tempered_seeding, symmetrize_knn_edges
+from meridian.primitives import density_tempered_seeding
+
+
+def _sym_edges(neigh, w):
+    n, k = neigh.shape
+    s = torch.arange(n).repeat_interleave(k); d = neigh.reshape(-1); ww = w.reshape(-1)
+    u = torch.minimum(s, d); v = torch.maximum(s, d); key = u * n + v; o = torch.argsort(key)
+    ks, us, vs, ws = key[o], u[o], v[o], ww[o]; sn = torch.zeros(len(ks), dtype=torch.bool)
+    sn[:-1] = ks[:-1] == ks[1:]; sp = torch.zeros_like(sn); sp[1:] = sn[:-1]; wm = ws.clone()
+    dup = torch.nonzero(sn, as_tuple=False).squeeze(1); wm[dup] = ws[dup] + ws[dup+1] - ws[dup]*ws[dup+1]
+    m = ~sp; return torch.cat([us[m], vs[m]]), torch.cat([vs[m], us[m]]), torch.cat([wm[m], wm[m]])
 
 
 @pytest.mark.parametrize('features', [11, 50, 97])
@@ -41,7 +51,7 @@ def test_compiled_sparse_attraction_matches_tensor_scatter():
     gen = torch.Generator().manual_seed(94)
     y = torch.randn((50, 2), generator=gen)
     neigh = torch.cdist(y, y).argsort()[:, 1:9]
-    src, dst, w = symmetrize_knn_edges(neigh, torch.rand(neigh.shape, generator=gen))
+    src, dst, w = _sym_edges(neigh, torch.rand(neigh.shape, generator=gen))
     delta = y[src] - y[dst]
     inv = 1 / (1 + delta.square().sum(1))
     ref = torch.zeros_like(y)
@@ -49,24 +59,8 @@ def test_compiled_sparse_attraction_matches_tensor_scatter():
     torch.testing.assert_close(Attraction(len(y), src, dst, w)(y, 2.5), ref, rtol=2e-5, atol=2e-6)
 
 
-def test_macro_force_matches_tensor_gradient_and_median_scale():
-    from meridian._cpu import MacroForce
-    from meridian.meridian import _macro_cauchy_grad
-
-    gen = torch.Generator().manual_seed(55)
-    for count in (11, 80, 151):
-        z = torch.randn((count, 2), generator=gen)
-        target = torch.cdist(torch.randn((count, 12), generator=gen),
-                             torch.randn((count, 12), generator=gen))
-        weight = torch.rand((count, count), generator=gen)
-        expected, radius = _macro_cauchy_grad(z, target, weight)
-        got, scale = MacroForce(target, weight)(z)
-        np.testing.assert_allclose(radius, scale, rtol=2e-6)
-        torch.testing.assert_close(got, expected, rtol=1e-4, atol=2e-6)
-
-
 def test_mass_weighted_mesh_interpolates_affine_fields_and_damps_outliers():
-    from meridian._cpu import Mesh
+    from meridian._cpu import Mesh, _compute, _field_at_points
 
     gen = torch.Generator().manual_seed(792)
     origin = torch.tensor([-6.0, 2.0])
@@ -76,7 +70,9 @@ def test_mass_weighted_mesh_interpolates_affine_fields_and_damps_outliers():
     grid = Mesh(y, origin, 2.0, 8, mass)
     torch.testing.assert_close(grid.grid.sum(), mass.sum())
     i, j = torch.meshgrid(torch.arange(8.), torch.arange(8.), indexing='ij')
-    force, total = grid.gather(i + 2*j + 1, i - j, 3*i + 2*j, beta=0.25)
+    pot = i + 2*j + 1
+    total = max(float((grid.grid[:8, :8].numpy() * pot.numpy()).sum()), 1e-6)
+    force = torch.from_numpy(_compute(_field_at_points, *grid.points, (i - j).numpy(), (3*i + 2*j).numpy(), grid.drop_outside)).mul_(-4 * 0.25 / total)
     uv = pos.clamp(0, 7 - 1.e-4)
     u, v = uv.T
     ref_total = (mass * (u + 2*v + 1)).sum()
@@ -133,110 +129,8 @@ def test_live_landmark_map_and_its_adjoint_match_dense_products():
     torch.testing.assert_close(op.spread(g), dense @ g)
 
 
-def test_cpu_adam_matches_tensor_update_with_both_norm_clips():
-    from meridian._cpu import adam_step
-
-    gen = torch.Generator().manual_seed(71)
-    y = torch.randn((50, 2), generator=gen)
-    m, v = torch.zeros_like(y), torch.zeros_like(y)
-    ref, mr, vr = y.clone(), m.clone(), v.clone()
-    for t, cap in enumerate((.05, .25, .1), 1):
-        grad = torch.randn(y.shape, generator=gen) * torch.linspace(0, 200, len(y))[:, None]
-        g = grad * (50 / torch.linalg.vector_norm(grad, dim=1, keepdim=True).clamp_min(50))
-        mr = .85 * mr + .15 * g
-        vr = .99 * vr + .01 * g.square()
-        step = .15 * (mr / (1 - .85**t)) / ((vr / (1 - .99**t)).sqrt() + 1e-8)
-        ref -= step * (cap / torch.linalg.vector_norm(step, dim=1, keepdim=True).clamp_min(cap))
-        adam_step(y, grad, m, v, .85, .99, t, .15, cap, 1e-8)
-        torch.testing.assert_close(y, ref)
-        torch.testing.assert_close(m, mr)
-        torch.testing.assert_close(v, vr)
-
-
-def test_macro_force_cannot_translate_or_dilate_unequal_populations():
-    from meridian.meridian import _project_macro
-
-    gen = torch.Generator().manual_seed(190)
-    y = torch.randn((200, 2), generator=gen, dtype=torch.float64)
-    weights = torch.rand((200, 5), generator=gen, dtype=y.dtype)
-    weights[:, -2] *= .01  # a rare patch and a completely empty patch
-    weights[:, -1] = 0
-    weights /= weights.sum(1, keepdim=True)
-    mass = weights.sum(0)[:, None]
-    z = (weights.T @ y) / mass.clamp_min(1.e-8)
-    raw = torch.randn(z.shape, generator=gen, dtype=y.dtype)
-    force = raw * (len(y) / mass.clamp_min(1)).clamp_max(5. * len(y) / len(z))
-    share = mass / mass.sum()
-    projected = _project_macro(z, force, share)
-    spread = weights @ projected
-    torch.testing.assert_close(spread.mean(0), torch.zeros(2, dtype=y.dtype))
-    assert (spread * (y - y.mean(0))).sum().abs() < 1.e-10
-    assert spread.norm() > 0
-    torch.testing.assert_close(_project_macro(z, projected, share), projected)
-    torch.testing.assert_close(_project_macro(z + 2., force + 4., share), projected)
-
-
-def test_symmetric_convolution_and_energy_equal_explicit_padded_mesh():
-    from meridian.primitives import fft_cauchy_repulsion_2d
-
-    gen = torch.Generator().manual_seed(733)
-    y = torch.randn((4901, 2), generator=gen)
-    y[42] *= 100  # outlier attenuation is applied after interpolation
-    weights = .1 + torch.rand(len(y), generator=gen)
-    for side in (7, 64, 125, 256, 512):
-        for core, mass in ((True, weights), (False, None)):
-            kwargs = dict(grid_size=side, beta_rep=.27, mass_pt=mass, core=core)
-            ref, energy, _ = fft_cauchy_repulsion_2d(y, **kwargs, return_grid=True)
-            got, total = fft_cauchy_repulsion_2d(y, **kwargs)
-            np.testing.assert_allclose(total, energy, rtol=2.e-6)
-            assert torch.norm(got-ref) < 3.e-6 * torch.norm(ref)
-
-
-def test_fixed_mesh_matches_explicit_grid_and_smooth_frozen_decay():
-    from meridian.primitives import eval_frozen_repulsion_grid, fft_cauchy_repulsion_2d
-
-    gen = torch.Generator().manual_seed(73)
-    y = torch.rand((1000, 2), generator=gen)
-    y[0], y[1] = 0, 1
-    force, z = fft_cauchy_repulsion_2d(y, grid_size=64, beta_rep=0.25, core=True)
-    ref, z_ref, frozen = fft_cauchy_repulsion_2d(y, grid_size=64, beta_rep=0.25, core=True, return_grid=True)
-    torch.testing.assert_close(force, ref, rtol=1e-4, atol=1e-5)
-    np.testing.assert_allclose(z, z_ref, rtol=1e-5)
-    assert frozen["G"] == 64
-
-    # Smooth C^0 far-field Cauchy decay outside the frozen query box (never hard-zeroed at the boundary)
-    edge_y = torch.tensor([[float(frozen["origin"][0]), float(frozen["origin"][1])]], dtype=torch.float32)
-    just_out = edge_y - 1e-3
-    far_out = edge_y - 10.0
-    p_in, _, _ = eval_frozen_repulsion_grid(edge_y, frozen)
-    p_near, _, _ = eval_frozen_repulsion_grid(just_out, frozen)
-    p_far, _, _ = eval_frozen_repulsion_grid(far_out, frozen)
-    assert abs(float(p_in - p_near)) < 1e-3 * max(float(p_in), 1.0)
-    assert 0.0 < float(p_far) < float(p_near)
-
-
-def test_mesh3d_matches_explicit_padded_fft():
-    from meridian._nd import fft_cauchy_repulsion_3d
-
-    gen = torch.Generator().manual_seed(733)
-    y = torch.randn((2400, 3), generator=gen)
-    y[42] *= 80.0
-    weights = 0.1 + torch.rand(len(y), generator=gen)
-    for side in (12, 24, 32):
-        for core, mass in ((True, weights), (False, None)):
-            ref, z_ref, _ = fft_cauchy_repulsion_3d(
-                y, grid_size=side, beta_rep=0.27, mass_pt=mass, core=core, return_grid=True
-            )
-            got, z_got = fft_cauchy_repulsion_3d(
-                y, grid_size=side, beta_rep=0.27, mass_pt=mass, core=core, return_grid=False
-            )
-            np.testing.assert_allclose(z_got, z_ref, rtol=3e-6)
-            assert torch.norm(got - ref) < 5e-6 * torch.norm(ref)
-
-
 def test_compiled_3d_cpu_kernels_match_tensor_references():
-    from meridian._cpu import Attraction, Landmarks, MacroForce, adam_step, pressure, mesh_limits_3d
-    from meridian.meridian import _macro_cauchy_grad
+    from meridian._cpu import Attraction, Landmarks, mesh_limits_3d
 
     gen = torch.Generator().manual_seed(911)
     y = torch.randn((120, 3), generator=gen)
@@ -251,7 +145,7 @@ def test_compiled_3d_cpu_kernels_match_tensor_references():
 
     # Attraction 3D + fused P3M
     neigh = torch.cdist(y, y).argsort()[:, 1:9]
-    src, dst, w = symmetrize_knn_edges(neigh, torch.rand(neigh.shape, generator=gen))
+    src, dst, w = _sym_edges(neigh, torch.rand(neigh.shape, generator=gen))
     att = Attraction(len(y), src, dst, w)
     delta = y[src] - y[dst]
     r2 = delta.square().sum(1)
@@ -259,23 +153,6 @@ def test_compiled_3d_cpu_kernels_match_tensor_references():
     sq = inv.sqrt()
     ref_a = torch.zeros_like(y).index_add_(0, src, (2.5 * w * (inv + 0.01 * sq))[:, None] * delta)
     torch.testing.assert_close(att(y, 2.5), ref_a, rtol=2e-5, atol=2e-6)
-    mass = 0.5 + torch.rand(len(y), generator=gen)
-    h, eps_s = 0.4, 0.16
-    k_sub = sq * ((eps_s * eps_s + r2).pow(-1.5) - (h * h + r2).pow(-1.5)) * (mass[src] * mass[dst])
-    ref_p3m = torch.zeros_like(y).index_add_(0, src, (-1.7 * k_sub)[:, None] * delta)
-    got_a, got_p3m = att.with_p3m_3d(y, 2.5, -1.7, h, eps_s, mass)
-    torch.testing.assert_close(got_a, ref_a, rtol=2e-5, atol=2e-6)
-    torch.testing.assert_close(got_p3m, ref_p3m, rtol=2e-5, atol=2e-5)
-
-    # MacroForce 3D
-    z = torch.randn((60, 3), generator=gen)
-    tgt = torch.cdist(torch.randn((60, 8), generator=gen), torch.randn((60, 8), generator=gen))
-    wt = torch.rand((60, 60), generator=gen)
-    exp_g, exp_r = _macro_cauchy_grad(z, tgt, wt)
-    got_g, got_r = MacroForce(tgt, wt)(z)
-    np.testing.assert_allclose(got_r, exp_r, rtol=2e-6)
-    torch.testing.assert_close(got_g, exp_g, rtol=1e-4, atol=2e-6)
-
     # Landmarks 3D
     idx_l = torch.randint(12, (80, 4), generator=gen)
     wl = torch.rand((80, 4), generator=gen)
@@ -286,35 +163,6 @@ def test_compiled_3d_cpu_kernels_match_tensor_references():
     g13 = torch.randn((13, 3), generator=gen)
     torch.testing.assert_close(lm.reduce(y80), (dense.T @ y80) / mass_l[:, None].clamp_min(1e-8))
     torch.testing.assert_close(lm.spread(g13), dense @ g13)
-
-    # adam_step 3D
-    ya = torch.randn((50, 3), generator=gen)
-    m0, v0 = torch.zeros_like(ya), torch.zeros_like(ya)
-    yr, mr, vr = ya.clone(), m0.clone(), v0.clone()
-    grad = torch.randn(ya.shape, generator=gen) * 70.0
-    g_c = grad * (50.0 / torch.linalg.vector_norm(grad, dim=1, keepdim=True).clamp_min(50.0))
-    mr = 0.85 * mr + 0.15 * g_c
-    vr = 0.99 * vr + 0.01 * g_c.square()
-    st = 0.15 * (mr / 0.15) / ((vr / 0.01).sqrt() + 1e-8)
-    yr -= st * (0.1 / torch.linalg.vector_norm(st, dim=1, keepdim=True).clamp_min(0.1))
-    adam_step(ya, grad, m0, v0, 0.85, 0.99, 1, 0.15, 0.1, 1e-8)
-    torch.testing.assert_close(ya, yr, rtol=1e-5, atol=1e-6)
-
-    # pressure 3D
-    ids_p = torch.randint(12, (120,), generator=gen)
-    mp = torch.bincount(ids_p, minlength=14).float().clamp_min(1.0)
-    hp = torch.randn((14, 14), generator=gen).softmax(1)
-    att_p = torch.randn((120, 3), generator=gen)
-    rep_p = torch.randn((120, 3), generator=gen)
-    means_p = torch.zeros(14, 3).index_add_(0, ids_p, y) / mp[:, None]
-    rel_p = y - (hp @ means_p)[ids_p]
-    loc_p = att_p + rep_p
-    exp_p = [
-        float((u * loc_p).sum()) / (float((u.norm(dim=1) * loc_p.norm(dim=1)).sum()) + 1e-8)
-        for u in (rel_p, att_p - rep_p)
-    ]
-    np.testing.assert_allclose(pressure(y, ids_p, mp, hp, att_p, rep_p), exp_p, atol=2e-6)
-
 
 @pytest.mark.parametrize("dim", [2, 3])
 def test_optimize_cpu_charts_matches_pytorch_reference(dim):
@@ -329,3 +177,148 @@ def test_optimize_cpu_charts_matches_pytorch_reference(dim):
     expected = _optimize(y, idx, w, 4)
     got = optimize_cpu_charts(y.clone(), idx, w, 4)
     assert float(torch.abs(got - expected).mean()) < 1e-5
+
+
+def _explicit_padded_fft_2d(Y: torch.Tensor, G: int, beta_rep: float, mass_pt: torch.Tensor | None, core: bool):
+    """Independent un-aliased 2G x 2G padded-FFT reference for live fft_cauchy_repulsion_2d."""
+    from meridian.primitives import robust_quantile_bounds
+    dev = Y.device; G = max(8, int(G))
+    Yf = Y.float(); mf = mass_pt.float() if mass_pt is not None else None
+    q_lo, q_hi = robust_quantile_bounds(Yf, q=0.001)
+    span = torch.clamp(q_hi - q_lo, min=1e-3); pad = 0.14 * span + 1e-2
+    origin = q_lo - pad; h = float((span + 2.0 * pad).max().item()) / (G - 1); inv_h = 1.0 / h; G2 = 2 * G; top = G - 1.0001
+    u_raw = (Yf[:, 0] - origin[0]) * inv_h; v_raw = (Yf[:, 1] - origin[1]) * inv_h
+    in_box = (u_raw >= 0.0) & (u_raw <= top) & (v_raw >= 0.0) & (v_raw <= top)
+    u = torch.clamp(u_raw, 0.0, top); v = torch.clamp(v_raw, 0.0, top)
+    ix = u.long(); iy = v.long(); fx = u - ix.float(); fy = v - iy.float()
+    w00 = (1.0 - fx) * (1.0 - fy); w10 = fx * (1.0 - fy); w01 = (1.0 - fx) * fy; w11 = fx * fy
+    m_in = (mf * in_box.float()) if mf is not None else in_box.float()
+    gf = torch.zeros(G * G, device=dev, dtype=torch.float32)
+    i00 = ix * G + iy; i10 = (ix + 1) * G + iy; i01 = ix * G + (iy + 1); i11 = (ix + 1) * G + (iy + 1)
+    gf.scatter_add_(0, i00, w00 * m_in); gf.scatter_add_(0, i10, w10 * m_in)
+    gf.scatter_add_(0, i01, w01 * m_in); gf.scatter_add_(0, i11, w11 * m_in)
+    rho = torch.zeros((G2, G2), device=dev, dtype=torch.float32); rho[:G, :G] = gf.view(G, G)
+    rf = torch.fft.rfft2(rho)
+    o = torch.arange(G2, device=dev, dtype=torch.float32)
+    offs = torch.where(o < G, o, o - G2) * h
+    dx = offs.unsqueeze(1); dy = offs.unsqueeze(0); r2 = dx * dx + dy * dy
+    K = 1.0 / (1.0 + r2); dK = (K / (h * h + r2)) if core else (K * K)
+    Phi = torch.fft.irfft2(rf * torch.fft.rfft2(K), s=(G2, G2))[:G, :G].reshape(-1)
+    Fx = torch.fft.irfft2(rf * torch.fft.rfft2(dx * dK), s=(G2, G2))[:G, :G].reshape(-1)
+    Fy = torch.fft.irfft2(rf * torch.fft.rfft2(dy * dK), s=(G2, G2))[:G, :G].reshape(-1)
+    phi_i = w00 * Phi[i00] + w10 * Phi[i10] + w01 * Phi[i01] + w11 * Phi[i11]
+    fx_i = w00 * Fx[i00] + w10 * Fx[i10] + w01 * Fx[i01] + w11 * Fx[i11]
+    fy_i = w00 * Fy[i00] + w10 * Fy[i10] + w01 * Fy[i01] + w11 * Fy[i11]
+    d2_out = ((u_raw - u).square() + (v_raw - v).square()) * (h * h)
+    dec = 1.0 / (1.0 + d2_out); dec_g = dec * torch.sqrt(dec)
+    fx_i = fx_i * dec_g; fy_i = fy_i * dec_g
+    if mf is not None:
+        fx_i = fx_i * mf; fy_i = fy_i * mf
+    s_cic = (4.0 / 9.0) + (4.0 / 9.0) / (1.0 + h * h) + (1.0 / 9.0) / (1.0 + 2.0 * h * h)
+    Z = max(float((phi_i * m_in).sum().item()) - s_cic * float((m_in.double() ** 2).sum().item()), 1e-12)
+    return torch.stack([fx_i, fy_i], dim=1) * (-4.0 * beta_rep / Z), Z
+
+
+def _explicit_padded_fft_3d(Y: torch.Tensor, G: int, beta_rep: float, mass_pt: torch.Tensor | None, core: bool):
+    """Independent un-aliased 2G x 2G x 2G padded-FFT reference for live fft_cauchy_repulsion_3d."""
+    from meridian.primitives import robust_quantile_bounds
+    from meridian._nd import _trilinear_indices_weights, _trilinear_gather
+    dev = Y.device
+    Yf = Y.float(); mf = mass_pt.float() if mass_pt is not None else None
+    q_lo, q_hi = robust_quantile_bounds(Yf, q=0.001)
+    span = torch.clamp(q_hi - q_lo, min=1e-3); pad = 0.10 * span + 1e-2
+    origin = q_lo - pad; h = float((span + 2.0 * pad).max().item()) / (G - 1); inv_h = 1.0 / h; G2 = 2 * G
+    idx, wts, d2_out = _trilinear_indices_weights(Yf, origin, inv_h, G)
+    in_box = (d2_out <= 0.0).float()
+    m_in = (mf * in_box) if mf is not None else in_box
+    gf = torch.zeros(G * G * G, device=dev, dtype=torch.float32)
+    for c in range(8):
+        gf.scatter_add_(0, idx[c], wts[c] * m_in)
+    rho = torch.zeros((G2, G2, G2), device=dev, dtype=torch.float32); rho[:G, :G, :G] = gf.view(G, G, G)
+    rf = torch.fft.rfftn(rho)
+    o = torch.arange(G2, device=dev, dtype=torch.float32)
+    offs = torch.where(o < G, o, o - G2) * h
+    dx = offs[:, None, None]; dy = offs[None, :, None]; dz = offs[None, None, :]
+    r2 = dx * dx + dy * dy + dz * dz
+    K = 1.0 / (1.0 + r2); dK = (torch.sqrt(K) * torch.pow(h * h + r2, -1.5)) if core else (K * K)
+    Phi = torch.fft.irfftn(rf * torch.fft.rfftn(K), s=(G2, G2, G2))[:G, :G, :G].reshape(-1)
+    Fx = torch.fft.irfftn(rf * torch.fft.rfftn(dx * dK), s=(G2, G2, G2))[:G, :G, :G].reshape(-1)
+    Fy = torch.fft.irfftn(rf * torch.fft.rfftn(dy * dK), s=(G2, G2, G2))[:G, :G, :G].reshape(-1)
+    Fz = torch.fft.irfftn(rf * torch.fft.rfftn(dz * dK), s=(G2, G2, G2))[:G, :G, :G].reshape(-1)
+    phi_i = _trilinear_gather(Phi, idx, wts)
+    fx_i = _trilinear_gather(Fx, idx, wts); fy_i = _trilinear_gather(Fy, idx, wts); fz_i = _trilinear_gather(Fz, idx, wts)
+    dec = 1.0 / (1.0 + d2_out); dec_g = dec * torch.sqrt(dec)
+    fx_i = fx_i * dec_g; fy_i = fy_i * dec_g; fz_i = fz_i * dec_g
+    if mf is not None:
+        fx_i = fx_i * mf; fy_i = fy_i * mf; fz_i = fz_i * mf
+    s_cic = (8.0 / 27.0) + (12.0 / 27.0) / (1.0 + h * h) + (6.0 / 27.0) / (1.0 + 2.0 * h * h) + (1.0 / 27.0) / (1.0 + 3.0 * h * h)
+    Z = max(float((phi_i * m_in).sum().item()) - s_cic * float((m_in.double() ** 2).sum().item()), 1e-12)
+    return torch.stack([fx_i, fy_i, fz_i], dim=1) * (-4.0 * beta_rep / Z), Z
+
+
+def test_symmetric_convolution_and_energy_equal_explicit_padded_mesh():
+    from meridian.primitives import fft_cauchy_repulsion_2d
+
+    gen = torch.Generator().manual_seed(733)
+    y = torch.randn((4901, 2), generator=gen)
+    y[42] *= 100
+    weights = 0.1 + torch.rand(len(y), generator=gen)
+    for side in (7, 64, 125, 256, 512):
+        for core, mass in ((True, weights), (False, None)):
+            ref, energy = _explicit_padded_fft_2d(y, side, 0.27, mass, core)
+            got, total = fft_cauchy_repulsion_2d(y, grid_size=side, beta_rep=0.27, mass_pt=mass, core=core)
+            np.testing.assert_allclose(total, energy, rtol=2e-6)
+            assert torch.norm(got - ref) < 3e-6 * torch.norm(ref)
+
+
+def test_fixed_mesh_matches_explicit_grid_and_smooth_frozen_decay():
+    from meridian.primitives import fft_cauchy_repulsion_2d
+
+    gen = torch.Generator().manual_seed(73)
+    y = torch.rand((1000, 2), generator=gen)
+    y[0], y[1] = 0, 1
+    force, z = fft_cauchy_repulsion_2d(y, grid_size=64, beta_rep=0.25, core=True)
+    ref, z_ref = _explicit_padded_fft_2d(y, 64, 0.25, None, True)
+    torch.testing.assert_close(force, ref, rtol=1e-4, atol=1e-5)
+    np.testing.assert_allclose(z, z_ref, rtol=1e-5)
+    # Smooth C^0 far-field decay for an outlier outside the box
+    y_far = y.clone(); y_far[0] = -10.0
+    f_far, z_far = fft_cauchy_repulsion_2d(y_far, grid_size=64, beta_rep=0.25, core=True)
+    ref_far, z_ref_far = _explicit_padded_fft_2d(y_far, 64, 0.25, None, True)
+    torch.testing.assert_close(f_far, ref_far, rtol=1e-4, atol=1e-5)
+    np.testing.assert_allclose(z_far, z_ref_far, rtol=1e-5)
+
+
+def test_mesh3d_matches_explicit_padded_fft():
+    from meridian._nd import fft_cauchy_repulsion_3d
+
+    gen = torch.Generator().manual_seed(733)
+    y = torch.randn((2400, 3), generator=gen)
+    y[42] *= 80.0
+    weights = 0.1 + torch.rand(len(y), generator=gen)
+    for side in (12, 24, 32):
+        for core, mass in ((True, weights), (False, None)):
+            ref, z_ref = _explicit_padded_fft_3d(y, side, 0.27, mass, core)
+            got, z_got = fft_cauchy_repulsion_3d(y, grid_size=side, beta_rep=0.27, mass_pt=mass, core=core)
+            np.testing.assert_allclose(z_got, z_ref, rtol=3e-6)
+            assert torch.norm(got - ref) < 5e-6 * torch.norm(ref)
+
+
+def test_cpu_float64_fft_cauchy_repulsion_2d_and_3d():
+    """Regression test: CPU float64 inputs must work cleanly without touching removed Mesh.gather."""
+    from meridian.primitives import fft_cauchy_repulsion_2d
+    from meridian._nd import fft_cauchy_repulsion_3d
+
+    gen = torch.Generator().manual_seed(17)
+    y2 = torch.randn((64, 2), generator=gen, dtype=torch.float64)
+    m = (0.5 + torch.rand(64, generator=gen, dtype=torch.float64))
+    g2_64, z2_64 = fft_cauchy_repulsion_2d(y2, grid_size=32, beta_rep=0.3, mass_pt=m, core=True)
+    g2_32, z2_32 = fft_cauchy_repulsion_2d(y2.float(), grid_size=32, beta_rep=0.3, mass_pt=m.float(), core=True)
+    assert torch.isfinite(g2_64).all() and np.isfinite(z2_64)
+    torch.testing.assert_close(g2_64, g2_32, rtol=1e-4, atol=1e-5)
+
+    y3 = torch.randn((64, 3), generator=gen, dtype=torch.float64)
+    g3_64, z3_64 = fft_cauchy_repulsion_3d(y3, grid_size=16, beta_rep=0.3, mass_pt=m, core=True)
+    g3_32, z3_32 = fft_cauchy_repulsion_3d(y3.float(), grid_size=16, beta_rep=0.3, mass_pt=m.float(), core=True)
+    assert torch.isfinite(g3_64).all() and np.isfinite(z3_64)
+    torch.testing.assert_close(g3_64, g3_32, rtol=1e-4, atol=1e-5)

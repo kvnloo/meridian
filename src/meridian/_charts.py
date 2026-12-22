@@ -9,7 +9,6 @@ to the quartic non-crowding kernel (nu = 2) on locally isometric manifolds.
 from __future__ import annotations
 
 import math
-import os
 import numpy as np
 from scipy import sparse
 import torch
@@ -18,6 +17,23 @@ from ._cuda import squared_topk
 
 
 _WIDTH = 512
+
+
+_CHART_CONST = {
+    "t_floor_c": 0.35,
+    "lr_base_0": 0.15,
+    "lr_base_w": 0.35,
+    "att_mult_w": 0.5,
+    "bw_iters": 6,
+    "bw_tol": 0.02,
+    "bw_deriv_min": 0.15,
+    "bw_step_cap": 2.5,
+    "ed_w": 0.25,
+    "mom_b": 0.8,
+    "rms_b": 0.95,
+    "steps_0": 8.0,
+    "steps_w": 12.0,
+}
 
 
 def _interleave(x):
@@ -154,16 +170,16 @@ def _optimize(y, idx, weights, steps, w_iso=0.0):
 
     wc = w_vec[:, None, None]
     nu = 1.0 + wc
-    t_floor = 0.35 * (1.0 - wc)
-    lr_base = 0.15 + 0.35 * wc
-    att_mult = 1.0 - 0.5 * wc
+    t_floor = _CHART_CONST['t_floor_c'] * (1.0 - wc)
+    lr_base = _CHART_CONST['lr_base_0'] + _CHART_CONST['lr_base_w'] * wc
+    att_mult = 1.0 - _CHART_CONST['att_mult_w'] * wc
 
     d2 = _squared_distance(y, y)
     log_h2 = torch.log(
         (y.square().sum(2).mean(1) * ((k / size) ** (2.0 / float(out_dim)))).clamp_min(1e-12)
     )[:, None, None]
     log_k = math.log(float(k))
-    for t in range(6):
+    for t in range(_CHART_CONST['bw_iters']):
         inv_h2 = torch.exp(-log_h2)
         r = d2 * inv_h2
         r_nu = r.clamp_min(1e-12).pow(nu)
@@ -171,11 +187,11 @@ def _optimize(y, idx, weights, steps, w_iso=0.0):
         q.diagonal(dim1=1, dim2=2).zero_()
         count = q.sum(2).mean(1)[:, None, None].clamp_min(1e-6)
         err_h = log_k - torch.log(count)
-        if bool((err_h.abs() < 0.02).all()):
+        if bool((err_h.abs() < _CHART_CONST['bw_tol']).all()):
             break
-        if t < 5:
-            deriv = (nu * (q * (1.0 - q)).sum(2).mean(1)[:, None, None] / count).clamp_min(0.15)
-            step_h = torch.where(err_h.abs() < 0.02, torch.zeros_like(err_h), torch.clamp(err_h / deriv, -2.5, 2.5))
+        if t < _CHART_CONST['bw_iters'] - 1:
+            deriv = (nu * (q * (1.0 - q)).sum(2).mean(1)[:, None, None] / count).clamp_min(_CHART_CONST['bw_deriv_min'])
+            step_h = torch.where(err_h.abs() < _CHART_CONST['bw_tol'], torch.zeros_like(err_h), torch.clamp(err_h / deriv, -_CHART_CONST['bw_step_cap'], _CHART_CONST['bw_step_cap']))
             log_h2 = log_h2 + step_h
     h = torch.exp(0.5 * log_h2).clamp_min(1e-6)
     edge_mass = q.gather(2, idx).mean(2, keepdim=True)
@@ -207,10 +223,10 @@ def _optimize(y, idx, weights, steps, w_iso=0.0):
         z_mean = (q_mat.sum(dim=(1, 2), keepdim=True) / float(size)).clamp_min(1e-6)
         denom = (1.0 - wc) * z_mean + wc * count
         rep = _field(rp * q_mat * q_mat, z, z) * ((2.0 - wc) / denom)
-        ed = (_field(0.25 / (1.0 + r), z, z) - _field(0.25 / (1.0 + s), z, z0)) / count
+        ed = (_field(_CHART_CONST['ed_w'] / (1.0 + r), z, z) - _field(_CHART_CONST['ed_w'] / (1.0 + s), z, z0)) / count
         force = graph - rep - ed + tether * (z - z0)
-        m_new = 0.8 * m + 0.2 * force
-        v_new = 0.95 * v + 0.05 * force.square().sum(-1, keepdim=True)
+        m_new = _CHART_CONST['mom_b'] * m + (1.0 - _CHART_CONST['mom_b']) * force
+        v_new = _CHART_CONST['rms_b'] * v + (1.0 - _CHART_CONST['rms_b']) * force.square().sum(-1, keepdim=True)
         z_new = z - lr_base * (1.0 - (float(t) / s_f) ** 2) * m_new / (v_new.sqrt() + 1e-6)
         m = torch.where(active, m_new, m)
         v = torch.where(active, v_new, v)
@@ -222,7 +238,7 @@ def _solve(x, y, k, steps, w_iso=None):
     out_dim = int(y.shape[2])
     idx, weights, w_vec = _graph(x, k, w_iso=w_iso, out_dim=out_dim, return_w_iso=True)
     if steps is None:
-        s_vec = torch.round(8.0 + 12.0 * w_vec).to(torch.int32)
+        s_vec = torch.round(_CHART_CONST['steps_0'] + _CHART_CONST['steps_w'] * w_vec).to(torch.int32)
     elif isinstance(steps, torch.Tensor):
         s_vec = steps.to(device=y.device, dtype=torch.int32)
     else:

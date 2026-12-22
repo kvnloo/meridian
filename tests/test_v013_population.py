@@ -482,3 +482,30 @@ def test_q_zero_column_masked_and_mutant_kills():
     diffs = [(a - b).abs() for a, b in zip(cap[0], cap[1])]
     assert max(float(d.mean()) for d in diffs) <= 1e-5
     assert max(float(d.max()) for d in diffs) <= 5e-4
+
+
+def test_partial_fit_joint_uses_population_state():
+    """partial_fit(freeze_reference=False) must unify onto build_population_state (same objective as fit())."""
+    import meridian._population as pop_mod
+    rg = np.random.default_rng(71)
+    X0 = np.vstack([c + rg.normal(0, 0.6, (80, 12)) for c in rg.normal(0, 5.0, (4, 12))]).astype(np.float32)
+    X1 = np.vstack([c + rg.normal(0, 0.6, (25, 12)) for c in rg.normal(0, 5.0, (4, 12))]).astype(np.float32)
+    m_f = MERIDIAN(device="cpu", seed=0, n_epochs=40).fit(X0)
+    ref_before = m_f.embedding_.copy()
+    m_f.partial_fit(X1, freeze_reference=True, n_update_epochs=15)
+    assert float(np.abs(m_f.embedding_[:len(X0)] - ref_before).max()) == 0.0
+
+    calls = []
+    orig_bps = pop_mod.build_population_state
+    def spy(*a, **k):
+        calls.append(True)
+        return orig_bps(*a, **k)
+    pop_mod.build_population_state = spy
+    try:
+        m_j = MERIDIAN(device="cpu", seed=0, n_epochs=40).fit(X0)
+        calls.clear()
+        m_j.partial_fit(X1, freeze_reference=False, n_update_epochs=15)
+        assert len(calls) == 1
+        assert m_j.embedding_.shape == (len(X0) + len(X1), 2) and np.isfinite(m_j.embedding_).all()
+    finally:
+        pop_mod.build_population_state = orig_bps

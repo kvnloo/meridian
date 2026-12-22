@@ -133,14 +133,14 @@ def test_fused_chart_matches_reference_update():
 def test_cuda_single_query_can_find_neighbors_outside_a_singleton_cell():
     # On the large-CUDA path the first 16 lists used to contain one row,
     # leaving a top-k request for 15 against a single candidate.
-    from meridian.primitives import ivf_exact_knn
+    from meridian.primitives import ivf_knn
 
     centers = torch.arange(128, device='cuda').float()[:, None]
     x = centers[-1].repeat(80_001, 1)
     x[0] = centers[0]
     assignment = torch.full((len(x),), 127, device=x.device, dtype=torch.long)
     assignment[0] = 0
-    ids, dist = ivf_exact_knn(x, centers, assignment, k=15, n_probe=16, Q=x[:1])
+    ids, dist = ivf_knn(x, centers, assignment, k=15, n_probe=16, Q=x[:1])
     torch.testing.assert_close(dist.cpu(), torch.tensor([[0.] + [127.]*14]))
     assert (ids.sort(1).values.diff() > 0).all()
 
@@ -204,16 +204,6 @@ def test_unsupported_queries_stay_at_their_island_not_at_the_map_center():
     assert out.std(0).max() < 1.0
     assert float(result['in_dist_support'].max()) < 0.05
     assert float(result['novelty'].min()) > 2.0
-
-
-def test_choose_atlas_is_bit_deterministic():
-    from meridian.megascale import _choose_atlas
-    rng = np.random.default_rng(7)
-    x = rng.normal(size=(8_000, 16)).astype(np.float32)
-    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    a = _choose_atlas(x, 1_500, dev, seed=42)
-    b = _choose_atlas(x, 1_500, dev, seed=42)
-    np.testing.assert_array_equal(a, b)
 
 
 @pytest.mark.parametrize('device', ['cpu', 'cuda'])
