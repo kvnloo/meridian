@@ -198,10 +198,15 @@ def _center_rows(x):
     The rounded mean of a constant row can miss its value by an ulp, and unit-normalizing
     that residual would turn a zero-variance row into an arbitrary unit vector.
     """
-    ends = x[:, 0] == x[:, -1]  # only these rows can be constant
-    varies = (x[ends] != x[ends, :1]).any(1, keepdims=True)
-    x = x - x.mean(1, keepdims=True)
-    x[ends] *= varies
+    if 0 in x.shape:
+        return x
+    if isinstance(x, torch.Tensor):
+        const = x.amin(dim=1, keepdim=True) == x.amax(dim=1, keepdim=True)
+        return (x - x.mean(dim=1, keepdim=True)).masked_fill_(const, 0.0)
+    const = (x == x[:, :1]).all(axis=1)
+    x = x - x.mean(axis=1, keepdims=True, dtype=np.float64)
+    if const.any():
+        x[const] = 0.0
     return x
 
 
