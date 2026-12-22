@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.15.1 (2026-12-22)
+
+### Performance (Speed Patch; `0.0` CPU Non-Unrolling Parity; Unrolling Runs With Unsplit Patches Can Differ)
+- **Zero-math-change geodesic speedups (`src/meridian/geodesic.py`):** Switched `_batched_patch_thickness` to sorted size-bucketed `torch.bmm(P.T, P)` (preserving strict `_cov_chunk_rows` single-patch fallback), dispatched `torch.linalg.eigvalsh` on CUDA for `batch >= 32` (`44.9×` faster than single-threaded CPU LAPACK at `1,058 × 50 × 50`), vectorized 2-hop `_centroid_1d_deficit` via sparse `A1 @ A1 + A1` + batched GPU `eigvalsh`, fused weighted/unweighted centroid passes, used in-place diagonal update in CUDA `_smacof`, and lowered exact `float64` GPU `_apsp_gpu` threshold from `128` to `48` nodes.
+- **Selective parent splitting (`src/meridian/geodesic.py`, `tests/test_v0151_geodesic.py`):** Collapsed non-unrolling parent Voronoi cells (`alpha_patch == 0`) back to their unsplit centroids when `alpha_geo > 0`, cutting mixed `5k` Swiss roll + `20k` Gauss cloud effective patches `336.7 → 240.7` (`−28.5%`) and wall time `0.905 → 0.828 s` (`−8.5%`) at identical `alpha` (`roll_sp` `0.9882 → 0.9872`).
+- **Packaging & documentation (`README.md`, `docs/design-constants.md`, `src/meridian/geodesic.py`):** Added `pip install "meridian-embed[cuda]"` prominently to Quick Start, added the promoted 0.15.0 `gen_2` Sealed Slot 3/6 table, guarded `D_x < 2` in the new CUDA branch of `_centroid_1d_deficit`, and added the half-sided `beta_res` (`0.00–0.50`) sweep to `docs/design-constants.md`.
+
+### Verification & Open Constants
+- **Benchmarks (`0.15.0 → 0.15.1`):** `suite71` rank #1 (`s0` 3.7940 → 3.7630, 3-seed 3.7763 ± 0.0160 → 3.7671 ± 0.0056, 7/7 sweep vs. AnchorMap, wall faster on all 3 seeds 0.432 → 0.426 s); `bench8` faster 6/8 (MNIST `0.878 → 0.821 s`, Fashion-MNIST `0.863 → 0.826 s`, Heart `0.857 → 0.819 s` exceed spread) with accuracy within `0.004`; 1.3M mouse brain faster `4.120 → 4.099 s` (`mx2k 422 → 402`, VRAM `1,977 MiB`); 13.9M atlas mean `36.21 → 35.96 s` within a `2.39 s` range (median `35.73 → 35.91 s`); CPU-4T 12k/30k & joint `partial_fit` faster beyond spread; `0.0` CPU-1T non-unrolling parity; `49/50` `unroll_ext`; `270/270` CPU `e3` 0 thrown; CUDA repeatability `10/10` DD, DS & L58.
+- **Tests:** Full CUDA+CPU pytest **201 passed, 0 failed**; CPU-4T CI **163 passed, 38 skipped, 0 failed**; no-`anndata` 18/18 skipped.
+- **Open non-derived / cliff constants remaining:** 4 (unchanged from 0.15.0: `src/meridian/_incremental.py:618-619`, `src/meridian/meridian.py:342,344,427`, `src/meridian/ood.py:337`, `src/meridian/geodesic.py:501`).
+
 ## 0.15.0 (2026-12-21)
 
 ### Changed & Canonicalized

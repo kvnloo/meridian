@@ -1,4 +1,4 @@
-# MERIDIAN (meridian-embed 0.15.0)
+# MERIDIAN (meridian-embed 0.15.1)
 
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/meridian/blob/main/paper/MERIDIAN.pdf)
 
@@ -15,23 +15,21 @@ It supports dense arrays, sparse CSR/CSC/COO matrices, backed AnnData `.h5ad` fi
 
 > Above `atlas_size` (default 200,000), it switches to streaming landmark-atlas projection with frozen Sinkhorn balancing and all-row 512-point chart refinement.
 
-> Both `fit()` and joint `partial_fit(freeze_reference=False)` share the whole-patch population objective; only `metric="precomputed"` and opt-in `compression > 0` use the legacy 64-anchor path. Geodesic unrolling runs for `n_components == 2` only (turn-split patches can exceed 384 when `alpha_geo > 0`), and CPU fits use IVF k-NN when `len(centroids) > n_probe`.
+> Both `fit()` and joint `partial_fit(freeze_reference=False)` share the whole-patch population objective; only `metric="precomputed"` and opt-in `compression > 0` use the legacy 64-anchor path. Geodesic unrolling runs for `n_components == 2` only (with selective parent splitting when `alpha_geo > 0`), and CPU fits use IVF k-NN when `len(centroids) > n_probe`.
 
 ![MERIDIAN 0.9.0 benchmark summary](docs/meridian-v090-benchmarks.png)
-*Measured on MERIDIAN 0.9.0 vs 0.8.0 (see the 0.15.0 tables below for current timings, VRAM, and accuracy). Panel D grey line is a pre-release build before anchoring the CUDA-graph pool, not 0.8.0.*
+*Measured on MERIDIAN 0.9.0 vs 0.8.0 (see the 0.15.1 tables below for current timings, VRAM, and accuracy). Panel D grey line is a pre-release build before anchoring the CUDA-graph pool, not 0.8.0.*
 
 ---
 
-## Highlights in 0.15.0
+## Highlights in 0.15.1
 
-MERIDIAN 0.15.0 replaces the hard `MIN_SHEET_MEDIAN_DEG = 4.0` degree veto with a continuous Euler-Betti and Shannon-entropy 1-D deficit, adds exact `float64` GPU shortest paths and lazy thickness evaluation, unifies joint `partial_fit`, centralizes all 13 chart constants across all 7 backends, and removes unreachable legacy code (−402 net lines in `src/`).
+MERIDIAN 0.15.1 is a speed patch on top of 0.15.0 (bit-identical `0.0` CPU non-unrolling output; unrolling runs with `alpha_geo > 0` can differ when non-unrolling or small fragmented patches stay unsplit; no new sealed accuracy claims): it adds batched GPU `eigvalsh`, `bmm` covariance, and selective parent splitting.
 
-- **Continuous 1-D geodesic deficit (`geodesic.py`):** Replaces the hard integer `MIN_SHEET_MEDIAN_DEG = 4.0` veto with `e_1d = max(e_topo, e_spec)`, combining Euler's first-Betti surface deficit `e_topo` (exact tree short-circuit since `e_bend <= 1.0`) with the 2-hop squared Shannon-entropy deficit `e_spec = (1 - H_2(p))^2`.
-- **Unrolling & GPU APSP (`geodesic.py`):** On the selection battery, removes 3/3 false unrolls on noisy 3-D helices (`sigma = 0.15`) while keeping 46/46 curved sheets, 0/20 rings/trefoil, 0/21 1-D curves, and 49/50 on the extended battery. Exact `float64` GPU Bellman-Ford APSP (`128 <= n_c <= 2048`) and lazy patch thickness (`e_topo < e_bend`) limit overhead.
-- **Unified joint `partial_fit` (`_incremental.py`):** `partial_fit(freeze_reference=False)` now builds the identical whole-patch `build_population_state` objective as `fit()`, matching full refits on `hier16` and `digits` (leaving only `metric="precomputed"` and `compression > 0` on the legacy 64-anchor path).
-- **Deduplication & CPU `float64` fix:** Centralizes all 13 chart constants into `_CHART_CONST` across all 7 CPU/CUDA/PyTorch backends, deduplicates `default_n_macro` and `far_rank_scores`, routes CPU `float64` repulsion through the unified PyTorch FFT path, and retires unreachable legacy internals (−402 net lines in `src/`: +426 / −828).
-- **Constant transparency:** Documents all 47 audited constants in `docs/design-constants.md` (28 swept, derived, structural, edge-case, or opt-in; 19 documented without sweeps, 13 medium-severity), adds the constructor table below, and adds the 100-D `Gamma(0.5)` null.
-- **Open non-derived / cliff constants (4):** `_incremental.py:618-619`, `meridian.py:342,344,427`, `ood.py:337` (`gamma = 0.5`), and `geodesic.py:446` (`(1 - H_2(p))^2` exponent `2`, replacing the hard degree-4 cliff). `w_glob = 4.8` is also a smooth trade weight documented in `docs/design-constants.md`.
+- **Zero-math-change geodesic speedups (`geodesic.py`):** Replaces single-threaded CPU LAPACK `eigvalsh` on large patch batches (`B >= 32`) with batched GPU `torch.linalg.eigvalsh`, switches patch covariance to size-bucketed `torch.bmm`, vectorizes 2-hop `_centroid_1d_deficit`, fuses weighted/unweighted centroid passes, and extends exact `float64` GPU APSP down to 48 nodes.
+- **Selective parent splitting (`geodesic.py`):** When `alpha_geo > 0`, collapses non-unrolling parent Voronoi cells (`alpha_patch == 0`) back to their unsplit centroids while preserving turn-split sub-patches on unrolling sheets (mixed 5k Swiss roll + 20k Gauss cloud: effective patches 336.7 → 240.7, wall 0.905 → 0.828 s, `roll_sp` 0.9872).
+- **Packaging clarity (`README.md`):** Highlights `pip install "meridian-embed[cuda]"` in Quick Start so GPU users install `cuda-bindings` for native kernels (and guards `D_x < 2` in the new CUDA branch of `_centroid_1d_deficit`).
+- **Open non-derived / cliff constants (4 — unchanged from 0.15.0):** `_incremental.py:618-619`, `meridian.py:342,344,427`, `ood.py:337` (`gamma = 0.5`), and `geodesic.py:501` (`(1 - H_2(p))^2` exponent `2`). Also adds the 0.5/0.5 gradient-blend sweep (`beta_res`) to `docs/design-constants.md`.
 
 <details>
 <summary>Constructor arguments and fixed defaults (<code>MERIDIAN.__init__</code>)</summary>
@@ -62,51 +60,50 @@ All benchmarks use default `MERIDIAN()` with zero per-dataset tuning. For advanc
 
 ---
 
-## Direct-Path Benchmark: 0.14.0 vs 0.15.0 (NVIDIA H100, 5 Interleaved Repeats)
+## Direct-Path Benchmark: 0.15.0 vs 0.15.1 (NVIDIA H100, 5 Interleaved Repeats)
 
 Measured with default `MERIDIAN(device="cuda", seed=rep)` in one session via persistent pipe workers running strictly interleaved repeats (1 untimed warmup plus 5 timed repeats per dataset; median and IQR).
 
-| Dataset | Time 0.14.0 (s) | Time 0.15.0 (s) | VRAM 0.14.0 (MiB) | VRAM 0.15.0 (MiB) | Recall@15 0.14.0 | Recall@15 0.15.0 | Purity@15 0.14.0 | Purity@15 0.15.0 | Global Sp 0.14.0 | Global Sp 0.15.0 |
+| Dataset | Time 0.15.0 (s) | Time 0.15.1 (s) | VRAM 0.15.0 (MiB) | VRAM 0.15.1 (MiB) | Recall@15 0.15.0 | Recall@15 0.15.1 | Purity@15 0.15.0 | Purity@15 0.15.1 | Global Sp 0.15.0 | Global Sp 0.15.1 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| MNIST Digits 70K | 0.998 (IQR 0.121) | 1.028 (IQR 0.249) | 902 | 902 | 0.3855 | 0.3845 | 0.9578 | 0.9578 | 0.6582 | 0.6590 |
-| Fashion-MNIST 70K | 0.972 (IQR 0.187) | 0.992 (IQR 0.032) | 906 | 906 | 0.3983 | 0.3984 | 0.7838 | 0.7840 | 0.8877 | 0.8879 |
-| Heart 60K | 0.886 (IQR 0.020) | 1.022 (IQR 0.080) | 852 | 852 | 0.3422 | 0.3420 | 0.7236 | 0.7246 | 0.7987 | 0.7983 |
-| Immune 33K | 0.924 (IQR 0.041) | 1.014 (IQR 0.139) | 637 | 637 | 0.2821 | 0.2820 | 0.9348 | 0.9354 | 0.9511 | 0.9510 |
-| Hierarchical Tree 30K | 0.674 (IQR 0.104) | 0.682 (IQR 0.083) | 505 | 505 | 0.1698 | 0.1696 | 1.0000 | 1.0000 | 0.9759 | 0.9765 |
-| Hydra 22K | 0.543 (IQR 0.050) | 0.639 (IQR 0.044) | 419 | 419 | 0.4083 | 0.4082 | 0.8743 | 0.8740 | 0.9267 | 0.9272 |
-| Mammoth | 0.249 (IQR 0.044) | 0.265 (IQR 0.010) | 234 | 234 | 0.8026 | 0.8036 | 0.9592 | 0.9597 | 0.9816 | 0.9815 |
-| Swiss Roll 15K | 0.365 (IQR 0.037) | 0.392 (IQR 0.078) | 371 | 371 | 0.8804 | 0.8794 | 0.9568 | 0.9567 | 0.3870 | 0.3871 |
+| MNIST Digits 70K | 0.878 (IQR 0.035) | 0.821 (IQR 0.006) | 902 | 902 | 0.3846 | 0.3846 | 0.9580 | 0.9583 | 0.6586 | 0.6588 |
+| Fashion-MNIST 70K | 0.863 (IQR 0.002) | 0.826 (IQR 0.003) | 906 | 906 | 0.3975 | 0.3973 | 0.7838 | 0.7836 | 0.8881 | 0.8878 |
+| Heart 60K | 0.857 (IQR 0.033) | 0.819 (IQR 0.024) | 852 | 852 | 0.3420 | 0.3419 | 0.7246 | 0.7244 | 0.7982 | 0.7980 |
+| Immune 33K | 0.913 (IQR 0.063) | 0.887 (IQR 0.104) | 637 | 637 | 0.2819 | 0.2818 | 0.9358 | 0.9356 | 0.9512 | 0.9511 |
+| Hierarchical Tree 30K | 0.657 (IQR 0.049) | 0.609 (IQR 0.017) | 505 | 505 | 0.1682 | 0.1699 | 1.0000 | 1.0000 | 0.9765 | 0.9768 |
+| Hydra 22K | 0.574 (IQR 0.028) | 0.579 (IQR 0.028) | 419 | 419 | 0.4096 | 0.4092 | 0.8738 | 0.8738 | 0.9271 | 0.9271 |
+| Mammoth | 0.239 (IQR 0.031) | 0.254 (IQR 0.032) | 234 | 234 | 0.8008 | 0.8044 | 0.9596 | 0.9593 | 0.9816 | 0.9815 |
+| Swiss Roll 15K | 0.345 (IQR 0.034) | 0.323 (IQR 0.013) | 371 | 371 | 0.8793 | 0.8806 | 0.9566 | 0.9569 | 0.3871 | 0.3871 |
 
-All 8 of 8 direct benchmarks stay within 0.0011 of 0.14.0 on Recall@15, Purity@15, and Global Sp with identical VRAM. Median wall times add 8.6–135.4 ms across all 8 datasets (`heart` +15%, `immune` +10%, `hydra` +18% beyond spread) where low-degree non-tree patch components are now scored instead of skipped by the removed degree-4 veto.
-
-Extended unrolling battery (`benchmarks/unroll_battery.py --extended`, 50 cases): 49/50 in both 0.14.0 and 0.15.0 (0 false triggers on controls).
+6 of 8 direct benchmarks run faster than 0.15.0 (MNIST, Fashion-MNIST, and Heart exceed run-to-run spread; up to 57 ms faster) with identical VRAM and accuracy within 0.004 (Immune Purity@15 dips −0.0002, beyond spread). Extended unrolling battery (`benchmarks/unroll_battery.py --extended`, 50 cases): 49/50 in both 0.15.0 and 0.15.1 (0 false triggers on controls).
 
 ---
 
-## Independent 21-Dataset Open Benchmark (0.14.0 vs. 0.15.0)
+## Independent 21-Dataset Open Benchmark (0.15.0 vs. 0.15.1)
 
 Evaluated on 21 independent open datasets (NVIDIA H100 CUDA, frozen evaluator with `trust15`/`cont15` on a shared 3,000-point probe for N > 5,000):
 
-- **Full evaluator means (5-repeat median):** `mean_recall15` 0.6061 → 0.6057, `mean_trust15` 0.9770 → 0.9770, `mean_cont15` 0.9737 → 0.9737, `mean_global_spearman` 0.7920 → 0.7924, `mean_unroll` 0.9938 → 0.9936, misses vs. openTSNE 4 → 4.
-- **20 non-1.3M sets (5 seeds):** Recall@15 -0.00045, Trust@15 -0.00005, Cont@15 -0.00005, Global Sp +0.00043, Purity@15 +0.00018, Centroid Sp +0.00026; 0/50 real false unrolls.
-- **Evaluator wall time & memory (5 interleaved repeats):** 166.80 → 168.60 s (165.89–169.42 vs. 164.12–169.15 s); peak VRAM 1977.6 → 1977.6 MiB; peak RSS 21110.7 → 21116.0 MiB.
-- **Curved & 1-D stress suite:** 40/40 curved sheets plus 3/3 narrow strips and 3/3 10:1 tall rolls (46/46); 0/20 rings/trefoil; 0/21 1-D curves up to `sigma = 0.35` (fixing 0.14.0's 3/3 false trigger at `sigma = 0.15`).
-- **1.3M mouse brain (5× median):** wall 4.249 → 4.407 s (+3.7%), VRAM 1977 → 1977 MiB, R15 0.1296 → 0.1299, T15 0.9515 → 0.9512, C15 0.9367 → 0.9365, Global Sp 0.9138 → 0.9137, p99 36.0 → 36.0, peak bin 427 → 399.
-- **13.9M atlas (3 seeds, mean [median]):** wall 36.80 → 36.68 s (36.91 → 36.75 s), VRAM 2167 → 2173 MiB, peak bin 39,948 → 33,363, f4 0.0105 → 0.0087, `alpha_geo = 0.0` (3/3).
-- **Depth, shuffle, seed & role-swap nulls:** Depth 0/1 (Jurkat 10×) & 0/3 (Poisson/binary). Shuffle Zeisel 5× 0.97491 → 0.97532, CPU/GPU 0.98257 → 0.98320. Seed 0/5 flips across 10 real sets, PBMC68k R15 SD 0.00090 → 0.00130. Role-swap Jurkat max nov diff 0.313204, `ref_drift = 0.0`; LOCO AUROC 0.9508.
-- **Structureless nulls (5× median, 50k / 200k / 400k):** 50D Gauss KS 0.0480→0.0484 / 0.0434→0.0423 / 0.0286→0.0290; 20D disc KS 0.0309→0.0303 / 0.0458→0.0461 / 0.0408→0.0418.
-- **Ladder, skewed null & CPU timings:** 50D ladder (50k/250k/2M) peak bin 3→3 / 5→5 / 27→19; 100D `Gamma(0.5)` (65k/200k/400k) KS 0.0865 / 0.0919 / 0.0910 (0/9 false unrolls); epoch 600→700 rotation 0.0392° / 0.1003° / 0.0236°.
-- **CPU 4-thread & wide inputs:** 32-D 8 blobs (3× mean, matched Numba cache): N = 2k 3.137→3.084 s, 12k 7.619→7.391 s, 30k 19.950→19.602 s (faster 3/3). Wide D = 36,601 (N = 120): 0.1701 s, finite.
+- **Full evaluator means (5-repeat median):** `mean_recall15` 0.6053 → 0.6058, `mean_trust15` 0.9770 → 0.9770, `mean_cont15` 0.9737 → 0.9737, `mean_global_spearman` 0.7925 → 0.7921, `mean_unroll` 0.9936 → 0.9937, misses vs. openTSNE 4 → 4.
+- **20 non-1.3M sets (5 seeds):** Recall@15 -0.00012, Trust@15 +0.00003, Cont@15 -0.00001, Global Sp +0.00003, Purity@15 +0.00026, Centroid Sp -0.00769; 0/50 real false unrolls.
+- **Evaluator wall time & memory (5 interleaved repeats):** 146.57 → 147.32 s (143.51–155.45 vs. 145.39–153.84 s); peak VRAM 1977.6 → 1978.1 MiB; peak RSS 21106.4 → 21106.9 MiB.
+- **Curved & 1-D stress suite:** 40/40 curved sheets plus 3/3 narrow strips and 3/3 10:1 tall rolls (46/46); 0/20 rings/trefoil; 0/21 1-D curves up to `sigma = 0.35`.
+- **1.3M mouse brain (5× median):** wall 4.120 → 4.099 s, VRAM 1977 → 1977 MiB, R15 0.1308 → 0.1306, T15 0.9511 → 0.9512, C15 0.9367 → 0.9368, Global Sp 0.9139 → 0.9139, p99 36.0 → 36.0, peak bin 422 → 402.
+- **13.9M atlas (3 seeds, mean [median]):** wall 36.21 → 35.96 s (35.73 → 35.91 s), VRAM 2167 → 2173 MiB, peak bin 38,649 → 42,384, f4 0.0113 → 0.0123, `alpha_geo = 0.0` (3/3).
+- **Depth, shuffle, seed & role-swap nulls:** Depth 0/1 (Jurkat 10×) & 0/3 (Poisson/binary). Shuffle Zeisel 5× 0.97438 → 0.97477, CPU/GPU 0.98271 → 0.98253. Seed 0/5 flips across 10 real sets, PBMC68k R15 SD 0.00117 → 0.00089. Role-swap Jurkat max nov diff 0.313204, `ref_drift = 0.0`; LOCO AUROC 0.9508.
+- **Structureless nulls (5× median, 50k / 200k / 400k):** 50D Gauss KS 0.0476→0.0470 / 0.0425→0.0428 / 0.0288→0.0292; 20D disc KS 0.0299→0.0292 / 0.0460→0.0462 / 0.0414→0.0412.
+- **Ladder, skewed null & CPU timings:** 50D ladder (50k/250k/2M) peak bin 3→4 / 5→4 / 30→23; 100D `Gamma(0.5)` (65k/200k/400k) KS 0.0870 / 0.0897 / 0.0882 (0/9 false unrolls); epoch 600→700 rotation 0.4159° / 0.0127° / 0.0691°.
+- **CPU 4-thread & incremental timings:** 32-D 8 blobs (3× mean, matched Numba cache): N = 2k 3.099→3.039 s, 12k 7.172→7.074 s, 30k 19.812→19.475 s (faster 3/3). CPU-1T `partial_fit` faster 2/2 (frozen 6.172→6.134 s, joint 1.334→1.283 s). Wide D = 36,601 (N = 120): 0.1648 s, finite.
 
-### Independent Sealed-Tier Evaluation (Generation 2: 0.14.0 Slot 2/6 Complete; 0.15.0 Pending)
+### Independent Sealed-Tier Evaluation (Generation 2: 0.15.0 Slot 3/6 Complete; 0.15.1 Speed Patch)
 
-Evaluated on 28 unseen datasets (18 real including 3 megascale >200k, 10 curved: 6 unrollable and 4 non-unrollable, plus 5 structureless nulls).
+Evaluated on 28 unseen datasets (18 real including 3 megascale >200k, 10 curved: 6 unrollable and 4 non-unrollable, plus 5 structureless nulls). **0.15.1** is a speed patch with `0.0` CPU non-unrolling diff vs. 0.15.0 (unrolling runs with unsplit non-sheet patches can differ) and makes no new sealed accuracy claims.
 
-On Slot 2/6, **0.14.0** achieved sealed parity with 0.13.0 and 0.12.0 (**0 nominal 95% losses** on all published-CI rows; 0 bootstrap strikes) and **0 of 27** false geodesic activations (6/6 unrollable ≥ 0.90); on open-tier checks vs. 0.13.0, it cut 400k/2M Gauss KS by 71%/50% and 1.3M wall time by 9.9%.
+On Slot 3/6, **0.15.0** passed with **0 nominal 95% losses on published-CI rows** and 0 strikes vs. 0.14.0 and 0.12.0, cut open-tier noisy-helix false unrolls `4/5 → 0/5`, held **0/27** sealed false unrolls (`6/6 >= 0.90`), and gained on curved `R15 (+0.0013)` / `Global Sp (+0.0014)` at `1.0000×` VRAM (wall +1.5% real, +2.5% curved, +18.5% nulls).
 
 | Method | Real R15 (18) | Real T15 (18) | Real C15 (18) | Real GSp (18) | Real DEMaP (18) | Real P15 (16) | Real CSp (16) | Curved Unroll (6) | Curved R15 (10) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| MERIDIAN 0.14.0 | **0.2824** | 0.9508 | 0.9459 | **0.8411** | **0.7766** | 0.7886 | **0.7678** | **0.9964** | 0.7799 |
+| **MERIDIAN 0.15.0 (Slot 3/6)** | 0.2820 | 0.9509 | 0.9457 | 0.8408 | **0.7767** | 0.7884 | 0.7646 | 0.9962 | **0.7812** |
+| MERIDIAN 0.14.0 | **0.2824** | 0.9508 | 0.9459 | **0.8411** | 0.7766 | 0.7886 | **0.7678** | **0.9964** | 0.7799 |
 | MERIDIAN 0.13.0 | 0.2818 | 0.9510 | 0.9456 | 0.8409 | 0.7765 | 0.7888 | 0.7663 | **0.9964** | 0.7797 |
 | MERIDIAN 0.12.0 | 0.2801 | 0.9512 | 0.9458 | 0.8385 | 0.7737 | 0.7886 | 0.7598 | 0.9922 | **0.7812** |
 | AnchorMap 0.2.0 | 0.2691 | 0.9486 | 0.9439 | 0.8151 | 0.7556 | 0.7862 | 0.7470 | 0.2460 | 0.7304 |
@@ -118,64 +115,65 @@ On Slot 2/6, **0.14.0** achieved sealed parity with 0.13.0 and 0.12.0 (**0 nomin
 | PHATE | 0.0857 | 0.8903 | 0.9305 | 0.6217 | 0.6234 | 0.7341 | 0.5804 | 0.8064 | 0.4539 |
 | PCA | 0.0240 | 0.8200 | 0.9145 | 0.7256 | 0.6607 | 0.5480 | 0.6180 | 0.2493 | 0.3465 |
 
-On real datasets, 0.14.0 ranks #1 across all 8 incumbents on Global Sp (0.8411), DEMaP (0.7766), mean R15 (0.2824), and mean CSp (0.7678), while trailing openTSNE on Trust@15 (0.9508 vs. 0.9559), PyMDE on Cont@15 (0.9459 vs. 0.9504) and Silhouette (0.0266 vs. 0.1205), and PHATE on K-means ARI (0.2602 vs. 0.3237; 5/8 incumbents higher at 95%).
+On real datasets, 0.15.0 ranks #1 across all 8 incumbents on Global Sp (0.8408), DEMaP (0.7767), mean R15 (0.2820), and mean CSp (0.7646), while trailing openTSNE on Trust@15 (0.9509 vs. 0.9559), PyMDE on Cont@15 (0.9457 vs. 0.9504) and Silhouette (0.0256 vs. 0.1205), and PHATE on K-means ARI (0.2639 vs. 0.3237).
 
-On curved datasets, 0.14.0 ranks #1 on mean Cont@15 (0.9985), R15 (0.7799), DEMaP (0.7844), and unrolling (0.9964). Earlier Generation 1 sealed tests showed 0.12.0 cut mean GPU VRAM by 51.3% vs. 0.10.1 (837.1 to 407.3 MiB) at parity.
+On curved datasets, 0.15.0 ranks #1 on mean Cont@15 (0.9985), R15 (0.7812), DEMaP (0.7845), and unrolling (0.9962). Earlier Generation 1 sealed tests showed 0.12.0 cut mean GPU VRAM by 51.3% vs. 0.10.1 (837.1 to 407.3 MiB) at parity.
 
 ---
 
-## 71-Dataset Benchmark — 0.14.0 vs 0.15.0 vs AnchorMap 0.2.0 (15 Methods, NVIDIA H100)
+## 71-Dataset Benchmark — 0.15.0 vs 0.15.1 vs AnchorMap 0.2.0 (15 Methods, NVIDIA H100)
 
-MERIDIAN 0.14.0, MERIDIAN 0.15.0, and AnchorMap 0.2.0 ran interleaved across 3 seeds (0, 1, 2; 639 fits, 0 errors; two warmup fits per worker) on one NVIDIA H100 (80 GB HBM3).
+MERIDIAN 0.15.0, MERIDIAN 0.15.1, and AnchorMap 0.2.0 ran interleaved across 3 seeds (0, 1, 2; 639 fits, 0 errors; two warmup fits per worker) on one NVIDIA H100 (80 GB HBM3).
 
 Centroid Spearman averages over the 55 non-null datasets in AnchorMap's published 15-method pool. Published competitor rows (`pub.`) report ranks from AnchorMap's published 15-method pool; `H100` rows report same-machine reruns. Per-column winners among seed-0 rows are bolded.
 
 | Method (Seed 0 / 3-Seed Mean ± SD) | Overall Rank (15) | Local Rank | Global Rank | LCMC@10 | kNN@10 | R15 | Trust@10 | Cont@10 | Global Sp | DEMaP | Centroid Sp (55) | K-means ARI | Silhouette | Med / Mean Time (s) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| MERIDIAN 0.15.0 (seed 0) | 3.7556 (#1) | 4.0176 | **3.4063** (#1) | 0.4895 | **0.4784** | 0.4796 | 0.9576 | 0.9618 | 0.7684 | **0.7369** | **0.8572** | 0.3398 | 0.1262 | 0.286 / 0.460 |
-| MERIDIAN 0.15.0 (3-seed) | 3.7714 ± 0.0153 | 4.0481 | 3.4026 | 0.4898 | 0.4786 | 0.4797 | 0.9579 | 0.9618 | 0.7678 | 0.7362 | 0.8568 | 0.3382 | 0.1252 | 0.314 / 0.465 |
-| MERIDIAN 0.14.0 (seed 0) | **3.7387** (#1) | 3.9789 | 3.4184 (#1) | **0.4896** | 0.4784 | **0.4799** | **0.9577** | **0.9619** | 0.7680 | 0.7368 | 0.8567 | 0.3355 | 0.1264 | 0.320 / 0.462 |
-| MERIDIAN 0.14.0 (3-seed) | 3.7582 ± 0.0241 | 4.0270 | 3.3998 | 0.4896 | 0.4785 | 0.4798 | 0.9580 | 0.9618 | 0.7677 | 0.7362 | 0.8570 | 0.3344 | 0.1251 | 0.309 / 0.454 |
-| AnchorMap 0.2.0 (H100 s0) | — | — | — | 0.4828 | 0.4765 | 0.4732 | 0.9574 | 0.9606 | **0.7712** | 0.7221 | 0.8437 | **0.3487** | **0.1283** | **0.268** / **0.327** |
-| AnchorMap 0.2.0 (H100 3-seed) | — | — | — | 0.4826 | 0.4764 | 0.4734 | 0.9574 | 0.9606 | 0.7707 | 0.7214 | 0.8384 | 0.3466 | 0.1287 | 0.288 / 0.336 |
-| AnchorMap 0.2.0 (pub., s0) | 4.3109 (#2) | 4.3908 | 4.2044 | — | — | — | — | — | — | — | — | — | — | — |
-| NCVis+ (pub.) | 5.3154 (#3) | 6.1532 | 4.1983 | — | — | — | — | — | — | — | — | — | — | — |
-| DREAMS (pub.) | 5.7849 (#4) | 4.9014 | 6.9630 | — | — | — | — | — | — | — | — | — | — | — |
-| t-SNE (pub.) | 6.3352 (#5) | **3.4437 (#1)** | 10.1907 | — | — | — | — | — | — | — | — | — | — | — |
-| TorchDR UMAP (pub.) | 7.5704 (#6) | 6.4982 | 9.0000 | — | — | — | — | — | — | — | — | — | — | — |
+| MERIDIAN 0.15.1 (seed 0) | **3.7630** (#1) | 3.9824 | **3.4704** (#1) | **0.4896** | 0.4783 | **0.4797** | 0.9576 | 0.9618 | 0.7685 | **0.7372** | 0.8516 | 0.3376 | 0.1262 | 0.286 / 0.426 |
+| MERIDIAN 0.15.1 (3-seed) | 3.7671 ± 0.0056 | 4.0387 | 3.4048 | 0.4896 | 0.4785 | 0.4796 | 0.9579 | 0.9618 | 0.7681 | 0.7364 | 0.8560 | 0.3366 | 0.1253 | 0.286 / 0.426 |
+| MERIDIAN 0.15.0 (seed 0) | 3.7940 (#1) | 4.0352 | 3.4724 (#1) | 0.4896 | **0.4785** | 0.4797 | **0.9576** | **0.9618** | 0.7683 | 0.7368 | **0.8527** | 0.3405 | 0.1270 | 0.285 / 0.428 |
+| MERIDIAN 0.15.0 (3-seed) | 3.7763 ± 0.0160 | 4.0458 | 3.4170 | 0.4897 | 0.4787 | 0.4797 | 0.9580 | 0.9617 | 0.7679 | 0.7363 | 0.8548 | 0.3370 | 0.1252 | 0.286 / 0.432 |
+| AnchorMap 0.2.0 (H100 s0) | — | — | — | 0.4823 | 0.4761 | 0.4732 | 0.9571 | 0.9605 | **0.7699** | 0.7207 | 0.8403 | **0.3433** | **0.1283** | **0.269** / **0.297** |
+| AnchorMap 0.2.0 (H100 3-seed) | — | — | — | 0.4827 | 0.4765 | 0.4737 | 0.9575 | 0.9608 | 0.7706 | 0.7215 | 0.8376 | 0.3421 | 0.1286 | 0.262 / 0.295 |
+| AnchorMap 0.2.0 (pub., s0) | 4.3196 (#2) | 4.4014 | 4.2105 | — | — | — | — | — | — | — | — | — | — | — |
+| NCVis+ (pub.) | 5.3122 (#3) | 6.1532 | 4.1909 | — | — | — | — | — | — | — | — | — | — | — |
+| DREAMS (pub.) | 5.7843 (#4) | 4.9049 | 6.9569 | — | — | — | — | — | — | — | — | — | — | — |
+| t-SNE (pub.) | 6.3407 (#5) | **3.4577 (#1)** | 10.1846 | — | — | — | — | — | — | — | — | — | — | — |
+| TorchDR UMAP (pub.) | 7.5678 (#6) | 6.4947 | 8.9986 | — | — | — | — | — | — | — | — | — | — | — |
 
-MERIDIAN 0.15.0 ranks #1 of 15 overall (seed-0 3.7556, 3-seed 3.7714 ± 0.0153 vs. AnchorMap 0.2.0's 4.3042) and sweeps published AnchorMap on **7 of 7** ranking metrics at seed 0, while t-SNE leads on Local Rank (3.4437 vs. 4.0176).
+MERIDIAN 0.15.1 ranks #1 of 15 overall (seed-0 3.7630, 3-seed 3.7671 ± 0.0056 vs. AnchorMap 0.2.0's 4.3071) and sweeps published AnchorMap on **7 of 7** ranking metrics at seed 0, while t-SNE leads on Local Rank (3.4577 vs. 3.9824).
 
-Mean GPU VRAM is 0.432 GB (tied with 0.14.0, below AnchorMap's 0.438 GB; max VRAM is tied with 0.14.0 at 2.325 GB vs. AnchorMap's 1.247 GB).
+Mean GPU wall time improves on all 3 seeds (0.432 → 0.426 s; median 0.286 → 0.286 s), with mean VRAM 0.432 GB (vs. 0.432 GB in 0.15.0 and 0.438 GB for AnchorMap; max VRAM 2.325 GB vs. AnchorMap's 1.247 GB).
 
-**Swiss Roll (N = 20,000, seed 0):** MERIDIAN 0.15.0 DEMaP 0.9955 and LCMC@10 0.8588 in 0.532 s (0.14.0: 0.9955 / 0.8569 in 0.477 s; AnchorMap 0.2.0: 0.3887 / 0.7878 in 0.257 s).
+**Swiss Roll (N = 20,000, seed 0):** MERIDIAN 0.15.1 DEMaP 0.9955 and LCMC@10 0.8586 in 0.492 s (0.15.0: 0.9954 / 0.8587 in 0.475 s; AnchorMap 0.2.0: 0.3890 / 0.7878 in 0.337 s).
 
 ![MERIDIAN embedding gallery](docs/meridian-v070-embeddings.png)
 
-*Embedding gallery rendered on MERIDIAN 0.7.0 (not yet re-rendered for 0.15.0).*
+*Embedding gallery rendered on MERIDIAN 0.7.0 (not yet re-rendered for 0.15.1).*
 
 ---
 
 ## Honest Trade-Offs and Limitations
 
-- **Geodesic scoring cost after removing the degree-4 veto:** Scoring non-tree low-degree patch components adds +11 ms mean on 71 datasets (0.454 → 0.465 s; AnchorMap 0.336 s), 8.6–135.4 ms across all 8 of 8 direct `bench8` sets (`heart` +15%, `immune` +10%, `hydra` +18% beyond spread), and +158 ms (+3.7%) on 1.3M mouse brain (4.249 → 4.407 s).
-- **Where 0.15.0 is faster:** 13.9M atlas mean wall time ticks 36.80 → 36.68 s, and CPU 4-thread blobs are faster on all 3 sizes (3.137→3.084, 7.619→7.391, 19.950→19.602 s).
-- **Incremental CPU cost:** Single-thread joint `partial_fit` adds +12.5% (1.209 → 1.360 s, reflecting the unified whole-patch objective) and frozen `partial_fit` adds +5.3% (7.302 → 7.690 s).
-- **Cluster separation vs. AnchorMap:** AnchorMap 0.2.0 retains a lead on 71-dataset 3-seed K-means ARI (0.3466 vs. 0.3382) and Silhouette (0.1287 vs. 0.1252).
+- **Speed vs. AnchorMap & native CUDA extra:** 0.15.1 speeds up beyond spread on 71-dataset mean (0.432 → 0.426 s), MNIST/Fashion-MNIST/Heart, 1.3M (4.120 → 4.099 s), CPU-4T (12k/30k), joint `partial_fit`, and mixed sheet+cloud (13.9M mean −0.26 s within a 2.39 s range; median 35.73 → 35.91 s), while AnchorMap 0.2.0 stays faster on 71 datasets.
+- **Cluster separation vs. AnchorMap:** AnchorMap 0.2.0 retains a lead on 71-dataset 3-seed K-means ARI (0.3421 vs. 0.3366) and Silhouette (0.1286 vs. 0.1253).
 - **Unrolled sheets wrapping around neighboring groups:** On `three_parallel_shells_50d_15k` (seed 0), unrolling shifts centroid distances while preserving local neighborhoods (0.968 coiled in 0.10.1 vs. 0.861 unrolled in 0.11.0).
 
 ![Three parallel shells 0.10.1 vs 0.11.0](docs/meridian-v011-three-shells.png)
 *`three_parallel_shells_50d_15k` (seed 0): MERIDIAN 0.10.1 (left, coiled, centroid Spearman 0.968) vs. MERIDIAN 0.11.0 (right, unrolled, centroid Spearman 0.861).*
 
 - **CPU default grid & warm Numba cache:** Default `grid_size = None` uses 256 (N ≤ 16,384) / 512 (N > 16,384) on CPU and 512 in frozen `partial_fit()`. Single-thread CPU determinism (`max_abs_diff = 0.0`) holds on a warm Numba cache.
-- **CUDA smoke tests:** `dd`, `:98` (sparse-dense), and `:58` (scale invariance) pass 10/10 on CUDA (min 0.999958 / 0.999966 / 0.999851).
-- **Known CUDA smoke variance:** `test_v090_cuda_graph_mesh_parity_and_multigpu` passed 9/10 in 0.14.0 vs. 6/10 in 0.15.0; `blobs8_voids` (`f4 < 0.45`) still flares occasionally (1/199 CUDA+CPU fail; CPU-4T CI passes 161/161).
+- **CUDA & CPU test suites:** Full CUDA+CPU pytest passes 201/201 (0 failures) and CPU-4T CI passes 163/163 (38 skipped, 0 failures). Repeatability `dd`, `:98` (sparse-dense), and `:58` (scale invariance) all pass 10/10 on CUDA (min 0.999971 / 0.999958 / 0.999846); `test_v090_cuda_graph_mesh_parity_and_multigpu` passed 7/10 in 0.15.0 and 7/10 in 0.15.1.
 - **Heavily noisy Swiss roll (`noise1.0`) & novel connected queries:** `noise1.0` stays un-unrolled (`alpha = 0.0`) due to point-local thickness. Use `transform_with_diagnostics()` or `partial_fit(freeze_reference=True)` for novel populations.
 
 ## Quick Start
 
 ```bash
+# CPU or PyTorch fallback
 pip install meridian-embed
+
+# Recommended on NVIDIA GPUs (enables native CUDA kernels & full speed/VRAM scaling)
+pip install "meridian-embed[cuda]"
 ```
 
 ```python
