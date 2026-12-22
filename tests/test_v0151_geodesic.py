@@ -21,7 +21,7 @@ def test_selective_parent_splitting_keeps_mixed_sheet_plus_cloud_compact():
     assert m.geodesic_diag_["alpha_geo"] > 0.05
     # Effective patch count must stay close to default M_macro (~184) and well below 512!
     m_eff = int(m.geodesic_diag_["alpha_patch"].numel())
-    assert m_eff < 350, f"Selective splitting failed to collapse non-unrolling parents: m_eff={m_eff}"
+    assert m_eff < 215, f"Selective splitting failed to collapse non-unrolling parents: m_eff={m_eff}"
     # Verify the Swiss roll itself cleanly unrolled!
     Y_roll = m.embedding_[:n_roll]
     # Project onto dominant direction along the roll
@@ -46,3 +46,22 @@ def test_centroid_1d_deficit_handles_1d_features_cpu_and_cuda():
     if torch.cuda.is_available():
         pts1_t = torch.as_tensor(pts1, device="cuda", dtype=torch.float64)
         assert _centroid_1d_deficit(pts1, sub, mu_c_t=pts1_t) == 1.0
+
+
+def test_centroid_1d_deficit_cuda_f32_f64_parity():
+    import pytest, torch
+    from scipy.sparse import csr_matrix
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    from meridian.geodesic import _centroid_1d_deficit
+    n = 64
+    th = np.linspace(0.0, 2.0 * np.pi, n, endpoint=False)
+    mu32 = np.column_stack([np.cos(th), np.sin(th), np.zeros(n)]).astype(np.float32)
+    mu64 = mu32.astype(np.float64)
+    u = np.arange(n, dtype=np.int64); v = (u + 1) % n
+    rows = np.concatenate([u, v]); cols = np.concatenate([v, u])
+    sub = csr_matrix((np.ones(len(rows), dtype=np.float64), (rows, cols)), shape=(n, n))
+    g_cpu = _centroid_1d_deficit(mu64, sub, None)
+    g_c32 = _centroid_1d_deficit(mu32, sub, torch.as_tensor(mu32, device="cuda"))
+    g_c64 = _centroid_1d_deficit(mu64, sub, torch.as_tensor(mu64, device="cuda"))
+    assert abs(g_c32 - g_cpu) < 1e-4 and abs(g_c64 - g_cpu) < 1e-6

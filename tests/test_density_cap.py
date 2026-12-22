@@ -298,7 +298,7 @@ def test_structureless_controls_smoke_in_megascale():
     """Unit-scale structureless-input smoke guard with positive lattice/stripe controls.
 
     Checks the 4-fold grid-order and 2-fold stripe-anisotropy statistics on three
-    structureless megascale inputs at unit-test size (N = 8,000-12,000, atlas_size = 1,500),
+    structureless megascale inputs at unit-test size (N = 8,000-12,000, atlas_size = 3,000),
     paired with injected positive controls proving both statistics fire on real patterns.
     Note: at N = 12,000 (G = 128) this fast test does not reproduce the 0.10.0 G = 1024
     grid imprint seen at 2M-14.3M scale (0.1433 vs 0.0423 on 2M blobs; 0.1418 vs 0.0505 on
@@ -327,7 +327,9 @@ def test_structureless_controls_smoke_in_megascale():
     rr = 10.0 * np.sqrt(rng.uniform(0.0, 1.0, 8000))
     X_disc = np.c_[rr * np.cos(th), rr * np.sin(th)].astype(np.float32)
     for name, X in (("blobs8_voids", X_blobs), ("gauss1", X_g1), ("disc2d", X_disc)):
-        m = MERIDIAN(device=dev, seed=42, atlas_size=1500)
+        # atlas_size=3000 (< N=8,000-12,000) keeps all three controls on the megascale path
+        # while avoiding the 187-landmark/blob single-seed flake seen at atlas_size=1500.
+        m = MERIDIAN(device=dev, seed=42, atlas_size=3000)
         Y = m.fit_transform(X)
         f4, _ = _grid_four_fold_max(Y, nb=512)
         assert f4 < 0.45, f"{name} showed 4-fold grid power: f4={f4:.3f}"

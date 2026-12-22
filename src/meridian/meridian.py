@@ -1120,8 +1120,7 @@ class MERIDIAN:
             if mass_pt_t is not None:
                 mass_pt_t = mass_pt_t * (float(N) / mass_pt_t.sum().clamp_min(1e-12))
             edge_src, edge_dst, edge_w, sigma = calibrate_hybrid_affinities(
-                knn_idx, knn_dists, k_local=k_eff, perplexity=float(2 * k_eff), mix=0.5,
-                mass_pt=mass_pt_t,
+                knn_idx, knn_dists, k_local=k_eff, mass_pt=mass_pt_t,
             )
 
             d_lb, w_2d = _intrinsic_dim_w2d(knn_dists_loc, n_components=out_dim)

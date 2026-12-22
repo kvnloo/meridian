@@ -671,6 +671,7 @@ def parse_precomputed_fit(
         D_raw = np.asarray(X)
         _validate_real_dtype(D_raw, "X")
         D_arr = D_raw.astype(np.float64, copy=False)
+        del D_raw
         if D_arr.ndim != 2 or D_arr.shape[0] != D_arr.shape[1]:
             raise ValueError(f"Expected square (N, N) precomputed distance matrix, got shape {D_arr.shape}")
         N = D_arr.shape[0]
@@ -886,6 +887,7 @@ def parse_precomputed_query(
     D_raw = np.asarray(X_new)
     _validate_real_dtype(D_raw, "X_new")
     D_arr = D_raw.astype(np.float64, copy=False)
+    del D_raw
     if D_arr.ndim != 2 or D_arr.shape[1] != n_ref:
         raise ValueError(f"Expected 2D array (M, {n_ref}), got shape {D_arr.shape}")
     M = D_arr.shape[0]

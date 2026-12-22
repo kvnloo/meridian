@@ -413,7 +413,7 @@ def _warm_relax_reference(
     knn_idx_loc = knn_idx[:, :k_eff].contiguous()
     knn_dists_loc = knn_dists[:, :k_eff].contiguous()
     edge_src, edge_dst, edge_w, _ = calibrate_hybrid_affinities(
-        knn_idx, knn_dists, k_local=k_eff, perplexity=float(2 * k_eff), mix=0.5
+        knn_idx, knn_dists, k_local=k_eff
     )
 
     d_lb, w_2d = _intrinsic_dim_w2d(knn_dists_loc, n_components=out_dim)

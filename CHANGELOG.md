@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.16.0 (2026-12-22)
+
+### Added & Improved (Entropy-Preserving SNN Cosine Rescaling + Canonical Multi-Scale Shell)
+- **Entropy-preserving SNN cosine affinity rescaling (`src/meridian/primitives.py`, `src/meridian/_cpu.py`, `src/meridian/meridian.py`, `src/meridian/_incremental.py`):** Computes exact shared-nearest-neighbor cosine overlap `S_ij = <p_i, p_j> / (||p_i|| ||p_j||)` on the initial `perp = 2 * k_local` Gaussian shell, rescales row-normalized distances `d_eff = d_norm / clamp(S_ij, 1e-6)^0.25` (overflow-free across `1e-35` to `1e+35`), and recalibrates `p_loc` and `p_gauss` at canonical `perp = 3 * k_local` and `mix = k_local / perp = 1/3` (clamping `perp <= k_eff - 1` on `metric="precomputed"`) while keeping raw `sigma_local` unchanged for OOD novelty and `transform()`. Uses `int32` indices with scale-proportional GPU searchsorted chunking (71-dataset mean VRAM `0.433 GB`, max unchanged at `2.325 GB`) and a compiled parallel two-pointer Numba CPU kernel matching GPU `< 1e-5` (`CPU-4T` blobs faster 3/3 by 9–19%).
+- **Community PR #15 (`c1d8c9b3`) & tests (`tests/test_v016_snn.py`, `tests/test_v0151_geodesic.py`, `tests/test_density_cap.py`, `tests/test_affinity_and_geodesic_invariants.py`, `src/meridian/_metrics.py`):** Preserves PR #15's boolean 2-hop adjacency, CUDA `float64` cast, and complex/temporal dtype guards; adds `del D_raw` in both precomputed parsers, `test_centroid_1d_deficit_cuda_f32_f64_parity`, and 5 SNN parity/invariance/extreme-scale (`1e±35`)/OOD tests.
+
+### Verification & Open Constants
+- **71-dataset 15-method benchmark (3 seeds, NVIDIA H100 vs. `c1d8c9b3`):** Overall Rank `3.7706 → 3.6230` (`−0.1476`, seed-0 `3.6062`), Local Rank `4.0352 → 3.7453` (`−0.2899`), `7/7` sweep over published AnchorMap at seed 0, level with H100 AnchorMap on 3-seed K-means ARI (`0.3350 → 0.3448` vs. `0.3446`) and Silhouette (`0.1252 → 0.1328` vs. `0.1282`), mean VRAM `0.432 → 0.433 GB` (max `2.325 GB`).
+- **Open-21, direct `bench8`, nulls & tests:** Open-21 5× median Recall@15 `0.6056 → 0.6096`, Trust@15 `0.9769 → 0.9795`, Cont@15 `0.9737 → 0.9738`, unroll `0.9937 → 0.9946`, misses vs. openTSNE `4 → 2`; direct `bench8` medians raise Recall@15 on 6/8 and Purity@15 on 5/8 (+21–110 ms on 7/8); 20-D disc KS cut 36–41% (`0.0416 → 0.0267` at 400k); 1000:1 skew `G_light +0.028`; 13.9M atlas faster `38.98 → 38.62 s`; `211/211` CUDA+CPU pytest and `172/172` CPU-4T CI green; CUDA repeatability `dd/ds/l58/v090` all `10/10`. Trade-offs: 400k/2M 50-D Gauss KS `0.0288 → 0.0375` / `0.0439 → 0.0610`, 100-D `Gamma(0.5)` KS `0.0858–0.0928 → 0.0967–0.0998`, `blobs8` (`atlas_size=1500`) f4 ≥ 0.45 `3/10 → 4/10`, tighter megascale peak bins (`1.3M` median `353 → 458`, `13.9M` mean `36,293 → 54,640`), 71-dataset Global Sp `0.7678 → 0.7645` and LCMC@10 `0.4896 → 0.4859`, and frozen CPU `partial_fit` `4.58 → 6.44 s`.
+- **Open non-derived / cliff constants:** 4 remaining (unchanged from 0.15.1: `_incremental.py:618-619`, `meridian.py:343,345,428`, `ood.py:337`, `geodesic.py:500`).
+
 ## 0.15.1 (2026-12-22)
 
 ### Performance (Speed Patch; `0.0` CPU Non-Unrolling Parity; Unrolling Runs With Unsplit Patches Can Differ)

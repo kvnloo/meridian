@@ -1635,3 +1635,62 @@ def lmc_pop_grad_cpu(y, z, tv_ex, q_lm, b_tgt, p_row, comp_pt=None, comp_lm=None
     cp_a = comp_pt.contiguous().numpy() if has_comp else np.zeros(1, dtype=np.int32)
     fn = _lmc_pop_grad_2d_cpu if int(y.shape[1]) == 2 else _lmc_pop_grad_cpu
     return torch.from_numpy(_compute(fn, y.contiguous().numpy(), z.contiguous().numpy(), tv_ex.contiguous().numpy(), q_lm.contiguous().numpy(), b_tgt.contiguous().numpy(), p_row.contiguous().numpy(), cp_a, co_a, cc_a, int(max(n_comp, 1)), has_comp, float(b2)))
+
+
+@njit(parallel=True, fastmath=False, cache=True)
+def _snn_cosine_cpu_kernel(nb_s, pw_s, knn_idx, valid_i8, n_nodes):
+    """Exact two-pointer cosine overlap S_ij on sorted neighbor rows (CPU parallel)."""
+    n, k = knn_idx.shape
+    out = np.zeros((n, k), dtype=np.float32)
+    for i in prange(n):
+        for c in range(k):
+            if valid_i8[i, c] == 0:
+                continue
+            j = knn_idx[i, c]
+            if j < 0 or j >= n_nodes:
+                continue
+            a = 0
+            b = 0
+            acc = 0.0
+            while a < k and b < k:
+                ia = nb_s[i, a]
+                if ia >= n_nodes:
+                    break
+                jb = nb_s[j, b]
+                if jb >= n_nodes:
+                    break
+                if ia == jb:
+                    acc += float(pw_s[i, a]) * float(pw_s[j, b])
+                    a += 1
+                    b += 1
+                elif ia < jb:
+                    a += 1
+                else:
+                    b += 1
+            out[i, c] = np.float32(acc)
+    return out
+
+
+def snn_cosine_cpu(knn_idx_t, p_mat_t, valid_t=None):
+    """CPU fast path for exact SNN cosine overlap S_ij (matches GPU searchsorted < 1e-6)."""
+    import torch
+    n, k = int(knn_idx_t.shape[0]), int(knn_idx_t.shape[1])
+    p_np = p_mat_t.detach().to(torch.float32).contiguous().numpy()
+    if valid_t is not None:
+        v_np = valid_t.detach().to(torch.bool).contiguous().numpy()
+        p_np = np.where(v_np, p_np, np.float32(0.0))
+        idx_raw = knn_idx_t.detach().to(torch.int64).contiguous().numpy()
+        idx_safe = np.where(v_np & (idx_raw >= 0) & (idx_raw < n), idx_raw, n)
+        valid_i8 = v_np.astype(np.int8)
+    else:
+        idx_raw = knn_idx_t.detach().to(torch.int64).contiguous().numpy()
+        idx_safe = np.where((idx_raw >= 0) & (idx_raw < n), idx_raw, n)
+        valid_i8 = np.ones((n, k), dtype=np.int8)
+    norms = np.sqrt(np.maximum((p_np.astype(np.float64) ** 2).sum(axis=1, keepdims=True), 1e-24)).astype(np.float32)
+    p_un = (p_np / norms).astype(np.float32)
+    ord_s = np.argsort(idx_safe, axis=1)
+    rows = np.arange(n)[:, None]
+    nb_s = np.ascontiguousarray(idx_safe[rows, ord_s], dtype=np.int64)
+    pw_s = np.ascontiguousarray(p_un[rows, ord_s], dtype=np.float32)
+    S_np = _snn_cosine_cpu_kernel(nb_s, pw_s, np.ascontiguousarray(idx_raw, dtype=np.int64), valid_i8, n)
+    return torch.from_numpy(S_np).to(dtype=p_mat_t.dtype)

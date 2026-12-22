@@ -103,7 +103,7 @@ def test_calibrate_hybrid_affinities_masked_unmasked_and_overflow_safe():
     es_s, _, ew_s, _ = calibrate_hybrid_affinities(idx_sym, d_sym, k_local=5, perplexity=10.0, mix=0.0, valid=v_sym)
     p_row0 = ew_s[es_s == 0]
     p_row0 = p_row0 / p_row0.sum()
-    assert abs(_row_entropy(p_row0) - math.log(6.0)) < 5e-3
+    assert abs(_row_entropy(p_row0) - math.log(10.0)) < 5e-3
 
     # Unmasked scale invariance from 1e-30 to 1e35 (previously overflowed to NaN past ~1.8e19)
     rng = np.random.default_rng(7)

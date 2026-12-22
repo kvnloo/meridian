@@ -341,9 +341,9 @@ def calibrate_local_affinities(
     f_tiny = float(torch.finfo(knn_dists.dtype).tiny) if is_fp else 1e-30
     with torch.no_grad():
         if valid is None:
-            rho = knn_dists[:, 0].clone()
+            rho = knn_dists.min(dim=1).values
             delta = torch.clamp(knn_dists - rho.unsqueeze(1), min=0.0)
-            d_max = delta[:, -1:]
+            d_max = delta.max(dim=1, keepdim=True).values
             has_span = d_max > 0.0
             d_scale = torch.where(has_span, d_max, torch.ones_like(d_max))
             # Span-normalized log-space bisection is overflow-free and strictly scale-invariant
@@ -402,19 +402,148 @@ def calibrate_local_affinities(
     return rho, sigma, p
 
 
+def _bisect_gaussian_shell(
+    dists: torch.Tensor,
+    perp: float,
+    valid: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Overflow-safe, scale-invariant Shannon-entropy Gaussian kernel over a k-NN shell.
+
+    Uses shifted span-normalized squared distances
+    `(d^2 - d0^2) / (dm^2 - d0^2) = ((d - d0)/(dm - d0)) * ((d/dm + d0/dm) / (1 + d0/dm))`
+    in `[0, 1]` with `d0 = min_c d`, `dm = max_c d` (order-agnostic on rescaled distances)
+    and 24-step log-space bisection targeting `log(min(perp, deg - 1))`.
+    """
+    _, k_all = dists.shape
+    if valid is None:
+        eff_perp = min(float(perp), max(1.0, float(k_all - 1)))
+        target_h: float | torch.Tensor = math.log(max(eff_perp, 1.0))
+        d0 = dists.min(dim=1, keepdim=True).values
+        dm = dists.max(dim=1, keepdim=True).values
+        diff = (dists - d0).clamp_min(0.0)
+        span = (dm - d0).clamp_min(0.0)
+        has_span = span > 0.0
+        span_s = torch.where(has_span, span, torch.ones_like(span))
+        dm_s = torch.where(dm > 0.0, dm, torch.ones_like(dm))
+        sum_ratio = (dists / dm_s + d0 / dm_s) / (1.0 + d0 / dm_s)
+        d2_rel = torch.where(has_span, (diff / span_s) * sum_ratio, torch.zeros_like(dists))
+        hi = torch.full_like(span_s, 10.0)
+        for _ in range(6):
+            p = torch.softmax(-d2_rel / hi, dim=1)
+            h = -(p * torch.log(p.clamp_min(1e-12))).sum(dim=1, keepdim=True)
+            hi = torch.where(has_span & (h < target_h), hi * 4.0, hi)
+        log_lo = torch.full_like(span_s, math.log(1e-24))
+        log_hi = torch.log(hi)
+        for _ in range(24):
+            mid_log = 0.5 * (log_lo + log_hi)
+            p = torch.softmax(-d2_rel * torch.exp(-mid_log), dim=1)
+            h = -(p * torch.log(p.clamp_min(1e-12))).sum(dim=1, keepdim=True)
+            log_lo = torch.where(h < target_h, mid_log, log_lo)
+            log_hi = torch.where(h >= target_h, mid_log, log_hi)
+        return torch.softmax(-d2_rel * torch.exp(-0.5 * (log_lo + log_hi)), dim=1)
+
+    vf = valid.to(dists.dtype)
+    deg = vf.sum(dim=1, keepdim=True)
+    has_any = deg > 0.0
+    has = deg > 1.0
+    target_h = torch.log(torch.clamp(deg - 1.0, min=1.0, max=float(perp)))
+    d0_raw = torch.where(valid, dists, torch.full_like(dists, float("inf"))).min(dim=1, keepdim=True).values
+    d0 = torch.where(torch.isfinite(d0_raw), d0_raw, torch.zeros_like(d0_raw))
+    d_safe = torch.where(valid, dists, torch.zeros_like(dists))
+    dm = d_safe.max(dim=1, keepdim=True).values
+    diff = torch.where(valid, (d_safe - d0).clamp_min(0.0), torch.zeros_like(d_safe))
+    span = (dm - d0).clamp_min(0.0)
+    has_span = has & (span > 0.0)
+    span_s = torch.where(has_span, span, torch.ones_like(span))
+    dm_s = torch.where(dm > 0.0, dm, torch.ones_like(dm))
+    sum_ratio = (d_safe / dm_s + d0 / dm_s) / (1.0 + d0 / dm_s)
+    d2_rel = torch.where(valid & has_span, (diff / span_s) * sum_ratio, torch.zeros_like(dists))
+    safe_valid = valid.clone()
+    safe_valid[:, 0:1] = safe_valid[:, 0:1] | (~has_any)
+    neg_inf = torch.full_like(d2_rel, float("-inf"))
+    hi = torch.full_like(span_s, 10.0)
+    for _ in range(6):
+        logits = torch.where(safe_valid, -d2_rel / hi, neg_inf)
+        p = torch.softmax(logits, dim=1) * vf
+        h = -(p * torch.log(p.clamp_min(1e-12))).sum(dim=1, keepdim=True)
+        hi = torch.where(has_span & (h < target_h), hi * 4.0, hi)
+    log_lo = torch.full_like(span_s, math.log(1e-24))
+    log_hi = torch.log(hi)
+    for _ in range(24):
+        mid_log = 0.5 * (log_lo + log_hi)
+        logits = torch.where(safe_valid, -d2_rel * torch.exp(-mid_log), neg_inf)
+        p = torch.softmax(logits, dim=1) * vf
+        h = -(p * torch.log(p.clamp_min(1e-12))).sum(dim=1, keepdim=True)
+        log_lo = torch.where(h < target_h, mid_log, log_lo)
+        log_hi = torch.where(h >= target_h, mid_log, log_hi)
+    logits = torch.where(safe_valid, -d2_rel * torch.exp(-0.5 * (log_lo + log_hi)), neg_inf)
+    return torch.softmax(logits, dim=1) * vf
+
+
+def _snn_cosine_overlap(
+    knn_idx: torch.Tensor,
+    p_mat: torch.Tensor,
+    valid: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Exact shared-nearest-neighbor cosine overlap S_ij = <p_i, p_j> / (||p_i|| ||p_j||)
+    evaluated on every directed k-NN edge (i, j) in knn_idx.
+
+    Uses compiled parallel two-pointer merge on CPU and chunked torch.searchsorted on GPU
+    (< 64 MiB temp memory even at N = 200k x 60; exact parity < 1e-6).
+    """
+    N, k_all = int(knn_idx.shape[0]), int(knn_idx.shape[1])
+    dev = knn_idx.device
+    if dev.type == "cpu":
+        from ._cpu import snn_cosine_cpu
+        return snn_cosine_cpu(knn_idx, p_mat, valid)
+
+    p_clean = torch.where(valid, p_mat.float(), torch.zeros_like(p_mat, dtype=torch.float32)) if valid is not None else p_mat.float()
+    idx_dt = torch.int32 if N < ((1 << 31) - 1) else torch.long
+    in_range = (knn_idx >= 0) & (knn_idx < N)
+    eff_valid = (valid & in_range) if valid is not None else in_range
+    idx_safe = torch.where(eff_valid, knn_idx, torch.full_like(knn_idx, N)).to(idx_dt)
+    nb_s, ord_s = torch.sort(idx_safe, dim=1)
+    p_un = p_clean / p_clean.norm(dim=1, keepdim=True).clamp_min(1e-12)
+    pw_s = p_un.gather(1, ord_s)
+    S = torch.zeros((N, k_all), device=dev, dtype=torch.float32)
+    # Cap temporary (chunk * k_all, k_all) searchsorted workspace proportionally to graph size
+    # (floor 262,144, ceiling 6,000,000 elements -> ~18 MiB at N=3k, ~240 MiB at N=200k).
+    budget_elems = max(262144, min(6000000, 2 * N * k_all))
+    chunk = max(1, budget_elems // max(k_all * k_all, 1))
+    for a in range(0, N, chunk):
+        b = min(N, a + chunk)
+        n_c = b - a
+        u = torch.arange(a, b, device=dev, dtype=torch.long).unsqueeze(1).expand(n_c, k_all).reshape(-1)
+        v_raw = knn_idx[a:b].reshape(-1)
+        v_ok = eff_valid[a:b].reshape(-1)
+        v_cl = torch.where(v_ok, v_raw, torch.zeros_like(v_raw))
+        iu = nb_s.index_select(0, u)
+        iv = nb_s.index_select(0, v_cl)
+        pos = torch.searchsorted(iv, iu).clamp_max(k_all - 1)
+        hit = (iv.gather(1, pos) == iu) & (iu < N) & v_ok.unsqueeze(1)
+        pu = pw_s.index_select(0, u)
+        pv = pw_s.index_select(0, v_cl).gather(1, pos)
+        S[a:b] = (pu * pv * hit.float()).sum(dim=1).view(n_c, k_all)
+    return S.to(dtype=p_mat.dtype)
+
+
 def calibrate_hybrid_affinities(
     knn_idx: torch.Tensor,
     knn_dists: torch.Tensor,
     k_local: int = 15,
     perplexity: float | None = None,
-    mix: float = 0.5,
+    mix: float = 1.0 / 3.0,
     valid: torch.Tensor | None = None,
     mass_pt: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Multi-scale local affinity graph: 50/50 blend of Shannon-entropy Gaussian
-    kernel over the full k-NN shell and sharp fuzzy exponential over the nearest
-    k_local neighbors, symmetrized to an exact probability matrix sum(P_ij) = 1.
+    """Multi-scale SNN-denoised affinity graph: computes shared-neighbor cosine overlap
+    S_ij from an initial raw Gaussian shell (perplexity = 2 * k_local), rescales distances
+    smoothly via d_eff = d / clamp(S_ij, 1e-6)^0.25 (equivalently d_eff^2 = d^2 / sqrt(S_ij)),
+    and blends Shannon-entropy Gaussian affinities (perplexity = 3 * k_local) with sharp
+    local fuzzy affinities (ratio mix = k_local / perp = 1/3), symmetrized to sum(P_ij) = 1.
 
+    Raw-distance sigma_local (from unscaled knn_dists[:, :k_local]) is returned so OOD
+    diagnostics and transform() stay on the exact raw query distance scale.
     Returns (edge_src, edge_dst, edge_w, sigma_local).
     """
     if not knn_dists.is_floating_point():
@@ -427,86 +556,39 @@ def calibrate_hybrid_affinities(
         return empty_i, empty_i, empty_w, torch.ones(N, device=dev, dtype=torch.float32)
 
     kl = min(int(k_local), k_all)
-    perp = float(2 * kl) if perplexity is None else float(perplexity)
+    perp_init = float(2 * kl)
+    perp = float(3 * kl) if perplexity is None else float(perplexity)
 
     with torch.no_grad():
-        # 1. Sharp local fuzzy kernel on top k_local neighbors (also provides sigma_local for OOD/transform)
+        # 1. Raw local sigma_local on unscaled knn_dists[:, :kl] for OOD/transform calibration.
         v_loc = valid[:, :kl] if valid is not None else None
         _, sigma_loc, p_loc_raw = calibrate_local_affinities(knn_dists[:, :kl], valid=v_loc)
-        p_loc = p_loc_raw / p_loc_raw.sum(dim=1, keepdim=True).clamp_min(1e-12)
 
-        # 2. Smooth Shannon-entropy Gaussian kernel over the full k_all neighborhood shell.
-        # Compute shifted, span-normalized squared distances via the overflow-safe identity
-        # (d^2 - d0^2) / (dm^2 - d0^2) = ((d - d0)/(dm - d0)) * ((d/dm + d0/dm) / (1 + d0/dm))
-        # in [0, 1], then run 24-step log-space bisection identically on unmasked and masked rows
-        # (relative width ~58 / 2^24 < 3.5e-6; no float32 squaring overflow and no -1e9 sentinel).
-        if valid is None:
-            target_h: float | torch.Tensor = math.log(min(perp, max(2.0, 0.5 * k_all)))
-            d0 = knn_dists[:, :1]
-            dm = knn_dists[:, -1:]
-            diff = (knn_dists - d0).clamp_min(0.0)
-            span = (dm - d0).clamp_min(0.0)
-            has_span = span > 0.0
-            span_s = torch.where(has_span, span, torch.ones_like(span))
-            dm_s = torch.where(dm > 0.0, dm, torch.ones_like(dm))
-            sum_ratio = (knn_dists / dm_s + d0 / dm_s) / (1.0 + d0 / dm_s)
-            d2_rel = torch.where(has_span, (diff / span_s) * sum_ratio, torch.zeros_like(knn_dists))
-            hi = torch.full_like(span_s, 10.0)
-            for _ in range(6):
-                p = torch.softmax(-d2_rel / hi, dim=1)
-                h = -(p * torch.log(p.clamp_min(1e-12))).sum(dim=1, keepdim=True)
-                hi = torch.where(has_span & (h < target_h), hi * 4.0, hi)
-            log_lo = torch.full_like(span_s, math.log(1e-24))
-            log_hi = torch.log(hi)
-            for _ in range(24):
-                mid_log = 0.5 * (log_lo + log_hi)
-                p = torch.softmax(-d2_rel * torch.exp(-mid_log), dim=1)
-                h = -(p * torch.log(p.clamp_min(1e-12))).sum(dim=1, keepdim=True)
-                log_lo = torch.where(h < target_h, mid_log, log_lo)
-                log_hi = torch.where(h >= target_h, mid_log, log_hi)
-            p_gauss = torch.softmax(-d2_rel * torch.exp(-0.5 * (log_lo + log_hi)), dim=1)
+        # 2. Scale-invariant SNN cosine rescaling: d_eff = d / clamp(S_ij, 1e-6)^0.25.
+        if k_all >= 2 and N >= 2:
+            p_init = _bisect_gaussian_shell(knn_dists, perp_init, valid=valid)
+            S_ij = _snn_cosine_overlap(knn_idx, p_init, valid=valid)
+            del p_init
+            # Normalize per-row distances into [0, 1] before dividing by S_ij^0.25 so
+            # d_eff stays strictly bounded in [0, 31.63] even at 1e+37 or 1e-37 input scale.
+            d_clean = torch.where(valid, knn_dists, torch.zeros_like(knn_dists)) if valid is not None else knn_dists
+            dm_row = d_clean.max(dim=1, keepdim=True).values
+            dm_safe = torch.where(dm_row > 0.0, dm_row, torch.ones_like(dm_row))
+            d_norm = torch.where(dm_row > 0.0, d_clean / dm_safe, torch.zeros_like(d_clean))
+            d_eff = d_norm / S_ij.clamp_min(1e-6).pow(0.25)
+            del S_ij, d_clean, dm_row, dm_safe, d_norm
+            if valid is not None:
+                d_eff = torch.where(valid, d_eff, torch.zeros_like(d_eff))
+            _, _, p_loc_raw = calibrate_local_affinities(d_eff[:, :kl], valid=v_loc)
+            p_gauss = _bisect_gaussian_shell(d_eff, perp, valid=valid)
+            del d_eff
         else:
-            vf = valid.to(knn_dists.dtype)
-            deg = vf.sum(dim=1, keepdim=True)
-            has_any = deg > 0.0
-            has = deg > 1.0
-            target_h = torch.log(torch.clamp(0.5 * deg, min=1.0, max=perp))
-            d0_raw = torch.where(valid, knn_dists, torch.full_like(knn_dists, float("inf"))).min(dim=1, keepdim=True).values
-            d0 = torch.where(torch.isfinite(d0_raw), d0_raw, torch.zeros_like(d0_raw))
-            d_safe = torch.where(valid, knn_dists, torch.zeros_like(knn_dists))
-            dm = d_safe.max(dim=1, keepdim=True).values
-            diff = torch.where(valid, (d_safe - d0).clamp_min(0.0), torch.zeros_like(d_safe))
-            span = (dm - d0).clamp_min(0.0)
-            has_span = has & (span > 0.0)
-            span_s = torch.where(has_span, span, torch.ones_like(span))
-            dm_s = torch.where(dm > 0.0, dm, torch.ones_like(dm))
-            sum_ratio = (d_safe / dm_s + d0 / dm_s) / (1.0 + d0 / dm_s)
-            d2_rel = torch.where(valid & has_span, (diff / span_s) * sum_ratio, torch.zeros_like(knn_dists))
-            # Keep column 0 finite on all-invalid rows so softmax never yields NaN, then zero via * vf.
-            safe_valid = valid.clone()
-            safe_valid[:, 0:1] = safe_valid[:, 0:1] | (~has_any)
-            neg_inf = torch.full_like(d2_rel, float("-inf"))
-            hi = torch.full_like(span_s, 10.0)
-            for _ in range(6):
-                logits = torch.where(safe_valid, -d2_rel / hi, neg_inf)
-                p = torch.softmax(logits, dim=1) * vf
-                h = -(p * torch.log(p.clamp_min(1e-12))).sum(dim=1, keepdim=True)
-                hi = torch.where(has_span & (h < target_h), hi * 4.0, hi)
-            log_lo = torch.full_like(span_s, math.log(1e-24))
-            log_hi = torch.log(hi)
-            for _ in range(24):
-                mid_log = 0.5 * (log_lo + log_hi)
-                logits = torch.where(safe_valid, -d2_rel * torch.exp(-mid_log), neg_inf)
-                p = torch.softmax(logits, dim=1) * vf
-                h = -(p * torch.log(p.clamp_min(1e-12))).sum(dim=1, keepdim=True)
-                log_lo = torch.where(has_span & (h < target_h), mid_log, log_lo)
-                log_hi = torch.where(has_span & (h >= target_h), mid_log, log_hi)
-            logits = torch.where(safe_valid, -d2_rel * torch.exp(-0.5 * (log_lo + log_hi)), neg_inf)
-            p_gauss = torch.softmax(logits, dim=1) * vf
+            p_gauss = _bisect_gaussian_shell(knn_dists, perp, valid=valid)
 
+        p_loc = p_loc_raw / p_loc_raw.sum(dim=1, keepdim=True).clamp_min(1e-12)
         p_gauss.mul_(1.0 - mix)
         p_gauss[:, :kl].add_(p_loc, alpha=mix)
-        del p_loc, p_loc_raw, d2_rel
+        del p_loc, p_loc_raw
         p_comb = p_gauss
         if mass_pt is not None:
             p_comb.mul_(mass_pt.unsqueeze(1))
