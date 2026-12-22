@@ -23,6 +23,7 @@ import torch
 
 from ._macro import macro_target, pair_scale
 from ._metrics import (
+    _center_rows,
     _is_backed_dataset,
     _materialize_backed,
     _validate_real_dtype,
@@ -1058,7 +1059,7 @@ class MERIDIAN:
                         if not bool(torch.isfinite(t64).all().item()):
                             raise ValueError("Input X contains NaN or Inf values; clean or impute before calling fit().")
                         if metric == "correlation":
-                            t64 = t64 - t64.mean(dim=1, keepdim=True)
+                            t64 = _center_rows(t64)
                         norms = t64.norm(dim=1, keepdim=True)
                         t64 = t64 / torch.where(norms > 0.0, norms, torch.ones_like(norms))
                         X_t[a:b] = t64.float()

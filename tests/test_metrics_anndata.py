@@ -15,6 +15,7 @@ import torch
 
 import meridian
 from meridian import MERIDIAN, embed_anndata
+from meridian._metrics import normalize_chunk_torch, normalize_rows_float32
 from meridian.megascale import fit_meridian_megascale
 
 
@@ -122,6 +123,44 @@ def test_correlation_affine_invariance_and_constant_row(device):
     X_const[3] = 7.0
     Yc = MERIDIAN(metric="correlation", n_epochs=40, seed=42, device=device).fit_transform(X_const)
     assert np.isfinite(Yc).all()
+
+
+@pytest.mark.parametrize("d", [7, 100, 784])
+def test_correlation_constant_rows_center_to_zero(d):
+    """A rounded row mean must not turn a zero-variance row into a unit vector."""
+    rng = np.random.default_rng(3)
+    X = np.repeat(rng.uniform(0.1, 9.0, size=(256, 1)), d, axis=1)
+    X[::2] = rng.normal(size=(128, d))
+    centered = X[::2] - X[::2].mean(axis=1, keepdims=True)
+    expected = (centered / np.linalg.norm(centered, axis=1, keepdims=True)).astype(np.float32)
+    for u in (
+        normalize_rows_float32(X, "correlation", None, 1.0),
+        normalize_chunk_torch(torch.from_numpy(X), "correlation", None, 1.0).numpy(),
+    ):
+        assert not u[1::2].any()
+        np.testing.assert_allclose(u[::2], expected, atol=1e-6)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_correlation_constant_rows_share_one_site(device):
+    """Correlation ignores a row's offset, so a constant row's value must not matter."""
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    X, _ = _make_directional_clusters(n_clusters=5, pts_per=80, d=20, seed=29)
+    X = X.astype(np.float64)
+
+    def fit(values):
+        X[:40] = values
+        return MERIDIAN(metric="correlation", n_epochs=80, seed=42, device=device).fit(X)
+
+    m = fit(np.random.default_rng(5).uniform(0.1, 9.0, size=(40, 1)))
+    zeros = fit(0.0).embedding_
+    typical = np.median(cdist(zeros, zeros))
+    assert np.abs(m.embedding_ - zeros).max() < 0.1 * typical
+
+    out = m.transform_with_diagnostics(np.repeat(np.linspace(0.1, 5.0, 50)[:, None], 20, axis=1))
+    assert np.ptp(out["Y"], axis=0).max() < 1e-4
+    assert np.ptp(out["novelty"]) < 1e-3
 
 
 @pytest.mark.parametrize("metric", ["cosine", "correlation"])

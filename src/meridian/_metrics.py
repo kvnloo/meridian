@@ -192,6 +192,19 @@ def preprocess_fit_stats(X, metric: str, chunk_bytes: int = 1 << 26) -> tuple[np
     return x_mean, x_scale
 
 
+def _center_rows(x):
+    """Subtract each row's mean (NumPy or torch); a constant row centers to exactly zero.
+
+    The rounded mean of a constant row can miss its value by an ulp, and unit-normalizing
+    that residual would turn a zero-variance row into an arbitrary unit vector.
+    """
+    ends = x[:, 0] == x[:, -1]  # only these rows can be constant
+    varies = (x[ends] != x[ends, :1]).any(1, keepdims=True)
+    x = x - x.mean(1, keepdims=True)
+    x[ends] *= varies
+    return x
+
+
 def normalize_rows_float32(
     X_slice,
     metric: str,
@@ -222,7 +235,7 @@ def normalize_rows_float32(
             raise ValueError("Input contains NaN, Inf or values outside the normalized range.")
         return scaled.astype(np.float32)
     if metric == "correlation":
-        blk = blk - np.mean(blk, axis=1, keepdims=True, dtype=np.float64)
+        blk = _center_rows(blk)
     norms = np.linalg.norm(blk, axis=1, keepdims=True)
     safe = np.where(norms > 0.0, norms, 1.0)
     return (blk / safe).astype(np.float32)
@@ -297,7 +310,7 @@ def normalize_chunk_torch(
             q = ((q64 - mean) / s).float() if mean is not None else (q64 / s).float()
         else:
             if metric == "correlation":
-                q64 = q64 - q64.mean(dim=1, keepdim=True)
+                q64 = _center_rows(q64)
             norms = q64.norm(dim=1, keepdim=True)
             safe = torch.where(norms > 0.0, norms, torch.ones_like(norms))
             q = (q64 / safe).float()
