@@ -31,7 +31,7 @@ from __future__ import annotations
 import math
 import numpy as np
 import torch
-from scipy.sparse import csr_matrix
+from scipy.sparse import csr_matrix, eye
 from scipy.sparse.csgraph import connected_components, shortest_path
 
 MIN_MUTUAL = 2
@@ -449,11 +449,10 @@ def _centroid_1d_deficit(mu_c_np: np.ndarray, sub: csr_matrix, mu_c_t: torch.Ten
     if n_c < 4 or mu_c_np.ndim < 2 or int(mu_c_np.shape[1]) < 2:
         return 1.0
     # 1- and 2-hop closed neighborhood via sparse boolean product (identical node sets to nested union)
-    A1 = csr_matrix((np.ones(sub.nnz, dtype=np.int8), sub.indices, sub.indptr), shape=(n_c, n_c))
+    A1 = csr_matrix((np.ones(sub.nnz, dtype=bool), sub.indices, sub.indptr), shape=(n_c, n_c))
     deg1 = np.diff(A1.indptr)
-    A2 = (A1 @ A1) + A1
-    A2.setdiag(1)
-    A2.eliminate_zeros()
+    A1_closed = A1 + eye(n_c, dtype=bool, format="csr")
+    A2 = A1_closed @ A1_closed
     indptr2, indices2 = A2.indptr, A2.indices
     deg2 = np.diff(indptr2)
     ok_u = np.flatnonzero((deg1 > 0) & (deg2 >= 4))
@@ -471,7 +470,7 @@ def _centroid_1d_deficit(mu_c_np: np.ndarray, sub: csr_matrix, mu_c_t: torch.Ten
         r_t = torch.as_tensor(r_list, device=dev, dtype=torch.long)
         i_t = torch.as_tensor(idx_list, device=dev, dtype=torch.long)
         P = torch.zeros((B, max_d, D_x), device=dev, dtype=torch.float64)
-        P[b_t, r_t] = mu_c_t.index_select(0, i_t)
+        P[b_t, r_t] = mu_c_t.index_select(0, i_t).to(torch.float64)
         cnt_t = torch.as_tensor(deg2[ok_u], device=dev, dtype=torch.float64).view(B, 1, 1)
         mean_t = P.sum(dim=1, keepdim=True) / cnt_t
         mask_t = (torch.arange(max_d, device=dev).unsqueeze(0) < torch.as_tensor(deg2[ok_u], device=dev).unsqueeze(1)).unsqueeze(2)

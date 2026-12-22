@@ -25,6 +25,7 @@ from ._macro import macro_target, pair_scale
 from ._metrics import (
     _is_backed_dataset,
     _materialize_backed,
+    _validate_real_dtype,
     normalize_rows_float32,
     parse_precomputed_fit,
     parse_precomputed_query,
@@ -888,6 +889,7 @@ class MERIDIAN:
         if sparse.issparse(X) or is_backed:
             if len(X.shape) != 2:
                 raise ValueError(f"Expected 2D sparse matrix (N, D), got shape {X.shape}")
+            _validate_real_dtype(X, "X")
             if X.shape[1] == 0:
                 return self._fit_empty_latent(X.shape[0])
             if X.shape[0] < 4:
@@ -900,6 +902,7 @@ class MERIDIAN:
         X_arr = np.asarray(X)
         if X_arr.ndim != 2:
             raise ValueError(f"Expected 2D array (N, D), got shape {X_arr.shape}")
+        _validate_real_dtype(X_arr, "X")
         if X_arr.shape[1] == 0:
             return self._fit_empty_latent(X_arr.shape[0])
         if X_arr.shape[0] < 4:
@@ -1001,6 +1004,7 @@ class MERIDIAN:
                 X_src = np.asarray(X_arr)
                 if X_src.ndim != 2:
                     raise ValueError(f"Expected 2D array (N, D), got shape {X_src.shape}")
+                _validate_real_dtype(X_src, "X")
                 N, D = int(X_src.shape[0]), int(X_src.shape[1])
 
             if is_cuda and not is_sp and not is_backed_x:
@@ -1530,6 +1534,7 @@ class MERIDIAN:
         if is_sp or is_backed:
             if len(X_new.shape) != 2:
                 raise ValueError(f"Expected 2D matrix (M, D), got shape {X_new.shape}")
+            _validate_real_dtype(X_new, "X_new")
             if X_new.shape[1] != self._X_ref.shape[1]:
                 raise ValueError(f"Expected {self._X_ref.shape[1]} features, got {X_new.shape[1]}")
             if getattr(self, "_is_atlas", False):
@@ -1547,6 +1552,7 @@ class MERIDIAN:
             X_src = np.asarray(X_new)
             if X_src.ndim != 2:
                 raise ValueError(f"Expected 2D array (M, D), got shape {X_src.shape}")
+            _validate_real_dtype(X_src, "X_new")
             if X_src.shape[1] != self._X_ref.shape[1]:
                 raise ValueError(f"Expected {self._X_ref.shape[1]} features, got {X_src.shape[1]}")
             if getattr(self, "_is_atlas", False):
