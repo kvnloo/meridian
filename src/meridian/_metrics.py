@@ -68,21 +68,42 @@ def _read_backed_rows(X, a: int, b: int, *, check_finite: bool = False):
     return part
 
 
+def _validate_real_dtype(X, name: str = "X") -> None:
+    """Reject complex and temporal dtypes fail-closed without ComplexWarning or timestamp coercion."""
+    if isinstance(X, torch.Tensor):
+        if X.is_complex():
+            raise ValueError(f"Input {name} must be real-valued numeric data, got dtype {X.dtype}.")
+        return
+    dt = getattr(X, "dtype", None)
+    if dt is not None:
+        kind = getattr(dt, "kind", None)
+        if kind is None:
+            try:
+                kind = np.dtype(dt).kind
+            except TypeError:
+                kind = None
+        if kind in ("c", "m", "M"):
+            raise ValueError(f"Input {name} must be real-valued numeric data, got dtype {dt}.")
+
+
 def _validate_2d(X, name: str = "X") -> tuple[int, int, bool]:
     is_sp = sparse.issparse(X)
     if is_sp:
         if X.ndim != 2:
             raise ValueError(f"Expected 2D matrix (N, D), got shape {X.shape}")
+        _validate_real_dtype(X, name)
         if not np.isfinite(X.data).all():
             raise ValueError(f"Input sparse matrix {name} contains NaN or Inf values.")
         return int(X.shape[0]), int(X.shape[1]), True
     if _is_backed_dataset(X):
         if len(X.shape) != 2:
             raise ValueError(f"Expected 2D matrix (N, D), got shape {X.shape}")
+        _validate_real_dtype(X, name)
         return int(X.shape[0]), int(X.shape[1]), False
     arr = np.asarray(X)
     if arr.ndim != 2:
         raise ValueError(f"Expected 2D array (N, D), got shape {arr.shape}")
+    _validate_real_dtype(arr, name)
     return int(arr.shape[0]), int(arr.shape[1]), False
 
 
@@ -181,11 +202,14 @@ def normalize_rows_float32(
     if _is_backed_dataset(X_slice):
         X_slice = _materialize_backed(X_slice)
     if sparse.issparse(X_slice):
+        _validate_real_dtype(X_slice, "X")
         if not np.isfinite(X_slice.data).all():
             raise ValueError("Input sparse matrix contains NaN or Inf values.")
         blk = X_slice.toarray().astype(np.float64, copy=False)
     else:
-        blk = np.asarray(X_slice).astype(np.float64, copy=False)
+        arr = np.asarray(X_slice)
+        _validate_real_dtype(arr, "X")
+        blk = arr.astype(np.float64, copy=False)
         if not np.isfinite(blk).all():
             raise ValueError("Input contains NaN or Inf values; clean or impute before calling fit/transform().")
     if metric == "euclidean":
@@ -258,6 +282,7 @@ def normalize_chunk_torch(
     scale: float,
 ) -> torch.Tensor:
     """Device-side float64 chunk normalization bounded in transient VRAM for wide D."""
+    _validate_real_dtype(chunk, "X")
     N, D = chunk.shape
     if N == 0 or D == 0:
         return chunk.float()
@@ -596,6 +621,7 @@ def parse_precomputed_fit(
     if is_sp:
         if X.ndim != 2 or X.shape[0] != X.shape[1]:
             raise ValueError(f"Expected square (N, N) precomputed sparse distance matrix, got shape {X.shape}")
+        _validate_real_dtype(X, "X")
         G = X.tocsr()
         N = G.shape[0]
         if N < 4:
@@ -642,7 +668,9 @@ def parse_precomputed_fit(
         )
         G_sym = _build_sym_distance_csr(G_scaled)
     else:
-        D_arr = np.asarray(X, dtype=np.float64)
+        D_raw = np.asarray(X)
+        _validate_real_dtype(D_raw, "X")
+        D_arr = D_raw.astype(np.float64, copy=False)
         if D_arr.ndim != 2 or D_arr.shape[0] != D_arr.shape[1]:
             raise ValueError(f"Expected square (N, N) precomputed distance matrix, got shape {D_arr.shape}")
         N = D_arr.shape[0]
@@ -825,6 +853,7 @@ def parse_precomputed_query(
     if sparse.issparse(X_new):
         if X_new.ndim != 2 or X_new.shape[1] != n_ref:
             raise ValueError(f"Expected 2D sparse matrix (M, {n_ref}), got shape {X_new.shape}")
+        _validate_real_dtype(X_new, "X_new")
         G = X_new.tocsr()
         M = G.shape[0]
         if M == 0:
@@ -854,7 +883,9 @@ def parse_precomputed_query(
             None if all_valid else torch.as_tensor(q_valid_np, device=device, dtype=torch.bool),
         )
 
-    D_arr = np.asarray(X_new, dtype=np.float64)
+    D_raw = np.asarray(X_new)
+    _validate_real_dtype(D_raw, "X_new")
+    D_arr = D_raw.astype(np.float64, copy=False)
     if D_arr.ndim != 2 or D_arr.shape[1] != n_ref:
         raise ValueError(f"Expected 2D array (M, {n_ref}), got shape {D_arr.shape}")
     M = D_arr.shape[0]
