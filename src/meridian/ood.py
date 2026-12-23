@@ -1,5 +1,6 @@
 """Reference-calibrated novelty and local projection, shared by both fit sizes."""
 from __future__ import annotations
+import math
 import torch
 
 from .primitives import far_norm_threshold
@@ -323,12 +324,35 @@ def place_queries_with_diagnostics(
         x = X_q[sl] if X_q is not None else None
         idx, d = q_idx[sl], q_dists[sl]
         v_sl = q_valid[sl] if q_valid is not None else None
-        if x is not None and isinstance(dev_state.get("X_ref"), torch.Tensor) and v_sl is None:
-            # Guard against float32 ||a||^2 + ||b||^2 - 2 a.b cancellation on exact self-matches.
-            ceq0 = (x == dev_state["X_ref"][idx[:, 0]]).all(dim=1)
-            if bool(ceq0.any().item()):
-                d = d.clone()
-                d[ceq0, 0] = 0.0
+        if x is not None and isinstance(dev_state.get("X_ref"), torch.Tensor) and v_sl is None and x.shape[1] > 0 and d.shape[1] > 0:
+            # Guard against float32 ||a||^2 + ||b||^2 - 2 a.b cancellation on exact matches
+            # across all k retrieved neighbors (preserves duplicate-row symmetry and catches
+            # exact self-matches displaced past column 0 by rounding). Gate by the IEEE-754
+            # cancellation bound first so distant neighbors on sparse / zero-column-0 data
+            # never gather X_ref, then verify remaining candidates in bounded chunks.
+            x_ref = dev_state["X_ref"]
+            eps = float(torch.finfo(x.dtype).eps) if x.is_floating_point() else 0.0
+            if x_ref.is_floating_point():
+                eps = max(eps, float(torch.finfo(x_ref.dtype).eps))
+            if d.is_floating_point():
+                eps = max(eps, float(torch.finfo(d.dtype).eps))
+            scale_sq = 4.0 * (dim + 2) * eps
+            if x.is_cuda and x.dtype == torch.float32 and torch.backends.cuda.matmul.allow_tf32:
+                scale_sq += 4.0 / 1024.0
+            x_norm = torch.linalg.vector_norm(x if x.is_floating_point() else x.float(), dim=1)
+            tol = x_norm * math.sqrt(scale_sq)
+            cand = (d > 0.0) & (d <= tol[:, None]) & torch.isfinite(x_norm)[:, None]
+            if bool(cand.any().item()):
+                rows, cols = torch.nonzero(cand, as_tuple=True)
+                ref_ids = idx[rows, cols]
+                pair_chunk = max(1, (1 << 20) // max(dim, 1))
+                hits = torch.empty(len(rows), device=dev, dtype=torch.bool)
+                for p0 in range(0, len(rows), pair_chunk):
+                    p1 = min(p0 + pair_chunk, len(rows))
+                    hits[p0:p1] = (x[rows[p0:p1]] == x_ref[ref_ids[p0:p1]]).all(dim=1)
+                if bool(hits.any().item()):
+                    d = d.clone()
+                    d[rows[hits], cols[hits]] = 0.0
         novelty, support = score_ood(idx, d, ood_dev_state, valid=v_sl)
         nbr = dev_state["Y_ref"][idx]
         # Unified scale-invariant perplexity-calibrated Weiszfeld placement across all N
@@ -383,10 +407,10 @@ def place_queries_with_diagnostics(
         d2 = delta.square().sum(2)
         if v_sl is not None:
             d_fin = torch.where(v_sl, d, torch.full_like(d, float("inf")))
-            near = d_fin.min(dim=1).values
+            near, near_col = d_fin.min(dim=1)
             near = torch.where(torch.isfinite(near), near, torch.zeros_like(near))
         else:
-            near = d.min(dim=1).values
+            near, near_col = d.min(dim=1)
         y_placed = y
         mls_gram = None
 
@@ -484,7 +508,7 @@ def place_queries_with_diagnostics(
                 result["distortion_kl"][sl] = _distortion(x, result["Y"][sl], dev_state, med_d_macro, R0)
             elif dev_state.get("D_macro") is not None and dev_state.get("macro_assign") is not None:
                 # Triangle bound from nearest reference patch to every landmark
-                p_near = dev_state["macro_assign"][idx[:, 0]]
+                p_near = dev_state["macro_assign"][idx.gather(1, near_col[:, None]).squeeze(1)]
                 d_in = dev_state["D_macro"][p_near] + near[:, None]
                 if empty_q is not None and bool(empty_q.any()):
                     d_far = torch.full_like(d_in, max(float(med_d_macro), 1.0) * 10.0)
