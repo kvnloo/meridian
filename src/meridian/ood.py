@@ -1,5 +1,6 @@
 """Reference-calibrated novelty and local projection, shared by both fit sizes."""
 from __future__ import annotations
+import math
 import torch
 
 from .primitives import far_norm_threshold
@@ -323,20 +324,35 @@ def place_queries_with_diagnostics(
         x = X_q[sl] if X_q is not None else None
         idx, d = q_idx[sl], q_dists[sl]
         v_sl = q_valid[sl] if q_valid is not None else None
-        if x is not None and isinstance(dev_state.get("X_ref"), torch.Tensor) and v_sl is None and x.shape[1] > 0:
+        if x is not None and isinstance(dev_state.get("X_ref"), torch.Tensor) and v_sl is None and x.shape[1] > 0 and d.shape[1] > 0:
             # Guard against float32 ||a||^2 + ||b||^2 - 2 a.b cancellation on exact matches
             # across all k retrieved neighbors (preserves duplicate-row symmetry and catches
-            # exact self-matches displaced past column 0 by rounding).
+            # exact self-matches displaced past column 0 by rounding). Gate by the IEEE-754
+            # cancellation bound first so distant neighbors on sparse / zero-column-0 data
+            # never gather X_ref, then verify remaining candidates in bounded chunks.
             x_ref = dev_state["X_ref"]
-            ceq = (d > 0.0) & (x[:, None, 0] == x_ref[idx, 0])
-            if bool(ceq.any().item()):
-                rows, cols = torch.nonzero(ceq, as_tuple=True)
-                if x.shape[1] > 1:
-                    match = (x[rows, 1:] == x_ref[idx[rows, cols], 1:]).all(dim=1)
-                    rows, cols = rows[match], cols[match]
-                if len(rows) > 0:
+            eps = float(torch.finfo(x.dtype).eps) if x.is_floating_point() else 0.0
+            if x_ref.is_floating_point():
+                eps = max(eps, float(torch.finfo(x_ref.dtype).eps))
+            if d.is_floating_point():
+                eps = max(eps, float(torch.finfo(d.dtype).eps))
+            scale_sq = 4.0 * (dim + 2) * eps
+            if x.is_cuda and x.dtype == torch.float32 and torch.backends.cuda.matmul.allow_tf32:
+                scale_sq += 4.0 / 1024.0
+            x_norm = torch.linalg.vector_norm(x if x.is_floating_point() else x.float(), dim=1)
+            tol = x_norm * math.sqrt(scale_sq)
+            cand = (d > 0.0) & (d <= tol[:, None]) & torch.isfinite(x_norm)[:, None]
+            if bool(cand.any().item()):
+                rows, cols = torch.nonzero(cand, as_tuple=True)
+                ref_ids = idx[rows, cols]
+                pair_chunk = max(1, (1 << 20) // max(dim, 1))
+                hits = torch.empty(len(rows), device=dev, dtype=torch.bool)
+                for p0 in range(0, len(rows), pair_chunk):
+                    p1 = min(p0 + pair_chunk, len(rows))
+                    hits[p0:p1] = (x[rows[p0:p1]] == x_ref[ref_ids[p0:p1]]).all(dim=1)
+                if bool(hits.any().item()):
                     d = d.clone()
-                    d[rows, cols] = 0.0
+                    d[rows[hits], cols[hits]] = 0.0
         novelty, support = score_ood(idx, d, ood_dev_state, valid=v_sl)
         nbr = dev_state["Y_ref"][idx]
         # Unified scale-invariant perplexity-calibrated Weiszfeld placement across all N
