@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.16.1 (2026-12-22)
+
+### Improved & Fixed (Zero-Constant Sinkhorn `gamma*`, Exact-Hit Cancellation Fix, `10.9×` Frozen CPU `partial_fit`, PR #17 Constant-Row Guard, Open Cliffs `4 → 3`)
+- **Zero-constant empirical-Bayes Sinkhorn damping (`src/meridian/_atlas.py`, `src/meridian/meridian.py`, `src/meridian/ood.py`, `src/meridian/_incremental.py`):** Replaced fixed `gamma = 0.5` (`ood.py:343`, closing open non-derived constant #4!) with `fit_atlas_sinkhorn_gamma` (`gamma* = CV_0 / (1 + CV_0)` from unweighted atlas occupancy overdispersion `CV_0 = std(c_0) / mean(c_0)`, zero loops; persisted in `save()`/`load()` with `0.5` legacy checkpoint fallback). Slashes 2M 50-D Gaussian radial KS `2.15×` (`0.0609 → 0.0283`, 2M peak bin `25 → 19`), cuts 400k 50-D Gaussian KS (`0.0365 → 0.0317`, `f4` `−28%`), and cuts 400k 100-D `Gamma(0.5)` KS (`0.0978 → 0.0934`, `0/9` false unrolls) while preserving 20-D disc KS (`0.0266 → 0.0270`) and 1.3M accuracy.
+- **Exact self-match float32 cancellation guard (`src/meridian/ood.py`):** Zeroes `d[:, 0]` before OOD scoring and local affinity calibration whenever query coordinates match `X_ref[idx[:, 0]]` bit-for-bit, raising 400k atlas anchor self-hits from `64.5%` to `99.99%` at zero overhead.
+- **Faster frozen CPU `partial_fit` (`src/meridian/_incremental.py`):** Aligned default CPU grid size for `N <= 16,384` from `512 → 256` (matching `fit()`, `~3×` speedup) and added `_FrozenRefField2D` to precompute static `Y_ref` Cauchy repulsion potential/force grids once via exact linear superposition (`~3–4×` further speedup, `ref_drift = 0.0`, keeping fused CUDA 2-D FFT for `M > 1024`), cutting CPU-1T frozen `partial_fit` `10.9×` on `1k+300` (`6.719 → 0.616 s`) and `2.4×` on `10k+2k` (`4.431 → 1.847 s`; CUDA `0.381 → 0.390 s`).
+- **Constant-row correlation guard (`src/meridian/_metrics.py`, `src/meridian/meridian.py`, `tests/test_metrics_anndata.py`):** Preserves merged community PR #17 (`c86e2ceb`) cleanly zeroing constant-variance rows in `_center_rows` before unit-normalization under `metric="correlation"` (zero change on Euclidean/cosine fits).
+- **Verification & docs (`README.md`, `docs/design-constants.md`, `tests/test_v0161_*.py`):** Added full 13-column promoted `v0.16.0` `gen_2` Sealed Slot `4/6` table (`7` nominal 95% wins, `0` losses vs. live `0.15.1`) and Quick Start `metric="cosine"` tip for unscaled scRNA-seq PCA; `230/230` CUDA+CPU pytest and `185/185` CPU-4T CI green on rebased head; CUDA repeatability `dd/ds/l58/v090` all `10/10`; `0.0` warm-cache CPU-1T non-unrolling `fit()` diff; `blobs8` (`atlas_size=1500`) f4 ≥ 0.45 improved `6/10 → 4/10` (`mean 0.4915 → 0.4078`). **Open non-derived / cliff constants reduced from `4` to `3`:** `_incremental.py:759-760`, `meridian.py:344,346,429`, `geodesic.py:500`.
+
 ## 0.16.0 (2026-12-22)
 
 ### Added & Improved (Entropy-Preserving SNN Cosine Rescaling + Canonical Multi-Scale Shell)

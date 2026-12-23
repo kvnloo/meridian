@@ -323,6 +323,12 @@ def place_queries_with_diagnostics(
         x = X_q[sl] if X_q is not None else None
         idx, d = q_idx[sl], q_dists[sl]
         v_sl = q_valid[sl] if q_valid is not None else None
+        if x is not None and isinstance(dev_state.get("X_ref"), torch.Tensor) and v_sl is None:
+            # Guard against float32 ||a||^2 + ||b||^2 - 2 a.b cancellation on exact self-matches.
+            ceq0 = (x == dev_state["X_ref"][idx[:, 0]]).all(dim=1)
+            if bool(ceq0.any().item()):
+                d = d.clone()
+                d[ceq0, 0] = 0.0
         novelty, support = score_ood(idx, d, ood_dev_state, valid=v_sl)
         nbr = dev_state["Y_ref"][idx]
         # Unified scale-invariant perplexity-calibrated Weiszfeld placement across all N
@@ -330,11 +336,12 @@ def place_queries_with_diagnostics(
         _, sigma_q, weights = calibrate_local_affinities(d, valid=v_sl)
         f_dual = dev_state.get("sinkhorn_dual")
         if f_dual is not None and v_sl is None and len(f_dual) == len(dev_state["Y_ref"]):
-            # Damped square-root Sinkhorn marginal scaling (gamma = 0.5):
-            # p_{j|q} proportional to K_{qj} * exp(0.5 * f_j), where hubs have f_j < 0.
+            # Empirical-Bayes damped Sinkhorn marginal scaling (gamma* = CV_0 / (1 + CV_0)):
+            # p_{j|q} proportional to K_{qj} * exp(gamma* * f_j), where hubs have f_j < 0.
             # score_ood and near/alpha_tan remain strictly on raw distances d.
             exact_hit = (d <= 1e-12).any(dim=1, keepdim=True)
-            lv = 0.5 * f_dual[idx]
+            gamma_s = float(dev_state.get("sinkhorn_gamma", 0.5))
+            lv = gamma_s * f_dual[idx]
             w_adj = weights * torch.exp(lv - lv.amax(dim=1, keepdim=True))
             w_sum = w_adj.sum(dim=1, keepdim=True)
             weights = torch.where(exact_hit | (w_sum <= 1e-12), weights, w_adj / w_sum.clamp_min(1e-12))

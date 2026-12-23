@@ -5,6 +5,8 @@ independent of the query batch and never discards a point to pad a block.
 """
 from __future__ import annotations
 
+import math
+
 import torch
 
 from ._cuda import squared_topk
@@ -217,7 +219,7 @@ def fit_atlas_sinkhorn_dual(
     Balances column in-degree against target atlas weights w_tilde in float64
     log-space without extra k-NN queries. Isolated or zero-in-degree atoms keep
     f_j = 0.0 (never NaN/Inf). Used at query time with exact symmetric
-    square-root marginal scaling p_{j|q} ~ K_{qj} exp(+f_j / 2) (gamma = 0.5; hubs have f_j < 0).
+    empirical-Bayes marginal scaling p_{j|q} ~ K_{qj} exp(+gamma* f_j) with gamma* = CV_0 / (1 + CV_0) from fit_atlas_sinkhorn_gamma (hubs have f_j < 0).
     """
     dev = knn_idx.device
     n, k = int(knn_idx.shape[0]), int(knn_idx.shape[1])
@@ -269,3 +271,36 @@ def fit_atlas_sinkhorn_dual(
         if diff < float(tol):
             break
     return f.float().contiguous()
+
+
+@torch.no_grad()
+def fit_atlas_sinkhorn_gamma(knn_idx: torch.Tensor, knn_dists: torch.Tensor) -> float:
+    """Data-driven empirical-Bayes Sinkhorn damping gamma* = CV_0 / (1 + CV_0).
+
+    Measures unweighted inbound landmark occupancy overdispersion CV_0 = std(c_0) / mean(c_0)
+    on the atlas k-NN graph (zero iterations, zero free constants). Returns 0.0 for
+    degenerate graphs (n < 4, k < 1, or uniform occupancy CV_0 == 0).
+    """
+    n, k = int(knn_idx.shape[0]), int(knn_idx.shape[1])
+    if n < 4 or k < 1:
+        return 0.0
+    from .primitives import calibrate_local_affinities
+
+    ai = knn_idx.long()
+    valid = torch.isfinite(knn_dists) & (ai >= 0) & (ai < n)
+    if not bool(valid.any().item()):
+        return 0.0
+    all_valid = bool(valid.all().item())
+    _, _, w0 = calibrate_local_affinities(knn_dists, valid=(None if all_valid else valid))
+    w0 = torch.where(valid, w0.float(), torch.zeros_like(w0, dtype=torch.float32))
+    w_row = w0.sum(dim=1, keepdim=True)
+    w_norm = torch.where(w_row > 0.0, w0 / w_row.clamp_min(1e-12), torch.zeros_like(w0))
+    c0 = torch.zeros((n,), device=knn_idx.device, dtype=torch.float32)
+    c0.scatter_add_(0, ai.clamp(0, n - 1).reshape(-1), w_norm.reshape(-1))
+    mu = float(c0.mean().item())
+    if not (mu > 0.0 and math.isfinite(mu)):
+        return 0.0
+    cv0 = float(c0.std(unbiased=False).item()) / mu
+    if not (cv0 > 0.0 and math.isfinite(cv0)):
+        return 0.0
+    return float(cv0 / (1.0 + cv0))

@@ -1112,12 +1112,14 @@ class MERIDIAN:
             knn_idx_loc = knn_idx[:, :k_eff].contiguous()
             knn_dists_loc = knn_dists[:, :k_eff].contiguous()
             if atlas:
-                from ._atlas import fit_atlas_sinkhorn_dual
+                from ._atlas import fit_atlas_sinkhorn_dual, fit_atlas_sinkhorn_gamma
                 self._sinkhorn_dual = fit_atlas_sinkhorn_dual(
                     knn_idx, knn_dists, sample_weights=mass_pt_t, k_tau=k_eff
                 ).cpu()
+                self._sinkhorn_gamma = fit_atlas_sinkhorn_gamma(knn_idx_loc, knn_dists_loc)
             else:
                 self._sinkhorn_dual = None
+                self._sinkhorn_gamma = 0.0
             if mass_pt_t is not None:
                 mass_pt_t = mass_pt_t * (float(N) / mass_pt_t.sum().clamp_min(1e-12))
             edge_src, edge_dst, edge_w, sigma = calibrate_hybrid_affinities(
@@ -1415,6 +1417,7 @@ class MERIDIAN:
         self._list_links = None
         if not atlas or X_t is None:
             self._sinkhorn_dual = None
+            self._sinkhorn_gamma = 0.0
         if atlas and X_t is not None:
             from ._atlas import fit_routes
             links, knn_idx_loc, knn_dists_loc = fit_routes(X_t, ivf_centroids, ivf_assign, knn_idx_loc, n_probe_eff)
@@ -1475,6 +1478,7 @@ class MERIDIAN:
             "shift_ref": sr,
             "list_links": None if getattr(self, "_list_links", None) is None else self._list_links.to(dev),
             "sinkhorn_dual": None if getattr(self, "_sinkhorn_dual", None) is None else self._sinkhorn_dual.to(dev),
+            "sinkhorn_gamma": float(getattr(self, "_sinkhorn_gamma", 0.5)),
             "D_macro": None if getattr(self, "_D_macro_ref", None) is None else self._D_macro_ref.to(dev),
             "macro_assign": None if getattr(self, "_macro_assign_ref", None) is None else self._macro_assign_ref.to(dev),
             "ood_state": {k: (v.to(dev) if isinstance(v, torch.Tensor) else v) for k, v in self._ood_state.items()},
