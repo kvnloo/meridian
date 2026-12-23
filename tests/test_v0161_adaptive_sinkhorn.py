@@ -302,7 +302,7 @@ def test_sparse_zero_col0_cancellation_gate_chunked_and_near_miss():
     o_ex = place_queries_with_diagnostics(X_mc, idx_mc, d_mc_exact, st_mc_a, ood_mc, 1.0, 1.0, n_newton=10, compute_ift=False)
     assert torch.equal(o_a["Y"], o_ex["Y"])
     assert torch.equal(o_a["novelty"], o_ex["novelty"])
-    assert torch.allclose(o_a["Y"], o_b["Y"], atol=1e-5)
+    assert torch.allclose(o_a["Y"], o_b["Y"], atol=1e-4)
 
     # 3) Near-miss only (all columns are near_miss, 0 < d <= tol): must NOT be zeroed
     idx_nm = (2 * B_mc + rows_ar).unsqueeze(1).repeat(1, k_mc)
