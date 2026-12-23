@@ -323,12 +323,20 @@ def place_queries_with_diagnostics(
         x = X_q[sl] if X_q is not None else None
         idx, d = q_idx[sl], q_dists[sl]
         v_sl = q_valid[sl] if q_valid is not None else None
-        if x is not None and isinstance(dev_state.get("X_ref"), torch.Tensor) and v_sl is None:
-            # Guard against float32 ||a||^2 + ||b||^2 - 2 a.b cancellation on exact self-matches.
-            ceq0 = (x == dev_state["X_ref"][idx[:, 0]]).all(dim=1)
-            if bool(ceq0.any().item()):
-                d = d.clone()
-                d[ceq0, 0] = 0.0
+        if x is not None and isinstance(dev_state.get("X_ref"), torch.Tensor) and v_sl is None and x.shape[1] > 0:
+            # Guard against float32 ||a||^2 + ||b||^2 - 2 a.b cancellation on exact matches
+            # across all k retrieved neighbors (preserves duplicate-row symmetry and catches
+            # exact self-matches displaced past column 0 by rounding).
+            x_ref = dev_state["X_ref"]
+            ceq = (d > 0.0) & (x[:, None, 0] == x_ref[idx, 0])
+            if bool(ceq.any().item()):
+                rows, cols = torch.nonzero(ceq, as_tuple=True)
+                if x.shape[1] > 1:
+                    match = (x[rows, 1:] == x_ref[idx[rows, cols], 1:]).all(dim=1)
+                    rows, cols = rows[match], cols[match]
+                if len(rows) > 0:
+                    d = d.clone()
+                    d[rows, cols] = 0.0
         novelty, support = score_ood(idx, d, ood_dev_state, valid=v_sl)
         nbr = dev_state["Y_ref"][idx]
         # Unified scale-invariant perplexity-calibrated Weiszfeld placement across all N
@@ -383,10 +391,10 @@ def place_queries_with_diagnostics(
         d2 = delta.square().sum(2)
         if v_sl is not None:
             d_fin = torch.where(v_sl, d, torch.full_like(d, float("inf")))
-            near = d_fin.min(dim=1).values
+            near, near_col = d_fin.min(dim=1)
             near = torch.where(torch.isfinite(near), near, torch.zeros_like(near))
         else:
-            near = d.min(dim=1).values
+            near, near_col = d.min(dim=1)
         y_placed = y
         mls_gram = None
 
@@ -484,7 +492,7 @@ def place_queries_with_diagnostics(
                 result["distortion_kl"][sl] = _distortion(x, result["Y"][sl], dev_state, med_d_macro, R0)
             elif dev_state.get("D_macro") is not None and dev_state.get("macro_assign") is not None:
                 # Triangle bound from nearest reference patch to every landmark
-                p_near = dev_state["macro_assign"][idx[:, 0]]
+                p_near = dev_state["macro_assign"][idx.gather(1, near_col[:, None]).squeeze(1)]
                 d_in = dev_state["D_macro"][p_near] + near[:, None]
                 if empty_q is not None and bool(empty_q.any()):
                     d_far = torch.full_like(d_in, max(float(med_d_macro), 1.0) * 10.0)

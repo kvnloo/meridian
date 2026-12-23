@@ -112,3 +112,103 @@ def test_sinkhorn_gamma_save_load_roundtrip_legacy_fallback_and_partial_fit(tmp_
     m_j = MERIDIAN.load(str(ckpt))
     m_j.partial_fit(Xq, freeze_reference=False, n_update_epochs=10)
     assert m_j._sinkhorn_dual is None and float(m_j._sinkhorn_gamma) == 0.0
+
+
+def test_coord_eq_all_columns_duplicate_symmetry_and_non_col0_self_match():
+    rng = np.random.default_rng(11)
+    X_bg = torch.as_tensor(rng.normal(0.0, 1.0, (48, 16)), dtype=torch.float32)
+    base = torch.as_tensor(rng.normal(1e3, 1.0, (1, 16)), dtype=torch.float32)
+    X_ref = torch.cat([base, base, X_bg], dim=0)
+    Y_ref = torch.as_tensor(rng.normal(0.0, 1.0, (50, 2)), dtype=torch.float32)
+    Y_a = Y_ref.clone()
+    Y_a[0] = torch.tensor([10.0, 0.0])
+    Y_a[1] = torch.tensor([-10.0, 0.0])
+    Y_b = Y_a.clone()
+    Y_b[0], Y_b[1] = Y_a[1].clone(), Y_a[0].clone()
+
+    # Duplicate copies in cols 0 and 1 both suffer identical float32 cancellation > 0
+    idx_dup = torch.tensor([[0, 1, 2, 3, 4, 5, 6, 7]], dtype=torch.long)
+    d_dup = torch.tensor([[2e-3, 2e-3, 5.0, 5.1, 5.2, 5.3, 5.4, 5.5]], dtype=torch.float32)
+    d_exact = d_dup.clone()
+    d_exact[0, :2] = 0.0
+    ood_state = fit_ood_state(
+        torch.arange(50).unsqueeze(1).repeat(1, 8),
+        torch.full((50, 8), 5.0, dtype=torch.float32),
+    )
+    st_a = {
+        "X_ref": X_ref, "Y_ref": Y_a, "Z_ref": Y_a[:8],
+        "macro_centroids": X_ref[:8], "shift_ref": torch.zeros_like(Y_a),
+    }
+    st_b = dict(st_a, Y_ref=Y_b, Z_ref=Y_b[:8])
+    out_a = place_queries_with_diagnostics(base, idx_dup, d_dup, st_a, ood_state, 1.0, 1.0, n_newton=5, compute_ift=False)
+    out_b = place_queries_with_diagnostics(base, idx_dup, d_dup, st_b, ood_state, 1.0, 1.0, n_newton=5, compute_ift=False)
+    out_ex = place_queries_with_diagnostics(base, idx_dup, d_exact, st_a, ood_state, 1.0, 1.0, n_newton=5, compute_ift=False)
+    # Swapping two identical reference rows must leave placement and novelty invariant
+    assert torch.allclose(out_a["Y"], out_b["Y"], atol=1e-6)
+    assert torch.allclose(out_a["Y"], out_ex["Y"], atol=1e-6)
+    assert torch.allclose(out_a["novelty"], out_ex["novelty"], atol=1e-6)
+
+    # Exact self-match displaced to column 3 (with d[:, 0] > 0) must still be zeroed,
+    # bypassing Sinkhorn scaling and selecting its macro patch for triangle distortion_kl.
+    idx_nc0 = torch.tensor([[2, 3, 4, 0, 5, 6, 7, 8]], dtype=torch.long)
+    d_nc0 = torch.tensor([[1e-3, 1.1e-3, 1.2e-3, 2e-3, 5.0, 5.1, 5.2, 5.3]], dtype=torch.float32)
+    f_dual = torch.linspace(-5.0, 5.0, 50, dtype=torch.float32)
+    macro_assign = torch.zeros(50, dtype=torch.long)
+    macro_assign[0] = 1
+    D_macro = torch.tensor([[0.0, 10.0], [10.0, 0.0]], dtype=torch.float32)
+    st_nc0 = {
+        "X_ref": X_ref, "Y_ref": Y_ref, "Z_ref": Y_ref[:2],
+        "D_macro": D_macro, "macro_assign": macro_assign,
+        "m_tilde": torch.tensor([0.5, 0.5], dtype=torch.float32),
+        "sinkhorn_dual": f_dual, "sinkhorn_gamma": 0.8,
+        "shift_ref": torch.zeros_like(Y_ref),
+    }
+    st_nc0_nodual = dict(st_nc0, sinkhorn_dual=torch.zeros_like(f_dual))
+    idx_col0 = torch.tensor([[0, 2, 3, 4, 5, 6, 7, 8]], dtype=torch.long)
+    d_col0 = torch.tensor([[0.0, 1e-3, 1.1e-3, 1.2e-3, 5.0, 5.1, 5.2, 5.3]], dtype=torch.float32)
+    o1 = place_queries_with_diagnostics(base, idx_nc0, d_nc0, st_nc0, ood_state, 1.0, 1.0, n_newton=1, compute_ift=False)
+    o2 = place_queries_with_diagnostics(base, idx_nc0, d_nc0, st_nc0_nodual, ood_state, 1.0, 1.0, n_newton=1, compute_ift=False)
+    o_ex = place_queries_with_diagnostics(base, idx_col0, d_col0, st_nc0, ood_state, 1.0, 1.0, n_newton=1, compute_ift=False)
+    assert torch.allclose(o1["Y"], o2["Y"], atol=1e-6)
+    assert torch.allclose(o1["Y"], o_ex["Y"], atol=1e-6)
+    assert torch.allclose(o1["distortion_kl"], o_ex["distortion_kl"], atol=1e-3)
+
+    # Edge cases: 1D features preserve duplicate symmetry, zero-width k=1 does not IndexError, NaN never matches
+    st_1d_a = dict(st_a, X_ref=X_ref[:, :1], macro_centroids=X_ref[:8, :1])
+    st_1d_b = dict(st_b, X_ref=X_ref[:, :1], macro_centroids=X_ref[:8, :1])
+    o_1d_a = place_queries_with_diagnostics(base[:, :1], idx_dup, d_dup, st_1d_a, ood_state, 1.0, 1.0, n_newton=5, compute_ift=False)
+    o_1d_b = place_queries_with_diagnostics(base[:, :1], idx_dup, d_dup, st_1d_b, ood_state, 1.0, 1.0, n_newton=5, compute_ift=False)
+    assert torch.allclose(o_1d_a["Y"], o_1d_b["Y"], atol=1e-6)
+    st_0d = dict(st_a, X_ref=X_ref[:, :0], macro_centroids=None)
+    o_0d = place_queries_with_diagnostics(base[:, :0], idx_dup[:, :1], d_dup[:, :1], st_0d, ood_state, 1.0, 1.0, n_newton=1, compute_ift=False)
+    assert torch.isfinite(o_0d["Y"]).all()
+    X_nan = X_ref.clone()
+    X_nan[0, 0] = float("nan")
+    q_nan = base.clone()
+    q_nan[0, 0] = float("nan")
+    st_nan = dict(st_a, X_ref=X_nan)
+    o_nan = place_queries_with_diagnostics(q_nan, idx_dup[:, :1], d_dup[:, :1], st_nan, ood_state, 1.0, 1.0, n_newton=1, compute_ift=False)
+    o_pos = place_queries_with_diagnostics(base + 9.0, idx_dup[:, :1], d_dup[:, :1], st_a, ood_state, 1.0, 1.0, n_newton=1, compute_ift=False)
+    assert torch.allclose(o_nan["novelty"], o_pos["novelty"], atol=1e-6)
+
+
+@pytest.mark.parametrize("metric,shift", [("euclidean", 1e3), ("cosine", 0.0), ("correlation", 0.0)])
+def test_transform_duplicate_ref_row_permutation_symmetry(metric, shift):
+    for seed in range(6):
+        rng = np.random.default_rng(seed)
+        base = rng.standard_normal(32).astype(np.float32) + shift
+        X_bg = rng.standard_normal((50, 32)).astype(np.float32) + shift
+        X = np.vstack([base, base, X_bg]).astype(np.float32)
+        m = MERIDIAN(device="cpu", n_neighbors=10, metric=metric, n_epochs=20, seed=0).fit(X)
+        Y_a = m._Y_ref.clone()
+        Y_a[0] = torch.tensor([10.0, 0.0], dtype=Y_a.dtype)
+        Y_a[1] = torch.tensor([-10.0, 0.0], dtype=Y_a.dtype)
+        Y_b = Y_a.clone()
+        Y_b[0], Y_b[1] = Y_a[1].clone(), Y_a[0].clone()
+        m._Y_ref = Y_a
+        m._dev_cache = None
+        ya = m.transform(X[:1])
+        m._Y_ref = Y_b
+        m._dev_cache = None
+        yb = m.transform(X[:1])
+        np.testing.assert_allclose(ya, yb, atol=1e-5)
