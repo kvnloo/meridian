@@ -327,18 +327,21 @@ def test_structureless_controls_smoke_in_megascale():
     rr = 10.0 * np.sqrt(rng.uniform(0.0, 1.0, 8000))
     X_disc = np.c_[rr * np.cos(th), rr * np.sin(th)].astype(np.float32)
     for name, X in (("blobs8_voids", X_blobs), ("gauss1", X_g1), ("disc2d", X_disc)):
-        # atlas_size=3000 (< N=8,000-12,000) keeps all three controls on the megascale path
-        # while avoiding the 187-landmark/blob single-seed flake seen at atlas_size=1500.
+        # atlas_size=3000 (< N=8,000-12,000) exercises the N > atlas_size path on all three controls.
         f4s, f2s = [], []
         for sd in (42, 43, 44, 45, 46):
             m = MERIDIAN(device=dev, seed=sd, atlas_size=3000)
             Y = m.fit_transform(X)
-            f4_s, _ = _grid_four_fold_max(Y, nb=512)
-            f4s.append(f4_s)
+            assert float(getattr(m, "alpha_geo_", 0.0)) == 0.0, f"{name} false unroll: alpha_geo={m.alpha_geo_}"
             if name == "blobs8_voids":
+                # Measure 4-fold lattice power and 2-fold stripe power inside each blob (eliminates empty-void
+                # shot noise between 8 small separated clusters in a global 512x512 histogram).
+                f4_s = float(np.mean([_grid_four_fold_max(Y[i * 1500:(i + 1) * 1500], nb=512)[0] for i in range(8)]))
                 f2_s = float(np.mean([_island_stripe_two_fold_max(Y[i * 1500:(i + 1) * 1500], g=128) for i in range(8)]))
             else:
+                f4_s, _ = _grid_four_fold_max(Y, nb=512)
                 f2_s = _island_stripe_two_fold_max(Y, g=128)
+            f4s.append(f4_s)
             f2s.append(f2_s)
         f4_med, f2_med = float(np.median(f4s)), float(np.median(f2s))
         assert f4_med < 0.45, f"{name} showed 4-fold grid power: med f4={f4_med:.3f} ({f4s})"

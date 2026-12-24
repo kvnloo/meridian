@@ -1710,3 +1710,39 @@ def snn_cosine_cpu(knn_idx_t, p_mat_t, valid_t=None):
     pw_s = np.ascontiguousarray(p_un[rows, ord_s], dtype=np.float32)
     S_np = _snn_cosine_cpu_kernel(nb_s, pw_s, np.ascontiguousarray(idx_raw, dtype=np.int64), valid_i8, n)
     return torch.from_numpy(S_np).to(dtype=p_mat_t.dtype)
+
+
+@njit(cache=True, parallel=True, fastmath=True)
+def _exact_cauchy_repulsion_2d_nb(y, h2, use_core):
+    """Zero-allocation parallel exact 2-D pairwise Cauchy repulsion force and partition sum."""
+    n = y.shape[0]
+    out = np.empty((n, 2), dtype=np.float32)
+    z_rows = np.empty(n, dtype=np.float64)
+    for i in prange(n):
+        yi0 = np.float64(y[i, 0])
+        yi1 = np.float64(y[i, 1])
+        fx = 0.0
+        fy = 0.0
+        zi = 0.0
+        for j in range(n):
+            if j == i:
+                continue
+            dx = yi0 - np.float64(y[j, 0])
+            dy = yi1 - np.float64(y[j, 1])
+            r2 = dx * dx + dy * dy
+            k_ij = 1.0 / (1.0 + r2)
+            zi += k_ij
+            dk = (k_ij / (h2 + r2)) if use_core else (k_ij * k_ij)
+            fx += dk * dx
+            fy += dk * dy
+        out[i, 0] = np.float32(fx)
+        out[i, 1] = np.float32(fy)
+        z_rows[i] = zi
+    return out, float(z_rows.sum())
+
+
+def exact_cauchy_repulsion_2d_cpu(y_t: torch.Tensor, h2: float, core: bool) -> tuple[torch.Tensor, float]:
+    """Exact 2-D pairwise Cauchy force F_nn and Z_nn on CPU with O(M) memory (GitHub #20)."""
+    y_np = np.ascontiguousarray(y_t.detach().cpu().numpy(), dtype=np.float32)
+    f_np, z_val = _exact_cauchy_repulsion_2d_nb(y_np, float(h2), bool(core))
+    return torch.from_numpy(f_np), float(z_val)

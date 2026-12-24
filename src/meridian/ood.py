@@ -378,7 +378,7 @@ def place_queries_with_diagnostics(
         if k > 1:
             r2_max = r2.amax(dim=(1, 2))
             eps_m = float(torch.finfo(r2.dtype).eps)
-            r2_loc = (r2.topk(2, dim=2).values[:, :, 1] if k > 2 else r2.amax(dim=2)).clamp_min(1e-24)
+            r2_loc = r2.median(dim=2).values.clamp_min(1e-24)
             tol = (r2_loc * eps_m).clamp_min(1e-24)[:, :, None]
             distinct_r2 = torch.where(r2 > tol, r2, torch.full_like(r2, float("inf")))
             nn_r2 = distinct_r2.min(dim=2).values

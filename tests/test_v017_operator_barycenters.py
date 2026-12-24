@@ -1,45 +1,10 @@
-"""Tests for v0.17.0 operator-consistent w_iso-blended soft-barycenter patch distances."""
+"""Tests for patch-centroid save/load parity and fractional-alpha continuity."""
 import tempfile
 import numpy as np
-import torch
 from meridian import MERIDIAN
-from meridian.meridian import _compute_barycenters, _operator_consistent_patch_centers
-from meridian.primitives import build_soft_barycenter_weights
 
 
-def test_operator_consistent_patch_centers_invariances_and_exact_limits():
-    rng = np.random.default_rng(7)
-    X = torch.as_tensor(rng.normal(0.0, 2.0, (256, 16)), dtype=torch.float32)
-    C = X[:16].clone()
-    lm_idx, B_vals, lm_mass = build_soft_barycenter_weights(X, C, k_soft=4)
-
-    # Exact Voronoi identity when w_iso == 1.0 (flat 2-D/3-D manifold)
-    C_id = _operator_consistent_patch_centers(X, C, lm_idx, B_vals, lm_mass, w_iso=1.0)
-    assert torch.equal(C_id, C)
-
-    # Exact soft barycenter limit when w_iso == 0.0
-    C_bary = _operator_consistent_patch_centers(X, C, lm_idx, B_vals, lm_mass, w_iso=0.0)
-    Z_exp = _compute_barycenters(X, lm_idx, B_vals, lm_mass)
-    assert torch.allclose(C_bary, Z_exp, atol=1e-6)
-
-    # Exact scale equivariance: f(c * X, c * C) == c * f(X, C)
-    C1 = _operator_consistent_patch_centers(X, C, lm_idx, B_vals, lm_mass, w_iso=0.08)
-    C7 = _operator_consistent_patch_centers(7.5 * X, 7.5 * C, lm_idx, B_vals, lm_mass, w_iso=0.08)
-    assert torch.allclose(C7, 7.5 * C1, atol=1e-5, rtol=1e-5)
-
-    # Exact translation equivariance: f(X + t, C + t) == f(X, C) + t
-    shift = torch.linspace(-3.0, 5.0, 16, dtype=torch.float32).unsqueeze(0)
-    Ct = _operator_consistent_patch_centers(X + shift, C + shift, lm_idx, B_vals, lm_mass, w_iso=0.08)
-    assert torch.allclose(Ct, C1 + shift, atol=1e-5, rtol=1e-5)
-
-    # Exact orthogonal rotation equivariance: f(X Q, C Q) == f(X, C) Q
-    Q, _ = np.linalg.qr(rng.normal(size=(16, 16)))
-    Qt = torch.as_tensor(Q, dtype=torch.float32)
-    Cr = _operator_consistent_patch_centers(X @ Qt, C @ Qt, lm_idx, B_vals, lm_mass, w_iso=0.08)
-    assert torch.allclose(Cr, C1 @ Qt, atol=1e-5, rtol=1e-5)
-
-
-def test_operator_barycenters_preserves_raw_centroids_and_save_load_parity():
+def test_raw_centroids_and_save_load_zero_drift_parity():
     rng = np.random.default_rng(19)
     X = np.vstack([rng.normal(0.0, 1.0, (250, 20)), rng.normal(8.0, 1.0, (250, 20))]).astype(np.float32)
     m = MERIDIAN(device="cpu", seed=0).fit(X)
@@ -52,20 +17,6 @@ def test_operator_barycenters_preserves_raw_centroids_and_save_load_parity():
     Y_ref_before = m.embedding_.copy()
     _ = m.transform(Xq)
     assert float(np.max(np.abs(m.embedding_ - Y_ref_before))) == 0.0
-
-
-def test_operator_consistent_patch_centers_weighted_mass_pt_exact_convexity():
-    """Under skewed atlas mass_pt, patch barycenters must remain exact convex combinations."""
-    rng = np.random.default_rng(29)
-    X = torch.as_tensor(rng.normal(3.0, 1.5, (256, 12)), dtype=torch.float32)
-    C = X[:16].clone()
-    mass_pt = torch.as_tensor(rng.uniform(0.1, 8.0, 256), dtype=torch.float32)
-    lm_idx, B_vals, lm_mass = build_soft_barycenter_weights(X, C, k_soft=4, mass_pt=mass_pt)
-    # Exact translation equivariance under non-uniform mass_pt proves convex weights sum to 1.0!
-    shift = torch.full((1, 12), 10.0, dtype=torch.float32)
-    C1 = _operator_consistent_patch_centers(X, C, lm_idx, B_vals, lm_mass, w_iso=0.0, mass_pt=mass_pt)
-    C2 = _operator_consistent_patch_centers(X + shift, C + shift, lm_idx, B_vals, lm_mass, w_iso=0.0, mass_pt=mass_pt)
-    assert torch.allclose(C2, C1 + shift, atol=1e-5, rtol=1e-5)
 
 
 def test_fractional_alpha_continuous_in_w2d():

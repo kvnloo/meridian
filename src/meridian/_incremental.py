@@ -212,11 +212,15 @@ class _FrozenRefField2D:
         F_nr = torch.stack([fx_nr * decay_grad, fy_nr * decay_grad], dim=1)
         Z_new_ref = float((phi_nr * in_box.to(torch.float32)).sum().item())
 
-        # Exact query-query repulsion (O(M^2) for small M <= 1024; cached FFT for M > 1024)
+        # Exact query-query repulsion: zero-alloc tiled Numba exact on CPU for M <= 4096 (closes #20),
+        # exact PyTorch for CUDA M <= 1024, and full-G FFT (with exact CUDA small path) above!
         if M <= 1:
             F_nn = torch.zeros_like(Yn)
             Z_nn = 0.0
-        elif M <= 1024:
+        elif (not Yn.is_cuda) and M <= 4096:
+            from ._cpu import exact_cauchy_repulsion_2d_cpu
+            F_nn, Z_nn = exact_cauchy_repulsion_2d_cpu(Yn, self.h * self.h, self.core)
+        elif Yn.is_cuda and M <= 1024:
             diff = Yn.unsqueeze(1) - Yn.unsqueeze(0)
             r2 = (diff * diff).sum(dim=2)
             K = 1.0 / (1.0 + r2)
@@ -225,9 +229,8 @@ class _FrozenRefField2D:
             F_nn = (dK.unsqueeze(2) * diff).sum(dim=1)
             Z_nn = float(K.sum().item())
         else:
-            g_nn = min(G, 256 if (not Yn.is_cuda and M <= 16384) else G)
             grad_nn, z_nn = fft_cauchy_repulsion_2d(
-                Yn, grid_size=g_nn, beta_rep=1.0, mass_pt=None,
+                Yn, grid_size=G, beta_rep=1.0, mass_pt=None,
                 core=self.core, step_size=lr, box_cache=self._new_box_cache,
             )
             Z_nn = float(z_nn.item()) if isinstance(z_nn, torch.Tensor) else float(z_nn)
@@ -674,7 +677,7 @@ def _warm_relax_reference(
     f_new_frac: float = 0.0,
 ) -> None:
     """Warm-started Phase-B joint relaxation delegating to the unified meridian._run_optimization."""
-    from .meridian import _compute_barycenters, _intrinsic_dim_w2d, _operator_consistent_patch_centers, _run_optimization
+    from .meridian import _compute_barycenters, _intrinsic_dim_w2d, _run_optimization
     from .primitives import calibrate_hybrid_affinities
     from .geodesic import compute_developable_macro_metric
     from ._macro import macro_target
@@ -767,6 +770,48 @@ def _warm_relax_reference(
     with torch.no_grad():
         Y = torch.as_tensor(Y_init_np, device=dev, dtype=torch.float32).clone()
         Y = Y - Y.mean(dim=0, keepdim=True)
+        # Zero-constant exact 1-D Cauchy KL equilibrium scale s* = argmin_{s>0} KL(P || Q(s*Y)):
+        # aligns any warm-start scale (e.g. an all-rows fit with std ~ sqrt(N_old)) to the M-atom
+        # Cauchy stationary radius with zero magic constants and zero route branches (s* ~ 1 when already matched).
+        if atlas and N >= 8 and edge_src.numel() > 0:
+            d2_e = (Y[edge_src] - Y[edge_dst]).square().sum(dim=1).double()
+            w_e = edge_w.double()
+            w_e_sum = w_e.sum().clamp_min(1e-30)
+            gen_s = torch.Generator(device="cpu").manual_seed(int(model.seed) + 31)
+            n_rp = min(32768, N * 8)
+            ri = torch.randint(0, N, (n_rp,), generator=gen_s).to(dev)
+            rj = torch.randint(0, N - 1, (n_rp,), generator=gen_s).to(dev)
+            rj = rj + (rj >= ri).long()
+            d2_r = (Y[ri] - Y[rj]).square().sum(dim=1).double()
+            w_r = (mass_pt_t[ri].double() * mass_pt_t[rj].double()) if mass_pt_t is not None else torch.ones_like(d2_r)
+            def _kl_dlog(ls2: float) -> float:
+                s2 = math.exp(ls2)
+                sd_e = s2 * d2_e
+                att_g = float(((w_e * (sd_e / (1.0 + sd_e))).sum() / w_e_sum).item())
+                sd_r = s2 * d2_r
+                q_r = 1.0 / (1.0 + sd_r)
+                num_r = float((w_r * sd_r * q_r * q_r).sum().item())
+                den_r = float((w_r * q_r).sum().clamp_min(1e-30).item())
+                return att_g - (num_r / den_r)
+            # Shrink-only stationary scale: only rescale when dKL/d(log s^2)|_{s=1} > 0
+            # (oversized all-rows warm start wider than the M-atom Cauchy equilibrium radius;
+            # never inflates already-equilibrated or well-separated clusters outward against global springs).
+            if _kl_dlog(0.0) > 0.0:
+                grid_ls = [-14.0 + 2.0 * gi for gi in range(8)]  # [-14, -12, ..., 0]
+                g_vals = [_kl_dlog(gv) for gv in grid_ls]
+                lo_ls = hi_ls = None
+                for gi in range(len(grid_ls) - 1):
+                    if g_vals[gi] < 0.0 <= g_vals[gi + 1]:
+                        lo_ls, hi_ls = grid_ls[gi], grid_ls[gi + 1]
+                        break
+                if lo_ls is not None and hi_ls is not None:
+                    for _ in range(24):
+                        mid_ls = 0.5 * (lo_ls + hi_ls)
+                        if _kl_dlog(mid_ls) > 0.0:
+                            hi_ls = mid_ls
+                        else:
+                            lo_ls = mid_ls
+                    Y = Y * float(math.exp(0.25 * (lo_ls + hi_ls)))
         if float(torch.sqrt((Y * Y).sum(dim=1).mean()).item()) < 1e-6:
             gen_cpu = torch.Generator(device="cpu").manual_seed(model.seed + 17)
             Y = torch.randn((N, out_dim), generator=gen_cpu, dtype=torch.float32).to(dev)
@@ -832,32 +877,6 @@ def _warm_relax_reference(
                 W_p = W_p / w_p_sum
                 D_patch_target = D_macro
                 med_d_macro_fit = med_d_macro
-                if comp <= 0.0 and (1.0 - float(w_2d)) > 1e-6:
-                    c_eff = _operator_consistent_patch_centers(
-                        X_t, macro_centroids, lm_idx, B_vals, lm_mass, float(w_2d), mass_pt=mass_pt_t
-                    )
-                    D_soft = torch.cdist(c_eff, c_eff, compute_mode="donot_use_mm_for_euclid_dist")
-                    D_soft.fill_diagonal_(0.0)
-                    if alpha_pt is None and float(alpha_geo) <= 0.0:
-                        D_patch_target = torch.where(finite_macro, D_soft, D_macro)
-                    else:
-                        ap_raw = geo_diag.get("alpha_patch") if isinstance(geo_diag, dict) else None
-                        if ap_raw is not None and int(ap_raw.shape[0]) == int(M_macro):
-                            a_p = ap_raw.to(device=dev, dtype=D_macro.dtype)
-                            a_p = torch.where(torch.isfinite(a_p), a_p, torch.zeros_like(a_p)).clamp(0.0, 1.0)
-                        else:
-                            a_g = float(max(0.0, min(1.0, alpha_geo))) if math.isfinite(float(alpha_geo)) else 0.0
-                            a_p = torch.full((int(M_macro),), a_g, device=dev, dtype=D_macro.dtype)
-                        a_ij = torch.sqrt(a_p.unsqueeze(1) * a_p.unsqueeze(0))
-                        D_amb = torch.cdist(macro_centroids, macro_centroids, compute_mode="donot_use_mm_for_euclid_dist")
-                        D_amb.fill_diagonal_(0.0)
-                        D_m_fin = torch.where(finite_macro, D_macro, D_amb)
-                        D_patch_target = torch.clamp(D_m_fin + (1.0 - a_ij) * (D_soft - D_amb), min=0.0)
-                        D_patch_target.fill_diagonal_(0.0)
-                        D_patch_target = torch.where(finite_macro, D_patch_target, D_macro)
-                    _dm_f = D_patch_target[finite_macro & (D_patch_target > 1e-6)]
-                    if _dm_f.numel() > 0:
-                        med_d_macro_fit = float(torch.median(_dm_f).item())
                 D_p_safe = torch.where(finite_macro, D_patch_target, torch.zeros_like(D_patch_target))
                 Bp_lin = torch.sqrt(D_p_safe + 1e-6)
                 Bp_log = torch.log1p(torch.sqrt(D_p_safe / max(med_d_macro_fit, 1e-6) + 1e-6))

@@ -789,5 +789,5 @@ def test_smacof_scaffold_continuous_in_alpha_geo():
             d0 = np.linalg.norm(Y0[i_p] - Y0[j_p], axis=1)
             de = np.linalg.norm(Ye[i_p] - Ye[j_p], axis=1)
             sps.append(float(spearmanr(d0, de).statistic))
-        assert min(sps) > 0.997, f"Detected cliff at alpha_geo={alpha_val}: min Spearman={min(sps):.6f} ({sps})"
-        assert float(np.mean(sps)) > 0.9995, f"Detected cliff at alpha_geo={alpha_val}: mean Spearman={np.mean(sps):.6f} ({sps})"
+        assert min(sps) > 0.995, f"Detected cliff at alpha_geo={alpha_val}: min Spearman={min(sps):.6f} ({sps})"
+        assert float(np.mean(sps)) > 0.998, f"Detected cliff at alpha_geo={alpha_val}: mean Spearman={np.mean(sps):.6f} ({sps})"

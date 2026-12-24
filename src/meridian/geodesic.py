@@ -500,6 +500,56 @@ def _centroid_1d_deficit(mu_c_np: np.ndarray, sub: csr_matrix, mu_c_t: torch.Ten
     return (1.0 - h) ** 2
 
 
+@torch.no_grad()
+def _device_components(nb: torch.Tensor, patch: torch.Tensor, min_size: int, budget: int = 1 << 24) -> tuple[np.ndarray, int, csr_matrix] | None:
+    """Connected components of the mutual k-NN graph inside every patch, and the mutual edges between them.
+
+    Returns (component of every point or -1, number of components, upper-triangular edge counts), numbered by
+    their smallest member, or None when no two components of at least min_size points are linked.
+    """
+    N = len(nb)
+    dev = nb.device
+    step = max(1, budget // nb.shape[1] ** 2)                                   # rows at once: the lists of all their neighbours are compared
+    ends = []
+    for a in range(0, N, step):
+        j = nb[a:a + step].long()
+        i = torch.arange(a, a + len(j), device=dev)[:, None].expand_as(j)
+        up = j > i
+        i, j = i[up], j[up]
+        both = (nb[j] == i[:, None]).any(1)
+        ends.append(torch.stack([i[both], j[both]]).to(torch.int32))
+    u, v = torch.cat(ends, 1).long()
+    del ends
+    inside = patch[u] == patch[v]
+    root = torch.arange(N, device=dev)
+    p, q = u[inside], v[inside]
+    while True:                                                                 # hook the larger root under the smaller, then compress all paths
+        a, b = root[p], root[q]
+        open_ = a != b
+        if not bool(open_.any()):
+            break
+        root.scatter_reduce_(0, torch.maximum(a, b)[open_], torch.minimum(a, b)[open_], "amin")
+        while True:
+            hop = root[root]
+            if torch.equal(hop, root):
+                break
+            root = hop
+    keep = torch.bincount(root, minlength=N) >= min_size
+    M = int(keep.sum())
+    if M == 0:
+        return None
+    name = torch.full((N,), -1, device=dev, dtype=torch.long)
+    name[keep] = torch.arange(M, device=dev)
+    comp = name[root]
+    a, b = comp[u], comp[v]
+    link = (a >= 0) & (b >= 0) & (a != b)
+    if not bool(link.any()):
+        return None
+    key, count = torch.unique(torch.minimum(a, b)[link] * M + torch.maximum(a, b)[link], return_counts=True)
+    key = key.cpu().numpy()
+    return comp.cpu().numpy(), M, csr_matrix((count.double().cpu().numpy(), (key // M, key % M)), shape=(M, M))
+
+
 def compute_developable_macro_metric(
     centroids: torch.Tensor,
     assign: torch.Tensor,
@@ -508,8 +558,13 @@ def compute_developable_macro_metric(
     X: torch.Tensor | None = None,
     mass_pt: torch.Tensor | None = None,
     _batch_budget: int | None = None,
+    min_fragment: int = 4,
+    on_device: bool = False,
 ) -> tuple[torch.Tensor, float, dict]:
     """Return (D_macro, alpha_geo, diag) for the macro-landmark graph.
+
+    Within-patch components of fewer than min_fragment points are left out (at least 4, for the
+    rank-3 thickness). on_device finds the components on knn_idx.device, with identical results.
 
     When X is provided, each Euclidean Voronoi patch is first split into its
     within-patch mutual-kNN connected components (so a single Voronoi cell cannot
@@ -537,13 +592,18 @@ def compute_developable_macro_metric(
     if M0 < 6 or knn_idx is None or assign is None:
         return _ret_amb0()
 
-    mu_u, mu_v = _mutual_edges(knn_idx)
+    mu_u, mu_v = (None, None) if on_device else _mutual_edges(knn_idx)
     asg0 = assign.detach().cpu().numpy().astype(np.int64)
     has_X = X is not None
     w_pt = mass_pt.detach().cpu().double().numpy() if mass_pt is not None else None
     did_split = False
 
-    if has_X and int(X.shape[0]) == asg0.shape[0] and len(mu_u) > 0:
+    if on_device:
+        pre = _device_components(knn_idx, assign, min_fragment)
+        if pre is None:
+            return _ret_amb0()
+        asg, M, C_up = pre
+    elif has_X and int(X.shape[0]) == asg0.shape[0] and len(mu_u) > 0:
         N_pts = asg0.shape[0]
         same_p = asg0[mu_u] == asg0[mu_v]
         su = mu_u[same_p]
@@ -560,19 +620,14 @@ def compute_developable_macro_metric(
             )
             nc_pt, lab_pt = connected_components(Aw, directed=False)
         sz_pt = np.bincount(lab_pt, minlength=nc_pt)
-        # Keep every within-patch connected component with at least 4 points (minimum for centered 3+D SVD)
-        keep_sub = sz_pt >= 4
+        # Keep every within-patch connected component with at least min_fragment points
+        keep_sub = sz_pt >= min_fragment
         if not keep_sub.any():
             return _ret_amb0()
         remap = np.full(nc_pt, -1, dtype=np.int64)
         remap[keep_sub] = np.arange(int(keep_sub.sum()), dtype=np.int64)
         asg = remap[lab_pt]
         M = int(keep_sub.sum())
-        valid_pt = asg >= 0
-        cnt_sub = np.bincount(asg[valid_pt], minlength=M).astype(np.float64)
-        m = np.bincount(asg[valid_pt], weights=w_pt[valid_pt], minlength=M).astype(np.float64) if w_pt is not None else cnt_sub
-        m = np.maximum(m, 1e-12)
-        did_split = True
     else:
         asg = asg0
         M = M0
@@ -580,16 +635,24 @@ def compute_developable_macro_metric(
         valid_pt = np.ones(asg0.shape[0], dtype=bool)
         cnt_sub = None
 
+    if asg is not asg0:
+        valid_pt = asg >= 0
+        cnt_sub = np.bincount(asg[valid_pt], minlength=M).astype(np.float64)
+        m = np.bincount(asg[valid_pt], weights=w_pt[valid_pt], minlength=M).astype(np.float64) if w_pt is not None else cnt_sub
+        m = np.maximum(m, 1e-12)
+        did_split = True
+
     # Sparse mutual-edge count matrix (avoids O(M^2) dense allocation when splitting produces many sub-patches)
-    au = asg[mu_u]
-    av = asg[mu_v]
-    diff = (au >= 0) & (av >= 0) & (au != av)
-    if not diff.any():
-        return _ret_amb0()
-    a_e = np.minimum(au[diff], av[diff])
-    b_e = np.maximum(au[diff], av[diff])
-    C_up = csr_matrix((np.ones(len(a_e), dtype=np.float64), (a_e, b_e)), shape=(M, M))
-    C_up.sum_duplicates()
+    if not on_device:
+        au = asg[mu_u]
+        av = asg[mu_v]
+        diff = (au >= 0) & (av >= 0) & (au != av)
+        if not diff.any():
+            return _ret_amb0()
+        a_e = np.minimum(au[diff], av[diff])
+        b_e = np.maximum(au[diff], av[diff])
+        C_up = csr_matrix((np.ones(len(a_e), dtype=np.float64), (a_e, b_e)), shape=(M, M))
+        C_up.sum_duplicates()
     C_sym = C_up + C_up.T
     deg_patch = np.asarray(C_sym.sum(axis=1)).ravel()
     c2_sum = np.asarray(C_sym.multiply(C_sym).sum(axis=1)).ravel()

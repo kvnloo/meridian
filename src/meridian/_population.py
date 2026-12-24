@@ -507,9 +507,11 @@ def spectral_component_partition(
     k_knn: int,
     scale_mult: float = _SOFT_SPEC_SCALE_MULT,
     out_dim: int = 2,
+    patch_w: torch.Tensor | None = None,
 ) -> list[dict]:
     """Hierarchical additive raw-lam2 Fiedler partition of the M x M patch k-NN graph.
 
+    patch_w: symmetric (L, L) affinity sums between patches, in place of the three edge arrays.
     Returns a non-empty list of depth-grouped levels; each level holds pairwise-disjoint
     blocks: {"n_comp": int, "cp": int32 (N,) | None, "cl": int32 (L,) | None,
              "comp_w": float32 (n_comp,) | None, "pt_w": float32 (N, 1) | None}.
@@ -522,17 +524,20 @@ def spectral_component_partition(
     receive label -1 in sub-levels. At most _MAX_BLEND_DEPTHS levels are emitted.
     """
     full_level = [{"n_comp": 1, "cp": None, "cl": None, "comp_w": None, "pt_w": None}]
-    if N == 0 or L == 0 or edge_src.numel() == 0:
+    if N == 0 or L == 0 or (patch_w is None and edge_src.numel() == 0):
         return full_level
     dev = lm_idx.device
     pa = lm_idx[:, 0].long()
-    u = pa.index_select(0, edge_src.long())
-    v = pa.index_select(0, edge_dst.long())
-    ok = u != v
-    W_flat = torch.zeros((L * L,), device=dev, dtype=torch.float64)
-    if bool(ok.any().item()):
-        W_flat.index_add_(0, u[ok] * L + v[ok], edge_w[ok].double())
-    W = W_flat.view(L, L).cpu().numpy()
+    if patch_w is None:
+        u = pa.index_select(0, edge_src.long())
+        v = pa.index_select(0, edge_dst.long())
+        ok = u != v
+        W_flat = torch.zeros((L * L,), device=dev, dtype=torch.float64)
+        if bool(ok.any().item()):
+            W_flat.index_add_(0, u[ok] * L + v[ok], edge_w[ok].double())
+        W = W_flat.view(L, L).cpu().numpy()
+    else:
+        W = patch_w.double().clone().fill_diagonal_(0.0).cpu().numpy()
     W = 0.5 * (W + W.T)
     dim_exp = 1.0 / (2.0 * float(max(int(out_dim), 1)))
 
