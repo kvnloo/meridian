@@ -242,6 +242,14 @@ def fit_meridian_megascale(model, X_np, atlas_size: int = 200_000,
     if verbose:
         print("MERIDIAN (s):", dict(zip(("sampling", "atlas", "projection", "charts"),
                                           np.diff(times).round(3).tolist())), flush=True)
+    if w_tilde is None:
+        w_pop = np.ones(len(atlas_idx), dtype=np.float64)
+    else:
+        w_pop = w_tilde.astype(np.float64)
+        w_pop_sum = float(w_pop.sum())
+        if w_pop_sum > 1e-12:
+            w_pop = w_pop * (float(len(y)) / w_pop_sum)
+    atlas._ref_ht_weights = w_pop
     atlas.embedding_ = y
     model.__dict__.update(vars(atlas))
     return model

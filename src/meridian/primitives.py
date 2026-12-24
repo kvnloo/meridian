@@ -590,8 +590,6 @@ def calibrate_hybrid_affinities(
         p_gauss[:, :kl].add_(p_loc, alpha=mix)
         del p_loc, p_loc_raw
         p_comb = p_gauss
-        if mass_pt is not None:
-            p_comb.mul_(mass_pt.unsqueeze(1))
 
         src = torch.arange(N, device=dev, dtype=torch.long).unsqueeze(1).expand(N, k_all).reshape(-1)
         dst = knn_idx.reshape(-1)
@@ -637,6 +635,8 @@ def calibrate_hybrid_affinities(
         edge_src = torch.cat([u_u, v_u], dim=0)
         edge_dst = torch.cat([v_u, u_u], dim=0)
         edge_w = torch.cat([w_u, w_u], dim=0)
+        if mass_pt is not None and edge_src.numel() > 0:
+            edge_w = edge_w * torch.minimum(mass_pt[edge_src], mass_pt[edge_dst])
         edge_w = edge_w / edge_w.sum().clamp_min(1e-12)
     return edge_src, edge_dst, edge_w, sigma_loc
 

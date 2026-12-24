@@ -390,7 +390,7 @@ def place_queries_with_diagnostics(
             h2 = torch.ones(len(idx), device=dev, dtype=r2.dtype)
 
         # 1. Smooth weighted-KDE mode initialization (no discontinuous nbr[:, 0] anchor)
-        kde = (weights[:, None, :] / (1.0 + r2 / h2[:, None, None])).sum(dim=2)
+        kde = (weights[:, None, :].double() / (1.0 + r2.double() / h2.double()[:, None, None])).sum(dim=2)
         if v_sl is not None:
             kde = torch.where(v_sl, kde, torch.full_like(kde, -1.0))
         j_star = kde.argmax(dim=1)

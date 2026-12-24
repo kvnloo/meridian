@@ -87,7 +87,12 @@ def test_partial_fit_clears_stale_sinkhorn_dual_on_bounded_atlas(freeze_referenc
     Xq = rng.normal(0, 3.0, (40, 12)).astype(np.float32)
     m = MERIDIAN(device="cpu", seed=0, atlas_size=120, n_epochs=20).fit(X0)
     assert m._sinkhorn_dual is not None and len(m._sinkhorn_dual) == 120
+    old_dual = m._sinkhorn_dual.clone()
     m.partial_fit(X1, freeze_reference=freeze_reference, n_update_epochs=10)
-    assert m._sinkhorn_dual is None
+    if freeze_reference:
+        assert m._sinkhorn_dual is None
+    else:
+        assert m._sinkhorn_dual is not None and len(m._sinkhorn_dual) == len(m._X_ref)
+        assert not torch.equal(m._sinkhorn_dual, old_dual)
     y_after = m.transform(Xq)
     assert np.isfinite(y_after).all() and y_after.shape == (40, 2)

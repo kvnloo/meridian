@@ -8,6 +8,7 @@ import torch
 from ._metrics import preprocess_fit, preprocess_transform, validate_metric
 from .ood import fit_ood_state
 from .primitives import (
+    robust_quantile_bounds,
     build_soft_barycenter_weights,
     calibrate_local_affinities,
     default_n_macro,
@@ -101,15 +102,19 @@ class _FrozenRefField2D:
         self.G = int(grid_size)
         self.core = bool(core)
         self.dev = self.Y_ref.device
+        self._q_ref_lo, self._q_ref_hi = robust_quantile_bounds(self.Y_ref, q=0.001)
         self._build(Y_new_init)
 
     def _build(self, Y_new: torch.Tensor) -> None:
         G = self.G
         G2 = 2 * G
         dev = self.dev
-        Y_all = torch.cat([self.Y_ref, Y_new.float()], dim=0)
-        y_min = Y_all.amin(dim=0)
-        y_max = Y_all.amax(dim=0)
+        if len(Y_new) > 0:
+            qn_lo, qn_hi = robust_quantile_bounds(Y_new.float(), q=0.001)
+            y_min = torch.minimum(self._q_ref_lo, qn_lo)
+            y_max = torch.maximum(self._q_ref_hi, qn_hi)
+        else:
+            y_min, y_max = self._q_ref_lo, self._q_ref_hi
         span = torch.clamp(y_max - y_min, min=1e-6)
         pad = 0.20 * span + 1e-2
         origin = y_min - pad
@@ -167,8 +172,24 @@ class _FrozenRefField2D:
         M = len(Yn)
         u_raw = (Yn[:, 0] - self.origin[0]) * self.inv_h
         v_raw = (Yn[:, 1] - self.origin[1]) * self.inv_h
-        if M > 0 and (float(u_raw.min().item()) < -0.25 * G or float(u_raw.max().item()) > 1.25 * G
-                      or float(v_raw.min().item()) < -0.25 * G or float(v_raw.max().item()) > 1.25 * G):
+        need_rebuild = False
+        if M > 0:
+            lo_bnd = -0.25 * G
+            hi_bnd = 1.25 * G
+            # Fast O(M) min/max screen avoids sorting quantiles every epoch when all points stay inside the padded box
+            if (
+                float(u_raw.min().item()) < lo_bnd
+                or float(u_raw.max().item()) > hi_bnd
+                or float(v_raw.min().item()) < lo_bnd
+                or float(v_raw.max().item()) > hi_bnd
+            ):
+                qn_lo, qn_hi = robust_quantile_bounds(Yn, q=0.001)
+                u_lo = float(((qn_lo[0] - self.origin[0]) * self.inv_h).item())
+                u_hi = float(((qn_hi[0] - self.origin[0]) * self.inv_h).item())
+                v_lo = float(((qn_lo[1] - self.origin[1]) * self.inv_h).item())
+                v_hi = float(((qn_hi[1] - self.origin[1]) * self.inv_h).item())
+                need_rebuild = (u_lo < lo_bnd or u_hi > hi_bnd or v_lo < lo_bnd or v_hi > hi_bnd)
+        if need_rebuild:
             self._build(Yn)
             u_raw = (Yn[:, 0] - self.origin[0]) * self.inv_h
             v_raw = (Yn[:, 1] - self.origin[1]) * self.inv_h
@@ -444,6 +465,13 @@ def _partial_fit_frozen(model, X_new, *, atlas_size: int, n_update_epochs: int |
         model._Y_ref = Y_ref_all.detach().cpu()
         model._ivf_assign = ivf_a_all.detach().cpu()
         model._ood_state = _merge_ood_state_append(model._ood_state, nn_idx_last, nn_d_last)
+        w_old_f = getattr(model, "_ref_ht_weights", None)
+        n_old_pop = len(model.embedding_) - M
+        if w_old_f is None or len(w_old_f) != N_ref_old:
+            w_old_f = np.full(N_ref_old, float(n_old_pop) / max(N_ref_old, 1), dtype=np.float64)
+        else:
+            w_old_f = np.asarray(w_old_f, dtype=np.float64)
+        model._ref_ht_weights = np.concatenate([w_old_f, np.ones(M, dtype=np.float64)])
         model._n_ref = len(X_ref_all)
         _refresh_atlas_auxiliary(model, dev)
     else:
@@ -460,22 +488,39 @@ def _partial_fit_frozen(model, X_new, *, atlas_size: int, n_update_epochs: int |
             X_new_t = torch.as_tensor(X_new_norm, device=dev, dtype=torch.float32)
             Y_new_t = torch.as_tensor(Y_new, device=dev, dtype=torch.float32)
 
+        w_old_f = getattr(model, "_ref_ht_weights", None)
+        n_old_pop = N_total - M
+        if w_old_f is None or len(w_old_f) != N_ref_old:
+            w_old_f = np.full(N_ref_old, float(n_old_pop) / max(N_ref_old, 1), dtype=np.float64)
+        else:
+            w_old_f = np.asarray(w_old_f, dtype=np.float64)
+        w_new_sub = np.full(len(X_new_t), float(M) / max(len(X_new_t), 1), dtype=np.float64)
         if N_ref_old + len(X_new_t) <= cap:
             X_ref_all = torch.cat([model._X_ref.to(dev), X_new_t], dim=0)
             Y_ref_all = torch.cat([model._Y_ref.to(dev), Y_new_t], dim=0)
+            w_ref_new = np.concatenate([w_old_f, w_new_sub])
         else:
             # Joint density-tempered exponential-clock selection (same physics as _choose_atlas):
             # old atlas points and new batch points compete purely by sqrt(cell_population),
-            # naturally absorbing sparse/novel regions without arbitrary quota caps.
+            # and kept atoms inherit exact cell-level population weights summing to N_total.
             X_pool = torch.cat([model._X_ref.to(dev), X_new_t], dim=0)
             Y_pool = torch.cat([model._Y_ref.to(dev), Y_new_t], dim=0)
+            w_pool = np.concatenate([w_old_f, w_new_sub])
             cells_pool = _assign_to_centroids(X_pool, model._ivf_centroids.to(dev)).cpu().numpy()
-            counts_pool = np.bincount(cells_pool, minlength=len(model._ivf_centroids))
+            n_cells = len(model._ivf_centroids)
+            counts_pool = np.bincount(cells_pool, minlength=n_cells)
             times = rng.standard_exponential(len(X_pool)) * np.sqrt(np.maximum(counts_pool[cells_pool], 1))
             pick = np.sort(np.argpartition(times, cap - 1)[:cap])
             pick_t = torch.as_tensor(pick, device=dev, dtype=torch.long)
             X_ref_all = X_pool[pick_t]
             Y_ref_all = Y_pool[pick_t]
+            cell_mass = np.bincount(cells_pool, weights=w_pool, minlength=n_cells)
+            pick_cells = cells_pool[pick]
+            pick_counts = np.bincount(pick_cells, minlength=n_cells)
+            w_ref_new = cell_mass[pick_cells] / np.maximum(pick_counts[pick_cells], 1).astype(np.float64)
+            w_sum_f = float(w_ref_new.sum())
+            if w_sum_f > 1e-12:
+                w_ref_new = w_ref_new * (float(w_pool.sum()) / w_sum_f)
 
         ivf_c = model._ivf_centroids.to(dev)
         ivf_a_all = _assign_to_centroids(X_ref_all, ivf_c)
@@ -494,12 +539,124 @@ def _partial_fit_frozen(model, X_new, *, atlas_size: int, n_update_epochs: int |
         model._sinkhorn_dual = None
         model._sinkhorn_gamma = 0.0
         model._ood_state = fit_ood_state(routed_idx, routed_d)
+        model._ref_ht_weights = w_ref_new
         model._k_eff = int(routed_idx.shape[1])
         model._n_ref = len(X_ref_all)
         _refresh_atlas_auxiliary(model, dev)
 
     model._dev_cache = None
     return model
+
+
+def _waterfill_ht_sample(
+    w_cat: np.ndarray,
+    cap: int,
+    rng: np.random.Generator,
+    *,
+    score: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact zero-constant Horvitz-Thompson water-filling PPS reservoir sample.
+
+    Solves sum_i min(1, c * s_i) == cap in closed form O(K log K) on inclusion scores
+    ``s_i`` (defaulting to population weights ``w_i``), draws an exact size-``cap``
+    systematic PPS sample with pi_i = min(1, c * s_i), and returns
+    ``(selected_indices, ht_weights)`` with ht_weights = w_i / pi_i so
+    E[sum_{i in S} ht_w_i f(x_i)] == sum_{i=1}^K w_i f(x_i) exactly.
+    """
+    w_arr = np.asarray(w_cat, dtype=np.float64)
+    if w_arr.ndim != 1:
+        raise ValueError(f"Expected 1-D weight vector, got shape {w_arr.shape}")
+    if int(cap) < 0:
+        raise ValueError(f"Expected non-negative cap, got {cap}")
+    if w_arr.size > 0 and (not np.all(np.isfinite(w_arr)) or np.any(w_arr < 0.0)):
+        raise ValueError("Weights must be finite and non-negative")
+    if score is not None:
+        s_arr = np.asarray(score, dtype=np.float64)
+        if s_arr.ndim != 1 or s_arr.size != w_arr.size:
+            raise ValueError(f"Expected 1-D score vector of length {w_arr.size}, got shape {s_arr.shape}")
+        if s_arr.size > 0 and (not np.all(np.isfinite(s_arr)) or np.any(s_arr < 0.0)):
+            raise ValueError("Scores must be finite and non-negative")
+    else:
+        s_arr = w_arr
+    k_n = int(w_arr.size)
+    cap_eff = min(int(cap), k_n)
+    if k_n == 0 or cap_eff == 0:
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64)
+    w_pos = np.maximum(w_arr, 1e-12)
+    if cap_eff == k_n:
+        return np.arange(k_n, dtype=np.int64), w_pos.copy()
+    s_pos = np.maximum(s_arr, 1e-12)
+    ord_i = np.argsort(s_pos, kind="mergesort")
+    ss = s_pos[ord_i]
+    cs = np.cumsum(ss)
+    c_sol = float(cap_eff) / float(cs[-1])
+    for j in range(k_n - 1, -1, -1):
+        rem_cap = float(cap_eff) - float(k_n - 1 - j)
+        if rem_cap <= 0.0:
+            continue
+        c_try = rem_cap / float(cs[j])
+        if c_try * ss[j] <= 1.0 + 1e-12 and (j == k_n - 1 or c_try * ss[j + 1] >= 1.0 - 1e-12):
+            c_sol = c_try
+            break
+    pi = np.minimum(1.0, c_sol * s_pos)
+    perm = rng.permutation(k_n)
+    cum = np.cumsum(pi[perm])
+    # Exact endpoint scaling eliminates any floating-point tie-block collision at u0 -> 1
+    cum = cum * (float(cap_eff) / float(cum[-1]))
+    u0 = float(rng.random())
+    targets = u0 + np.arange(cap_eff, dtype=np.float64)
+    picks = np.searchsorted(cum, targets, side="right").clip(0, k_n - 1)
+    # Guarantee strict uniqueness under extreme rounding edge cases
+    for idx_p in range(1, cap_eff):
+        if picks[idx_p] <= picks[idx_p - 1]:
+            picks[idx_p] = min(k_n - 1, picks[idx_p - 1] + 1)
+    for idx_p in range(cap_eff - 2, -1, -1):
+        if picks[idx_p] >= picks[idx_p + 1]:
+            picks[idx_p] = picks[idx_p + 1] - 1
+    sel = np.sort(perm[picks])
+    ht_w = w_pos[sel] / np.maximum(pi[sel], 1e-12)
+    return sel, ht_w
+
+
+
+def _sample_stratum_dt(
+    X_raw: np.ndarray,
+    w_arr: np.ndarray,
+    budget: int,
+    rng: np.random.Generator,
+    dev: torch.device,
+    metric: str,
+    alpha_seed: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Density-tempered water-filling Horvitz-Thompson sample within one stratum."""
+    k_n = int(len(w_arr))
+    b = min(max(int(budget), 0), k_n)
+    if b == 0 or k_n == 0:
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64)
+    if b >= k_n:
+        return np.arange(k_n, dtype=np.int64), np.asarray(w_arr, dtype=np.float64).copy()
+    with torch.no_grad():
+        if metric == "euclidean":
+            X_pre, _, _ = preprocess_fit(X_raw, metric)
+        else:
+            X_pre = np.asarray(X_raw, dtype=np.float32)
+        X_t = torch.as_tensor(X_pre, device=dev, dtype=torch.float32)
+        del X_pre
+        n_cells = max(1, min(k_n, max(4, k_n // 2), max(8, min(2048, math.isqrt(min(k_n, 1_500_000))))))
+        cb_centroids, assign_t, _ = density_tempered_seeding(
+            X_t, n_landmarks=n_cells, alpha=float(alpha_seed),
+            seed=int(rng.integers(0, 2**31 - 1)), n_lloyd=2,
+        )
+        assign_np = assign_t.cpu().numpy()
+        n_cb = len(cb_centroids)
+        del X_t, cb_centroids, assign_t
+    cell_mass = np.bincount(assign_np, weights=w_arr, minlength=n_cb).astype(np.float64)
+    score_dt = w_arr / np.power(np.maximum(cell_mass[assign_np], 1e-12), float(alpha_seed))
+    sel, w_sel = _waterfill_ht_sample(w_arr, b, rng, score=score_dt)
+    w_sum = float(w_sel.sum())
+    if w_sum > 1e-12:
+        w_sel = w_sel * (float(w_arr.sum()) / w_sum)
+    return sel, w_sel
 
 
 def _warm_relax_reference(
@@ -510,9 +667,11 @@ def _warm_relax_reference(
     atlas: bool,
     population_size: int | None,
     n_update_epochs: int | None,
+    mass_pt_np: np.ndarray | None = None,
+    f_new_frac: float = 0.0,
 ) -> None:
     """Warm-started Phase-B joint relaxation delegating to the unified meridian._run_optimization."""
-    from .meridian import _compute_barycenters, _intrinsic_dim_w2d, _run_optimization
+    from .meridian import _compute_barycenters, _intrinsic_dim_w2d, _operator_consistent_patch_centers, _run_optimization
     from .primitives import calibrate_hybrid_affinities
     from .geodesic import compute_developable_macro_metric
     from ._macro import macro_target
@@ -552,8 +711,11 @@ def _warm_relax_reference(
         )
     knn_idx_loc = knn_idx[:, :k_eff].contiguous()
     knn_dists_loc = knn_dists[:, :k_eff].contiguous()
+    mass_pt_t = (torch.as_tensor(mass_pt_np, device=dev, dtype=torch.float32) if mass_pt_np is not None else None)
+    if mass_pt_t is not None:
+        mass_pt_t = mass_pt_t * (float(N) / mass_pt_t.sum().clamp_min(1e-12))
     edge_src, edge_dst, edge_w, _ = calibrate_hybrid_affinities(
-        knn_idx, knn_dists, k_local=k_eff
+        knn_idx, knn_dists, k_local=k_eff, mass_pt=mass_pt_t,
     )
 
     d_lb, w_2d = _intrinsic_dim_w2d(knn_dists_loc, n_components=out_dim)
@@ -563,12 +725,12 @@ def _warm_relax_reference(
     macro_centroids, macro_assign, _ = density_tempered_seeding(
         X_t, n_landmarks=M_macro, alpha=model.alpha_seed, seed=model.seed + 5, n_lloyd=3
     )
-    lm_idx, B_vals, lm_mass = build_soft_barycenter_weights(X_t, macro_centroids, k_soft=4)
+    lm_idx, B_vals, lm_mass = build_soft_barycenter_weights(X_t, macro_centroids, k_soft=4, mass_pt=mass_pt_t)
 
     alpha_pt = None
     if model.use_geodesic and out_dim == 2:
         D_macro, alpha_geo, geo_diag = compute_developable_macro_metric(
-            macro_centroids, macro_assign, knn_idx_loc, lm_mass, X=X_t
+            macro_centroids, macro_assign, knn_idx_loc, lm_mass, X=X_t, mass_pt=mass_pt_t
         )
         sp_c = geo_diag.pop("_split_centroids", None)
         sp_a = geo_diag.pop("_split_assign", None)
@@ -578,7 +740,7 @@ def _warm_relax_reference(
                 macro_centroids = sp_c
                 macro_assign = sp_a
                 M_macro = int(macro_centroids.shape[0])
-                lm_idx, B_vals, lm_mass = build_soft_barycenter_weights(X_t, macro_centroids, k_soft=4)
+                lm_idx, B_vals, lm_mass = build_soft_barycenter_weights(X_t, macro_centroids, k_soft=4, mass_pt=mass_pt_t)
             alpha_pt = (B_vals * geo_diag["alpha_patch"].to(dev)[lm_idx]).sum(dim=1)
     else:
         with torch.no_grad():
@@ -635,14 +797,28 @@ def _warm_relax_reference(
                 flat = T_mat.reshape(-1)
                 order = torch.argsort(flat)
                 ranks = torch.empty_like(flat)
-                ranks[order] = torch.linspace(0.0, 1.0, flat.numel(), device=dev, dtype=torch.float32)
-                B_rk = ranks.view(N, L)
-                B_raw = torch.sqrt(T_mat + 1e-6)
-                B_rk = (B_rk - B_rk.mean()) / B_rk.std().clamp_min(1e-6)
-                B_raw = (B_raw - B_raw.mean()) / B_raw.std().clamp_min(1e-6)
                 hd_w = (1.0 - w_2d) * (1.0 - alpha_pair) if alpha_pt is not None else high_dim
-                B_tgt = (1.0 - hd_w) * B_raw + hd_w * B_rk
-                B_tgt = ((B_tgt - B_tgt.mean()) / B_tgt.std().clamp_min(1e-6)).contiguous()
+                if mass_pt_t is not None:
+                    wf_row = mass_pt_t / mass_pt_t.sum().clamp_min(1e-12)
+                    wf_flat = wf_row.unsqueeze(1).expand(N, L).reshape(-1)
+                    ws = wf_flat[order].double()
+                    ranks[order] = ((torch.cumsum(ws, dim=0) - 0.5 * ws) / ws.sum().clamp_min(1e-12)).to(flat.dtype)
+                    w2 = (wf_row / float(L)).unsqueeze(1)
+                    def _wz(mat: torch.Tensor) -> torch.Tensor:
+                        mu_m = (w2 * mat).sum()
+                        sd_m = torch.sqrt((w2 * (mat - mu_m).square()).sum() + 1e-12)
+                        return (mat - mu_m) / sd_m
+                    B_rk = _wz(ranks.view(N, L))
+                    B_raw = _wz(torch.sqrt(T_mat + 1e-6))
+                    B_tgt = _wz((1.0 - hd_w) * B_raw + hd_w * B_rk).contiguous()
+                else:
+                    ranks[order] = torch.linspace(0.0, 1.0, flat.numel(), device=dev, dtype=torch.float32)
+                    B_rk = ranks.view(N, L)
+                    B_raw = torch.sqrt(T_mat + 1e-6)
+                    B_rk = (B_rk - B_rk.mean()) / B_rk.std().clamp_min(1e-6)
+                    B_raw = (B_raw - B_raw.mean()) / B_raw.std().clamp_min(1e-6)
+                    B_tgt = (1.0 - hd_w) * B_raw + hd_w * B_rk
+                    B_tgt = ((B_tgt - B_tgt.mean()) / B_tgt.std().clamp_min(1e-6)).contiguous()
 
 
             m_w = lm_mass / lm_mass.sum().clamp_min(1e-12)
@@ -651,9 +827,37 @@ def _warm_relax_reference(
             has_patch = bool((w_p_sum > 1e-12).item()) and M_macro >= 4
             if has_patch:
                 W_p = W_p / w_p_sum
-                D_p_safe = torch.where(finite_macro, D_macro, torch.zeros_like(D_macro))
+                D_patch_target = D_macro
+                med_d_macro_fit = med_d_macro
+                if comp <= 0.0 and (1.0 - float(w_2d)) > 1e-6:
+                    c_eff = _operator_consistent_patch_centers(
+                        X_t, macro_centroids, lm_idx, B_vals, lm_mass, float(w_2d), mass_pt=mass_pt_t
+                    )
+                    D_soft = torch.cdist(c_eff, c_eff, compute_mode="donot_use_mm_for_euclid_dist")
+                    D_soft.fill_diagonal_(0.0)
+                    if alpha_pt is None and float(alpha_geo) <= 0.0:
+                        D_patch_target = torch.where(finite_macro, D_soft, D_macro)
+                    else:
+                        ap_raw = geo_diag.get("alpha_patch") if isinstance(geo_diag, dict) else None
+                        if ap_raw is not None and int(ap_raw.shape[0]) == int(M_macro):
+                            a_p = ap_raw.to(device=dev, dtype=D_macro.dtype)
+                            a_p = torch.where(torch.isfinite(a_p), a_p, torch.zeros_like(a_p)).clamp(0.0, 1.0)
+                        else:
+                            a_g = float(max(0.0, min(1.0, alpha_geo))) if math.isfinite(float(alpha_geo)) else 0.0
+                            a_p = torch.full((int(M_macro),), a_g, device=dev, dtype=D_macro.dtype)
+                        a_ij = torch.sqrt(a_p.unsqueeze(1) * a_p.unsqueeze(0))
+                        D_amb = torch.cdist(macro_centroids, macro_centroids, compute_mode="donot_use_mm_for_euclid_dist")
+                        D_amb.fill_diagonal_(0.0)
+                        D_m_fin = torch.where(finite_macro, D_macro, D_amb)
+                        D_patch_target = torch.clamp(D_m_fin + (1.0 - a_ij) * (D_soft - D_amb), min=0.0)
+                        D_patch_target.fill_diagonal_(0.0)
+                        D_patch_target = torch.where(finite_macro, D_patch_target, D_macro)
+                    _dm_f = D_patch_target[finite_macro & (D_patch_target > 1e-6)]
+                    if _dm_f.numel() > 0:
+                        med_d_macro_fit = float(torch.median(_dm_f).item())
+                D_p_safe = torch.where(finite_macro, D_patch_target, torch.zeros_like(D_patch_target))
                 Bp_lin = torch.sqrt(D_p_safe + 1e-6)
-                Bp_log = torch.log1p(torch.sqrt(D_p_safe / max(med_d_macro, 1e-6) + 1e-6))
+                Bp_log = torch.log1p(torch.sqrt(D_p_safe / max(med_d_macro_fit, 1e-6) + 1e-6))
                 mu_l = (W_p * Bp_lin).sum(); sig_l = torch.sqrt((W_p * (Bp_lin - mu_l).square()).sum() + 1e-12)
                 mu_g = (W_p * Bp_log).sum(); sig_g = torch.sqrt((W_p * (Bp_log - mu_g).square()).sum() + 1e-12)
                 Bp_comb = (1.0 - high_dim) * ((Bp_lin - mu_l) / sig_l) + high_dim * ((Bp_log - mu_g) / sig_g)
@@ -666,7 +870,17 @@ def _warm_relax_reference(
                     W_comp = (m_tilde.unsqueeze(1) * m_tilde.unsqueeze(0)) * finite_macro.to(torch.float32)
                     W_comp.fill_diagonal_(0.0)
 
-        n_steps = max(40, min(160, int(model.n_epochs // 4))) if n_update_epochs is None else max(1, int(n_update_epochs))
+        base_steps = max(40, min(160, int(model.n_epochs // 4)))
+        if n_update_epochs is not None:
+            n_steps = max(1, int(n_update_epochs))
+        elif f_new_frac > 0.0:
+            # Smoothly interpolate warm-relax iteration budget by new-population fraction (zero early exaggeration)
+            n_steps = max(base_steps, int(round(base_steps + float(f_new_frac) * max(0, int(model.n_epochs) - base_steps))))
+        else:
+            n_steps = base_steps
+        n_early_w = 0
+        warm_flag = True
+        ramp_w = 1.0
         R0 = float(getattr(model, "_R0", model.init_radius))
         Y = _run_optimization(
             Y=Y, N=N, out_dim=out_dim, dev=dev,
@@ -675,17 +889,18 @@ def _warm_relax_reference(
             lm_pts=lm_pts, B_tgt=B_tgt, pop_state=pop_state,
             has_patch=has_patch, W_p=W_p, Bp_mat=Bp_mat, inv_m_norm=inv_m_norm,
             comp=comp, target_comp=target_comp, W_comp=W_comp,
-            n_total=n_steps, n_early=0, ramp_steps=1.0,
+            n_total=n_steps, n_early=n_early_w, ramp_steps=ramp_w,
             early_exag=float(model.early_exag), gamma_macro=float(model.gamma_macro),
             grid_size=model.grid_size, core=bool(model.core), seed=int(model.seed),
-            warm_start=True, self_stop_tol=5e-4,
+            warm_start=warm_flag, self_stop_tol=5e-4, mass_pt=mass_pt_t,
         )
 
         if not atlas and N >= 4:
             from ._charts import refine_on_device
             Y = refine_on_device(X_t, Y, k_eff, steps=None, w_iso=None)
 
-        Z_final = _compute_barycenters(Y, lm_idx, B_vals, lm_mass)
+        B_vals_zf = (B_vals * mass_pt_t.unsqueeze(1)) if mass_pt_t is not None else B_vals
+        Z_final = _compute_barycenters(Y, lm_idx, B_vals_zf, lm_mass)
         zn = (Z_final * Z_final).sum(dim=1)
         zd = torch.sqrt(torch.clamp(zn.unsqueeze(1) + zn.unsqueeze(0) - 2.0 * (Z_final @ Z_final.T), min=0.0))
         R0_final = float(torch.median(zd[zd > 1e-6]).item()) if (zd > 1e-6).any() else R0
@@ -694,7 +909,11 @@ def _warm_relax_reference(
     model._sinkhorn_dual = None
     model._sinkhorn_gamma = 0.0
     if atlas:
-        from ._atlas import fit_routes
+        from ._atlas import fit_routes, fit_atlas_sinkhorn_dual, fit_atlas_sinkhorn_gamma
+        model._sinkhorn_dual = fit_atlas_sinkhorn_dual(
+            knn_idx, knn_dists, sample_weights=mass_pt_t, k_tau=k_eff
+        ).cpu()
+        model._sinkhorn_gamma = fit_atlas_sinkhorn_gamma(knn_idx_loc, knn_dists_loc)
         links, knn_idx_loc, knn_dists_loc = fit_routes(X_t, ivf_centroids, ivf_assign, knn_idx_loc, n_probe_eff)
         model._list_links = links.cpu()
     model._ood_state = fit_ood_state(knn_idx_loc, knn_dists_loc)
@@ -712,6 +931,152 @@ def _warm_relax_reference(
     model._med_d_macro = med_d_macro
     model._R0 = R0_final
     model._dev_cache = None
+
+
+
+def _anchor_nn_sq(X_c: torch.Tensor) -> torch.Tensor:
+    """Exact float64 local 2-NN squared spacing per anchor, floored at 1e-4 * median(pos)."""
+    na = int(X_c.shape[0])
+    dev = X_c.device
+    if na <= 1:
+        return torch.ones(na, device=dev, dtype=torch.float64)
+    k_t = min(2, na - 1)
+    chunk = max(512, min(8192, 32_000_000 // max(na, 1)))
+    nn_sq = torch.empty(na, device=dev, dtype=torch.float64)
+    for start in range(0, na, chunk):
+        end = min(start + chunk, na)
+        d2 = torch.cdist(X_c[start:end], X_c).square()
+        rows = torch.arange(end - start, device=dev)
+        d2[rows, rows + start] = float("inf")
+        vals, _ = torch.topk(d2, k=k_t, dim=1, largest=False)
+        nn_sq[start:end] = vals[:, -1]
+    pos = nn_sq[nn_sq > 0.0]
+    med_pos = float(torch.median(pos).item()) if pos.numel() > 0 else 1.0
+    floor_v = max(1e-4 * med_pos, 1e-30)
+    return nn_sq.clamp_min(floor_v)
+
+
+def _local_anchor_warp(
+    Y_pts: np.ndarray,
+    a0_np: np.ndarray,
+    a2_np: np.ndarray,
+    dev: torch.device,
+    *,
+    kw: int = 12,
+) -> np.ndarray:
+    """Closed-form Variance-Preserving Global Procrustes + Cauchy-Bilateral Local Similarity MLS
+    with Bessel-corrected weighted residual variance Wiener coherence gating.
+
+    Single closed-form pass (zero iterations, zero regime switches, exact shift/scale/rotation
+    equivariance in 2-D and d >= 3).
+    """
+    n_pts = len(Y_pts)
+    na = len(a0_np)
+    if n_pts == 0 or na == 0:
+        return Y_pts.copy()
+    if na == 1:
+        delta0 = np.asarray(a2_np[0:1], dtype=np.float64) - np.asarray(a0_np[0:1], dtype=np.float64)
+        return (np.asarray(Y_pts, dtype=np.float64) + delta0).astype(Y_pts.dtype, copy=False)
+
+    out = np.empty_like(Y_pts)
+    with torch.no_grad():
+        a0 = torch.as_tensor(a0_np, device=dev, dtype=torch.float64)
+        a2 = torch.as_tensor(a2_np, device=dev, dtype=torch.float64)
+        d = int(a0.shape[1])
+        mu0 = a0.mean(dim=0, keepdim=True)
+        mu2 = a2.mean(dim=0, keepdim=True)
+        a0c = a0 - mu0
+        a2c = a2 - mu2
+        v0 = float((a0c * a0c).sum().item())
+        v2 = float((a2c * a2c).sum().item())
+        if v0 > 1e-30 and v2 > 1e-30:
+            U_g, _, Vh_g = torch.linalg.svd(a0c.T @ a2c)
+            det_g = torch.linalg.det(U_g @ Vh_g)
+            s_fix = torch.ones(d, device=dev, dtype=torch.float64)
+            s_fix[-1] = torch.where(det_g < 0.0, -1.0, 1.0)
+            R_g = (U_g * s_fix) @ Vh_g
+            M_g = math.sqrt(v2 / v0) * R_g
+        else:
+            M_g = torch.eye(d, device=dev, dtype=torch.float64)
+
+        chunk = max(1024, min(32768, 64_000_000 // max(na, 1)))
+        if na < d + 1 or v0 <= 1e-30:
+            for start in range(0, n_pts, chunk):
+                sl = slice(start, min(start + chunk, n_pts))
+                yqc = torch.as_tensor(Y_pts[sl], device=dev, dtype=torch.float64) - mu0
+                out[sl] = (mu2 + yqc @ M_g).cpu().numpy().astype(Y_pts.dtype, copy=False)
+            return out
+
+        nn_a0 = _anchor_nn_sq(a0c)
+        nn_a2 = _anchor_nn_sq(a2c)
+        scale_g2 = (v2 / v0) if v2 > 1e-30 else 1.0
+        tau_g = float(torch.median(nn_a0).item()) * scale_g2
+        eps_r = max(1e-4 * tau_g, 1e-30)
+        a0c_g = a0c @ M_g
+        kw_eff = min(int(kw), na)
+        kw_f = float(kw_eff)
+        eye_d = torch.eye(d, device=dev, dtype=torch.float64).unsqueeze(0) if d != 2 else None
+
+        for start in range(0, n_pts, chunk):
+            sl = slice(start, min(start + chunk, n_pts))
+            yqc = torch.as_tensor(Y_pts[sl], device=dev, dtype=torch.float64) - mu0
+            d2_all = torch.cdist(yqc, a0c).square()
+            _, idx = torch.topk(d2_all, k=kw_eff, dim=1, largest=False)
+            p_nb = a0c[idx]
+            p_nb_g = a0c_g[idx]
+            q_nb = a2c[idx]
+
+            vals = (yqc.unsqueeze(1) - p_nb).square().sum(dim=2)
+            d2_q0 = (q_nb - q_nb[:, :1, :]).square().sum(dim=2)
+            sig0 = torch.minimum(
+                vals[:, -1:], kw_f * torch.maximum(vals[:, :1], nn_a0[idx[:, 0]].unsqueeze(1))
+            ).clamp_min(1e-30)
+            sig2 = (kw_f * nn_a2[idx[:, 0]].unsqueeze(1)).clamp_min(1e-30)
+            w = torch.exp(-(vals - vals[:, :1]) / sig0) / (1.0 + d2_q0 / sig2).square()
+            w = w / w.sum(dim=1, keepdim=True).clamp_min(1e-30)
+
+            p_star_g = (w.unsqueeze(2) * p_nb_g).sum(dim=1)
+            q_star = (w.unsqueeze(2) * q_nb).sum(dim=1)
+            dp_g = p_nb_g - p_star_g.unsqueeze(1)
+            dq = q_nb - q_star.unsqueeze(1)
+            y_base_c = yqc @ M_g
+            dy_g = y_base_c - p_star_g
+            mu_pg = (w * dp_g.square().sum(dim=2)).sum(dim=1)
+
+            if d == 2:
+                c_re = (w * (dp_g[:, :, 0] * dq[:, :, 0] + dp_g[:, :, 1] * dq[:, :, 1])).sum(dim=1)
+                c_im = (w * (dp_g[:, :, 0] * dq[:, :, 1] - dp_g[:, :, 1] * dq[:, :, 0])).sum(dim=1)
+                denom = mu_pg + eps_r
+                a_loc = (c_re + eps_r) / denom
+                b_loc = c_im / denom
+                y_mls_c = q_star + torch.stack(
+                    [a_loc * dy_g[:, 0] - b_loc * dy_g[:, 1], b_loc * dy_g[:, 0] + a_loc * dy_g[:, 1]], dim=1
+                )
+                dq_hat = torch.stack(
+                    [
+                        a_loc.unsqueeze(1) * dp_g[:, :, 0] - b_loc.unsqueeze(1) * dp_g[:, :, 1],
+                        b_loc.unsqueeze(1) * dp_g[:, :, 0] + a_loc.unsqueeze(1) * dp_g[:, :, 1],
+                    ],
+                    dim=2,
+                )
+            else:
+                H = torch.einsum("bk,bki,bkj->bij", w, dp_g, dq) + eps_r * eye_d
+                U_l, S_l, Vh_l = torch.linalg.svd(H)
+                det_l = torch.linalg.det(U_l @ Vh_l)
+                sgn = torch.ones((len(yqc), d), device=dev, dtype=torch.float64)
+                sgn[:, -1] = torch.where(det_l < 0.0, -1.0, 1.0)
+                R_l = torch.einsum("bik,bk,bkj->bij", U_l, sgn, Vh_l)
+                s_loc = (S_l * sgn).sum(dim=1) / (mu_pg + float(d) * eps_r)
+                y_mls_c = q_star + s_loc.unsqueeze(1) * torch.einsum("bi,bij->bj", dy_g, R_l)
+                dq_hat = s_loc[:, None, None] * torch.einsum("bki,bij->bkj", dp_g, R_l)
+
+            v_num = (w * (dq - dq_hat).square().sum(dim=2)).sum(dim=1)
+            v_res = v_num / (1.0 - (w * w).sum(dim=1)).clamp_min(1e-30)
+            e_sig = (q_star - p_star_g).square().sum(dim=1)
+            gamma = (e_sig / (e_sig + v_res).clamp_min(1e-30)).square()
+            y_out_c = (1.0 - gamma).unsqueeze(1) * y_base_c + gamma.unsqueeze(1) * y_mls_c
+            out[sl] = (mu2 + y_out_c).cpu().numpy().astype(Y_pts.dtype, copy=False)
+    return out
 
 
 def _partial_fit_joint(model, X_new, *, n_update_epochs: int | None, atlas_size: int) -> object:
@@ -743,6 +1108,7 @@ def _partial_fit_joint(model, X_new, *, n_update_epochs: int | None, atlas_size:
     if not getattr(model, "_is_atlas", False) and (N_old + M) <= atlas_size and len(X_old_ref) == N_old:
         X_all = np.concatenate([X_old_ref, X_new_arr], axis=0)
         Y_init = np.concatenate([Y_old, Y_new_init], axis=0)
+        model._ref_ht_weights = np.ones(len(X_all), dtype=np.float64)
         _warm_relax_reference(model, X_all, Y_init, atlas=False, population_size=len(X_all), n_update_epochs=steps)
         return model
 
@@ -751,58 +1117,89 @@ def _partial_fit_joint(model, X_new, *, n_update_epochs: int | None, atlas_size:
     N_total = N_old + M
     rng = np.random.default_rng(model.seed + N_total)
     N_ref_old = len(X_old_ref)
+    w_old = getattr(model, "_ref_ht_weights", None)
+    if w_old is None or len(w_old) != N_ref_old:
+        w_old = np.full(N_ref_old, float(N_old) / max(N_ref_old, 1), dtype=np.float64)
+    else:
+        w_old = np.asarray(w_old, dtype=np.float64)
+    w_new = np.ones(M, dtype=np.float64)
+    f_new_frac = float(M) / max(float(w_old.sum()) + float(M), 1.0)
     if N_ref_old + M <= cap:
         keep_idx = np.arange(N_ref_old)
         add_idx = np.arange(M)
+        w_atlas = np.concatenate([w_old, w_new])
     else:
-        prop = int(round(cap * float(M) / float(N_total)))
-        n_add = min(M, max(prop, min(M, cap // 10)), cap // 2)
-        n_keep = min(N_ref_old, cap - n_add)
-        keep_idx = np.sort(rng.choice(N_ref_old, size=n_keep, replace=False))
-        add_idx = np.sort(rng.choice(M, size=n_add, replace=False))
+        w_old_tot = max(float(w_old.sum()), 1e-12)
+        w_new_tot = max(float(w_new.sum()), 1e-12)
+        p_exp = 1.0 - float(model.alpha_seed)
+        share_new = (w_new_tot ** p_exp) / (w_old_tot ** p_exp + w_new_tot ** p_exp)
+        min_b_new = max(1 if (M > 0 and cap >= 2 and N_ref_old >= cap) else 0, cap - N_ref_old)
+        max_b_new = min(M, cap - 1) if (N_ref_old >= 1 and cap >= 2) else min(M, cap)
+        b_new = int(np.clip(int(round(cap * share_new)), min_b_new, max(min_b_new, max_b_new)))
+        b_old = cap - b_new
+        keep_idx, w_keep = _sample_stratum_dt(
+            X_old_ref, w_old, b_old, rng, dev, metric, float(model.alpha_seed)
+        )
+        add_idx, w_add = _sample_stratum_dt(
+            X_new_arr, w_new, b_new, rng, dev, metric, float(model.alpha_seed)
+        )
+        w_atlas = np.concatenate([w_keep, w_add])
+    model._ref_ht_weights = w_atlas
 
     Y_ref_old_kept = model._Y_ref.numpy()[keep_idx].copy()
     X_atlas = np.concatenate([X_old_ref[keep_idx], X_new_arr[add_idx]], axis=0)
     Y_atlas_init = np.concatenate([Y_ref_old_kept, Y_new_init[add_idx]], axis=0)
 
-    _warm_relax_reference(model, X_atlas, Y_atlas_init, atlas=True, population_size=N_total, n_update_epochs=steps)
-
-    # Smoothly transfer atlas displacement (Y_ref_new[:n_keep] - Y_ref_old_kept) onto Y_old via k-NN in 2D
-    n_keep = len(keep_idx)
-    delta_kept = model._Y_ref.numpy()[:n_keep] - Y_ref_old_kept
-    # Use a compact sub-grid of up to 4096 anchor points in 2D for smooth O(N_old) warp
-    step_sub = max(1, n_keep // 4096)
-    anc_y = torch.as_tensor(Y_ref_old_kept[::step_sub], device=dev, dtype=torch.float32)
-    anc_d = torch.as_tensor(delta_kept[::step_sub], device=dev, dtype=torch.float32)
-    anc_n = (anc_y * anc_y).sum(dim=1)
-    k_w = min(8, len(anc_y))
-    Y_old_updated = np.empty_like(Y_old)
-    with torch.no_grad():
-        for start in range(0, N_old, 65536):
-            sl = slice(start, min(start + 65536, N_old))
-            yq = torch.as_tensor(Y_old[sl], device=dev, dtype=torch.float32)
-            d2 = torch.clamp((yq * yq).sum(1, keepdim=True) + anc_n.unsqueeze(0) - 2.0 * (yq @ anc_y.T), min=0.0)
-            vals, idx_w = torch.topk(d2, k=k_w, dim=1, largest=False)
-            sig = vals[:, -1:].clamp_min(1e-6)
-            w = torch.exp(-vals / sig)
-            w = w / w.sum(dim=1, keepdim=True).clamp_min(1e-8)
-            shift = (w[:, :, None] * anc_d[idx_w]).sum(dim=1)
-            Y_old_updated[sl] = (yq + shift).cpu().numpy()
+    _warm_relax_reference(
+        model, X_atlas, Y_atlas_init, atlas=True, population_size=N_total,
+        n_update_epochs=steps, mass_pt_np=w_atlas.astype(np.float32), f_new_frac=f_new_frac,
+    )
 
     from .megascale import project_atlas
     from ._charts import refine
-    Y_new_proj = project_atlas(model, X_new, diagnostics=False)["Y"]
-    if M >= 4:
-        Y_new_proj = refine(
-            X_new, Y_new_proj, model._k_eff, None, dev,
-            model._x_mean, model._x_scale, metric=metric, w_iso=None,
-        )
-        n_add_atlas = len(add_idx)
-        if n_add_atlas > 0 and model._Y_ref.shape[0] == n_keep + n_add_atlas:
-            y_ref_np = model._Y_ref.numpy().copy()
-            y_ref_np[n_keep:] = Y_new_proj[add_idx]
-            model._Y_ref = torch.from_numpy(y_ref_np)
-    model.embedding_ = np.concatenate([Y_old_updated, Y_new_proj], axis=0)
+    n_keep = len(keep_idx)
+    n_add_atlas = len(add_idx)
+    if N_ref_old == N_old:
+        # All old features are still in memory: project and refine old and new cells symmetrically
+        # through the updated atlas instead of warping old cells from sparse surviving anchors.
+        X_all_proj = np.concatenate([X_old_ref, X_new_arr], axis=0)
+        if metric != "euclidean":
+            X_all_proj = X_all_proj.astype(np.float32, copy=False)
+        Y_all_proj = project_atlas(model, X_all_proj, diagnostics=False)["Y"]
+        if len(X_all_proj) >= 4:
+            Y_all_proj = refine(
+                X_all_proj, Y_all_proj, model._k_eff, None, dev,
+                model._x_mean, model._x_scale, metric=metric, w_iso=None,
+            )
+            if model._Y_ref.shape[0] == n_keep + n_add_atlas:
+                y_ref_np = model._Y_ref.numpy().copy()
+                if n_keep > 0:
+                    y_ref_np[:n_keep] = Y_all_proj[keep_idx]
+                if n_add_atlas > 0:
+                    y_ref_np[n_keep:] = Y_all_proj[N_old + add_idx]
+                model._Y_ref = torch.from_numpy(y_ref_np)
+        model.embedding_ = Y_all_proj
+    else:
+        # Model was already an atlas (old non-atlas features are not stored): transfer smooth 2-D
+        # displacement from surviving anchors onto Y_old, and project+refine X_new onto the new atlas.
+        if n_keep == 0:
+            Y_old_updated = Y_old
+        else:
+            a2_full = model._Y_ref.numpy()[:n_keep]
+            step_sub = max(1, n_keep // 4096)
+            Y_old_updated = _local_anchor_warp(Y_old, Y_ref_old_kept[::step_sub], a2_full[::step_sub], dev)
+
+        Y_new_proj = project_atlas(model, X_new, diagnostics=False)["Y"]
+        if M >= 4:
+            Y_new_proj = refine(
+                X_new, Y_new_proj, model._k_eff, None, dev,
+                model._x_mean, model._x_scale, metric=metric, w_iso=None,
+            )
+            if n_add_atlas > 0 and model._Y_ref.shape[0] == n_keep + n_add_atlas:
+                y_ref_np = model._Y_ref.numpy().copy()
+                y_ref_np[n_keep:] = Y_new_proj[add_idx]
+                model._Y_ref = torch.from_numpy(y_ref_np)
+        model.embedding_ = np.concatenate([Y_old_updated, Y_new_proj], axis=0)
     model._dev_cache = None
     return model
 

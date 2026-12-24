@@ -70,3 +70,42 @@ def test_partial_fit_frozen_cuda_large_batch_uses_fft2d_not_rff(monkeypatch):
     assert np.array_equal(m.embedding_[: len(X0)], Y0)
     assert fft_calls[0] == 6, f"Expected 6 fft_cauchy_repulsion_2d calls on CUDA M=1200, got {fft_calls[0]}"
     assert rff_calls[0] == 0, f"Unexpected rff_cauchy_repulsion_nd calls on 2D CUDA: {rff_calls[0]}"
+
+
+def test_frozen_ref_field_outlier_robust_grid_resolution():
+    """Single far outlier in Y_ref must not coarsen the grid over the main atlas body."""
+    import torch
+    from meridian._incremental import _FrozenRefField2D
+    from meridian.primitives import fft_cauchy_repulsion_2d
+
+    rng = np.random.default_rng(11)
+    Y_ref = rng.normal(0.0, 2.0, (2000, 2)).astype(np.float32)
+    Y_ref[0] = np.array([500.0, 500.0], dtype=np.float32)
+    Y_new = rng.normal(0.0, 2.0, (64, 2)).astype(np.float32)
+    Y_ref_t = torch.as_tensor(Y_ref)
+    Y_new_t = torch.as_tensor(Y_new)
+    fld = _FrozenRefField2D(Y_ref_t, Y_new_t, grid_size=256, core=False)
+    assert fld.h < 0.25, f"Outlier coarsened _FrozenRefField2D cell size: h={fld.h:.3f}"
+    F_fr, _ = fld.repulsion_on_new(Y_new_t, beta_rep=1.0, lr=0.0)
+    F_full, _ = fft_cauchy_repulsion_2d(torch.cat([Y_ref_t, Y_new_t], dim=0), grid_size=256, beta_rep=1.0)
+    F_ref_q = F_full[len(Y_ref):]
+    rel_err = float((F_fr - F_ref_q).norm() / F_ref_q.norm().clamp_min(1e-12))
+    assert rel_err < 0.08, f"Outlier degraded _FrozenRefField2D force accuracy: rel_err={rel_err:.3f}"
+
+
+def test_frozen_ref_field_no_rebuild_storm_on_small_far_ood_batch():
+    """M < 0.001 * N_ref far OOD batch must not trigger per-epoch FFT rebuilds."""
+    from meridian._incremental import _FrozenRefField2D
+    rng = np.random.default_rng(13)
+    Y_ref = torch.as_tensor(rng.normal(0.0, 1.0, (25000, 2)), dtype=torch.float32)
+    Y_new = torch.as_tensor(rng.normal(50.0, 0.5, (20, 2)), dtype=torch.float32)
+    fld = _FrozenRefField2D(Y_ref, Y_new, grid_size=64, core=False)
+    calls = {"n": 0}
+    orig_build = fld._build
+    def _spy(yn):
+        calls["n"] += 1
+        return orig_build(yn)
+    fld._build = _spy
+    for _ in range(10):
+        fld.repulsion_on_new(Y_new, beta_rep=1.0, lr=0.0)
+    assert calls["n"] == 0, f"Expected 0 stationary rebuilds, got {calls['n']}"

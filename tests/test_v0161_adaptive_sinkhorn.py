@@ -110,8 +110,11 @@ def test_sinkhorn_gamma_save_load_roundtrip_legacy_fallback_and_partial_fit(tmp_
     m.partial_fit(Xq, freeze_reference=True)
     assert np.array_equal(m.embedding_[: len(X)], Y0)
     m_j = MERIDIAN.load(str(ckpt))
+    old_dual_j = m_j._sinkhorn_dual.clone()
     m_j.partial_fit(Xq, freeze_reference=False, n_update_epochs=10)
-    assert m_j._sinkhorn_dual is None and float(m_j._sinkhorn_gamma) == 0.0
+    assert m_j._sinkhorn_dual is not None and len(m_j._sinkhorn_dual) == len(m_j._X_ref)
+    assert not torch.equal(m_j._sinkhorn_dual, old_dual_j)
+    assert 0.0 < float(m_j._sinkhorn_gamma) < 1.0
 
 
 def test_coord_eq_all_columns_duplicate_symmetry_and_non_col0_self_match():

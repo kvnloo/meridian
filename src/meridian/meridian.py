@@ -118,6 +118,31 @@ def _macro_cauchy_grad(
     return grad_Z, R0
 
 
+def _operator_consistent_patch_centers(
+    X_t: torch.Tensor,
+    macro_centroids: torch.Tensor,
+    lm_idx: torch.Tensor,
+    B_vals: torch.Tensor,
+    lm_mass: torch.Tensor,
+    w_iso: float,
+    mass_pt: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Zero-constant operator-consistent high-D patch centers matching Z_live = B_w^T Y / m.
+
+    Blends exact hard Voronoi ``macro_centroids`` (weight ``w_iso``) with the 4-NN soft
+    barycenters ``_compute_barycenters(X_t, lm_idx, B_vals_w, lm_mass)`` (weight ``1 - w_iso``),
+    where ``w_iso = min(1, (d / d_hat)^d)`` is MERIDIAN's existing Levina-Bickel intrinsic-
+    dimension weight and ``B_vals_w = B_vals * mass_pt[:, None]`` when ``mass_pt`` is present
+    so every patch barycenter is an exact convex combination summing to 1.
+    """
+    hd_w = max(0.0, 1.0 - float(w_iso))
+    if hd_w <= 1e-6 or int(X_t.shape[0]) < 4:
+        return macro_centroids
+    B_w = B_vals if mass_pt is None else (B_vals * mass_pt.unsqueeze(1))
+    z_bary = _compute_barycenters(X_t, lm_idx, B_w, lm_mass)
+    return float(w_iso) * macro_centroids + hd_w * z_bary
+
+
 def _intrinsic_dim_w2d(
     knn_dists: torch.Tensor, valid: torch.Tensor | None = None, n_components: int = 2
 ) -> tuple[float, float]:
@@ -1111,6 +1136,7 @@ class MERIDIAN:
 
             knn_idx_loc = knn_idx[:, :k_eff].contiguous()
             knn_dists_loc = knn_dists[:, :k_eff].contiguous()
+            self._ref_ht_weights = None if atlas else np.ones(N, dtype=np.float64)
             if atlas:
                 from ._atlas import fit_atlas_sinkhorn_dual, fit_atlas_sinkhorn_gamma
                 self._sinkhorn_dual = fit_atlas_sinkhorn_dual(
@@ -1276,7 +1302,35 @@ class MERIDIAN:
 
             pop_state = None
             if use_global:
+                D_macro_fit = D_macro
+                med_d_macro_fit = med_d_macro
                 if X_t is not None and comp == 0.0 and M_macro >= 4:
+                    if (1.0 - float(w_2d)) > 1e-6:
+                        c_eff = _operator_consistent_patch_centers(
+                            X_t, macro_centroids, lm_idx, B_vals, lm_mass, float(w_2d), mass_pt=mass_pt_t
+                        )
+                        D_soft = torch.cdist(c_eff, c_eff, compute_mode="donot_use_mm_for_euclid_dist")
+                        D_soft.fill_diagonal_(0.0)
+                        if alpha_pt is None and float(alpha_geo) <= 0.0:
+                            D_macro_fit = torch.where(finite_macro, D_soft, D_macro)
+                        else:
+                            ap_raw = geo_diag.get("alpha_patch") if isinstance(geo_diag, dict) else None
+                            if ap_raw is not None and int(ap_raw.shape[0]) == int(M_macro):
+                                a_p = ap_raw.to(device=dev, dtype=D_macro.dtype)
+                                a_p = torch.where(torch.isfinite(a_p), a_p, torch.zeros_like(a_p)).clamp(0.0, 1.0)
+                            else:
+                                a_g = float(max(0.0, min(1.0, alpha_geo))) if math.isfinite(float(alpha_geo)) else 0.0
+                                a_p = torch.full((int(M_macro),), a_g, device=dev, dtype=D_macro.dtype)
+                            a_ij = torch.sqrt(a_p.unsqueeze(1) * a_p.unsqueeze(0))
+                            D_amb = torch.cdist(macro_centroids, macro_centroids, compute_mode="donot_use_mm_for_euclid_dist")
+                            D_amb.fill_diagonal_(0.0)
+                            D_m_fin = torch.where(finite_macro, D_macro, D_amb)
+                            D_macro_fit = torch.clamp(D_m_fin + (1.0 - a_ij) * (D_soft - D_amb), min=0.0)
+                            D_macro_fit.fill_diagonal_(0.0)
+                            D_macro_fit = torch.where(finite_macro, D_macro_fit, D_macro)
+                        _dm_f = D_macro_fit[finite_macro & (D_macro_fit > 1e-6)]
+                        if _dm_f.numel() > 0:
+                            med_d_macro_fit = float(torch.median(_dm_f).item())
                     from ._population import build_population_state
                     pop_state = build_population_state(
                         X_t=X_t, D_init=(D_init if alpha_pt is not None else None),
@@ -1370,9 +1424,9 @@ class MERIDIAN:
                 has_patch = bool((w_p_sum > 1e-12).item()) and M_macro >= 4
                 if has_patch:
                     W_p = W_p / w_p_sum
-                    D_p_safe = torch.where(finite_macro, D_macro, torch.zeros_like(D_macro))
+                    D_p_safe = torch.where(finite_macro, D_macro_fit, torch.zeros_like(D_macro_fit))
                     Bp_lin = torch.sqrt(D_p_safe + 1e-6)
-                    Bp_log = torch.log1p(torch.sqrt(D_p_safe / max(med_d_macro, 1e-6) + 1e-6))
+                    Bp_log = torch.log1p(torch.sqrt(D_p_safe / max(med_d_macro_fit, 1e-6) + 1e-6))
                     mu_l = (W_p * Bp_lin).sum(); sig_l = torch.sqrt((W_p * (Bp_lin - mu_l).square()).sum() + 1e-12)
                     mu_g = (W_p * Bp_log).sum(); sig_g = torch.sqrt((W_p * (Bp_log - mu_g).square()).sum() + 1e-12)
                     Bp_comb = (1.0 - high_dim) * ((Bp_lin - mu_l) / sig_l) + high_dim * ((Bp_log - mu_g) / sig_g)

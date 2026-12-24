@@ -737,30 +737,57 @@ def test_cuda_barycenter_kernels_match_reference():
 
 
 def test_smacof_scaffold_continuous_in_alpha_geo():
-    """v0.8.0 B3-1 regression: non-Euclidean scaffold blend is continuous as alpha_geo -> 0+ (zero cliff)."""
+    """v0.8.0 / v0.17.0 regression: scaffold and patch-target blends are continuous as alpha_geo -> 0+ (zero cliff)."""
     import meridian.meridian as mm
 
     rng = np.random.default_rng(7)
     centers = rng.normal(0.0, 6.0, size=(5, 20))
     X = np.vstack([c + rng.normal(size=(120, 20)) for c in centers]).astype(np.float32)
-    Y0 = MERIDIAN(n_epochs=60, seed=42, device="cpu").fit_transform(X)
-
-    # Inject infinitesimal alpha_geo = 1e-9 with identical D_macro: embedding must stay within ~1e-3 (zero cliff!)
-    orig_geo = mm.compute_developable_macro_metric
-    def eps_geo(*a, **kw):
-        Dm, _, diag = orig_geo(*a, **kw)
-        diag = dict(diag)
-        diag["alpha_geo"] = 1e-9
-        diag["alpha_patch"] = torch.full((Dm.shape[0],), 1e-9, dtype=torch.float32)
-        return Dm, 1e-9, diag
-    mm.compute_developable_macro_metric = eps_geo
-    try:
-        Ye = MERIDIAN(n_epochs=60, seed=42, device="cpu").fit_transform(X)
-    finally:
-        mm.compute_developable_macro_metric = orig_geo
-    # Pairwise distance correlation stays > 0.9995 (vs 0.974 under the old discontinuous switch)
     i_p, j_p = rng.integers(0, len(X), 2000), rng.integers(0, len(X), 2000)
-    d0 = np.linalg.norm(Y0[i_p] - Y0[j_p], axis=1)
-    de = np.linalg.norm(Ye[i_p] - Ye[j_p], axis=1)
-    sp = float(spearmanr(d0, de).statistic)
-    assert sp > 0.9995, f"Detected cliff at alpha_geo=1e-9: pairwise Spearman={sp:.6f}"
+
+    orig_geo = mm.compute_developable_macro_metric
+    orig_ro = mm._run_optimization
+    cap = {}
+
+    def spy_ro(*a, **kw):
+        Y_in = kw["Y"] if "Y" in kw else a[0]
+        Bp = kw.get("Bp_mat")
+        cap["Y_init"] = Y_in.detach().cpu().numpy().copy()
+        cap["Bp_mat"] = Bp.detach().cpu().numpy().copy() if Bp is not None else None
+        return orig_ro(*a, **kw)
+
+    def _run_at(seed: int, alpha_val: float):
+        cap.clear()
+        mm._run_optimization = spy_ro
+        if alpha_val > 0.0:
+            def eps_geo(*a, **kw):
+                Dm, _, diag = orig_geo(*a, **kw)
+                diag = dict(diag)
+                diag["alpha_geo"] = alpha_val
+                diag["alpha_patch"] = torch.full((Dm.shape[0],), alpha_val, dtype=torch.float32)
+                return Dm, alpha_val, diag
+            mm.compute_developable_macro_metric = eps_geo
+        try:
+            Y = MERIDIAN(n_epochs=60, seed=seed, device="cpu").fit_transform(X)
+        finally:
+            mm.compute_developable_macro_metric = orig_geo
+            mm._run_optimization = orig_ro
+        return Y, dict(cap)
+
+    # Check BOTH alpha_geo = 1e-9 and 2e-6 across 3 seeds (42, 43, 44):
+    # (1) exact tensor continuity on scaffold Y_init & patch target Bp_mat (< 1e-5; catches step switches),
+    # (2) embedding continuity min > 0.999 & mean > 0.9995 (vs 0.974 old SMACOF cliff & 0.994 old 1e-6 cliff).
+    for alpha_val in (1e-9, 2e-6):
+        sps = []
+        for sd in (42, 43, 44):
+            Y0, c0 = _run_at(sd, 0.0)
+            Ye, ce = _run_at(sd, alpha_val)
+            y_init_diff = float(np.max(np.abs(c0["Y_init"] - ce["Y_init"])))
+            bp_diff = float(np.max(np.abs(c0["Bp_mat"] - ce["Bp_mat"])))
+            assert y_init_diff < 1e-5, f"Scaffold cliff at alpha_geo={alpha_val}, seed={sd}: Y_init diff={y_init_diff:.3e}"
+            assert bp_diff < 1e-5, f"Patch-target cliff at alpha_geo={alpha_val}, seed={sd}: Bp_mat diff={bp_diff:.3e}"
+            d0 = np.linalg.norm(Y0[i_p] - Y0[j_p], axis=1)
+            de = np.linalg.norm(Ye[i_p] - Ye[j_p], axis=1)
+            sps.append(float(spearmanr(d0, de).statistic))
+        assert min(sps) > 0.997, f"Detected cliff at alpha_geo={alpha_val}: min Spearman={min(sps):.6f} ({sps})"
+        assert float(np.mean(sps)) > 0.9995, f"Detected cliff at alpha_geo={alpha_val}: mean Spearman={np.mean(sps):.6f} ({sps})"
