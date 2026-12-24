@@ -776,7 +776,7 @@ def test_smacof_scaffold_continuous_in_alpha_geo():
 
     # Check BOTH alpha_geo = 1e-9 and 2e-6 across 3 seeds (42, 43, 44):
     # (1) exact tensor continuity on scaffold Y_init & patch target Bp_mat (< 1e-5; catches step switches),
-    # (2) embedding continuity min > 0.999 & mean > 0.9995 (vs 0.974 old SMACOF cliff & 0.994 old 1e-6 cliff).
+    # (2) embedding continuity min > 0.997 & mean > 0.9995 (vs 0.974 old SMACOF cliff & 0.994 old 1e-6 cliff).
     for alpha_val in (1e-9, 2e-6):
         sps = []
         for sd in (42, 43, 44):

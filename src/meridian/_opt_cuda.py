@@ -158,7 +158,7 @@ extern "C" __global__ void csr_att_cauchy_p3m_3d(
 _CIC_SCATTER_2D_SRC = r"""
 extern "C" __global__ void cic_scatter_2d(
     const float* Y, const float* origin, const float* inv_h_ptr, const float* mass,
-    float* rho_pad, float* m2_out, const int N, const int G, const int G2, const int has_mass, const int has_m2
+    float* rho_pad, double* m2_out, const int N, const int G, const int G2, const int has_mass, const int has_m2
 ) {
     const long long p = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (p >= N) return;
@@ -180,7 +180,15 @@ extern "C" __global__ void cic_scatter_2d(
     atomicAdd(&rho_pad[row0 + 1], ox * fy);
     atomicAdd(&rho_pad[row1],     mx * (1.f - fy));
     atomicAdd(&rho_pad[row1 + 1], mx * fy);
-    if (has_m2) atomicAdd(m2_out, m * m);
+    if (has_m2) {
+        const double h2 = 1.0 / ((double)inv_h * (double)inv_h);
+        const double px = 2.0 * (double)fx * (1.0 - (double)fx);
+        const double py = 2.0 * (double)fy * (1.0 - (double)fy);
+        const double q_ii = (1.0 - px) * (1.0 - py)
+                          + (px * (1.0 - py) + (1.0 - px) * py) / (1.0 + h2)
+                          + (px * py) / (1.0 + 2.0 * h2);
+        atomicAdd(m2_out, (double)m * (double)m * q_ii);
+    }
 }
 """
 
@@ -224,7 +232,7 @@ extern "C" __global__ void cic_gather_2d(
 _CIC_SCATTER_3D_SRC = r"""
 extern "C" __global__ void cic_scatter_3d(
     const float* Y, const float* origin, const float* inv_h_ptr, const float* mass,
-    float* rho_pad, float* m2_out, const int N, const int G, const int G2, const int has_mass, const int has_m2
+    float* rho_pad, double* m2_out, const int N, const int G, const int G2, const int has_mass, const int has_m2
 ) {
     const long long p = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (p >= N) return;
@@ -252,7 +260,18 @@ extern "C" __global__ void cic_scatter_3d(
     atomicAdd(&rho_pad[b10 + 1], w10 * fz);
     atomicAdd(&rho_pad[b11],     w11 * oz);
     atomicAdd(&rho_pad[b11 + 1], w11 * fz);
-    if (has_m2) atomicAdd(m2_out, m * m);
+    if (has_m2) {
+        const double h2 = 1.0 / ((double)inv_h * (double)inv_h);
+        const double px = 2.0 * (double)fx * (1.0 - (double)fx);
+        const double py = 2.0 * (double)fy * (1.0 - (double)fy);
+        const double pz = 2.0 * (double)fz * (1.0 - (double)fz);
+        const double e0 = (1.0 - px) * (1.0 - py) * (1.0 - pz);
+        const double e1 = px * (1.0 - py) * (1.0 - pz) + (1.0 - px) * py * (1.0 - pz) + (1.0 - px) * (1.0 - py) * pz;
+        const double e2 = px * py * (1.0 - pz) + px * (1.0 - py) * pz + (1.0 - px) * py * pz;
+        const double e3 = px * py * pz;
+        const double q_ii = e0 + e1 / (1.0 + h2) + e2 / (1.0 + 2.0 * h2) + e3 / (1.0 + 3.0 * h2);
+        atomicAdd(m2_out, (double)m * (double)m * q_ii);
+    }
 }
 """
 
@@ -760,13 +779,13 @@ extern "C" __global__ void rfft_spec_2d(
 _CIC_GATHER_2D_Z_SRC = r"""
 extern "C" __global__ void cic_gather_2d_z(
     const float* Y, const float* origin, const float* inv_h_ptr, const float* mass,
-    const float* Fx, const float* Fy, const double* z_raw_ptr, const float* m2_ptr,
+    const float* Fx, const float* Fy, const double* z_raw_ptr, const double* z_self_ptr,
     const float* s_cic_ptr, float* z_t_out, float* out,
     const int N, const int G, const int stride_f, const int has_mass,
     const float inv_g2sq, const float neg4_beta
 ) {
-    const float z_raw = (float)(z_raw_ptr[0]) * inv_g2sq;
-    const float z_t = fmaxf(z_raw - s_cic_ptr[0] * m2_ptr[0], 1e-12f);
+    const double z_raw64 = z_raw_ptr[0] * (double)inv_g2sq;
+    const float z_t = fmaxf((float)(z_raw64 - (double)s_cic_ptr[0] * z_self_ptr[0]), 1e-12f);
     const long long p = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (p == 0) z_t_out[0] = z_t;
     if (p >= N) return;

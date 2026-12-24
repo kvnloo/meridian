@@ -365,7 +365,7 @@ def place_queries_with_diagnostics(
             # score_ood and near/alpha_tan remain strictly on raw distances d.
             exact_hit = (d <= 1e-12).any(dim=1, keepdim=True)
             gamma_s = float(dev_state.get("sinkhorn_gamma", 0.5))
-            lv = gamma_s * f_dual[idx]
+            lv = gamma_s * f_dual[idx].clamp_max(0.0)
             w_adj = weights * torch.exp(lv - lv.amax(dim=1, keepdim=True))
             w_sum = w_adj.sum(dim=1, keepdim=True)
             weights = torch.where(exact_hit | (w_sum <= 1e-12), weights, w_adj / w_sum.clamp_min(1e-12))
@@ -377,7 +377,9 @@ def place_queries_with_diagnostics(
         r2 = (nbr[:, :, None] - nbr[:, None]).square().sum(3)
         if k > 1:
             r2_max = r2.amax(dim=(1, 2))
-            tol = (r2_max * 1e-12).clamp_min(1e-24)[:, None, None]
+            eps_m = float(torch.finfo(r2.dtype).eps)
+            r2_loc = (r2.topk(2, dim=2).values[:, :, 1] if k > 2 else r2.amax(dim=2)).clamp_min(1e-24)
+            tol = (r2_loc * eps_m).clamp_min(1e-24)[:, :, None]
             distinct_r2 = torch.where(r2 > tol, r2, torch.full_like(r2, float("inf")))
             nn_r2 = distinct_r2.min(dim=2).values
             fin_nn = torch.isfinite(nn_r2)

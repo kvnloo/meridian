@@ -207,7 +207,7 @@ def _fft_cauchy_repulsion_3d_impl(
             Y_c = Y.contiguous()
             m2_buf = box_cache.get("_m2_buf3") if box_cache is not None else None
             if m2_buf is None or m2_buf.device != dev:
-                m2_buf = torch.empty(1, device=dev, dtype=torch.float32)
+                m2_buf = torch.empty(1, device=dev, dtype=torch.float64)
                 if box_cache is not None:
                     box_cache["_m2_buf3"] = m2_buf
             m2_buf.zero_()
@@ -220,7 +220,18 @@ def _fft_cauchy_repulsion_3d_impl(
                 for c in range(8):
                     grid_flat.scatter_add_(0, idx[c], wts[c] * m_in)
                 rho_pad[:G, :G, :G] = grid_flat.view(G, G, G)
-                m2_buf = (m_in * m_in).sum()
+                u3 = torch.clamp((Y[:, 0] - origin[0]) * inv_h, 0.0, G - 1.0001).double()
+                v3 = torch.clamp((Y[:, 1] - origin[1]) * inv_h, 0.0, G - 1.0001).double()
+                w3 = torch.clamp((Y[:, 2] - origin[2]) * inv_h, 0.0, G - 1.0001).double()
+                fx64 = u3 - torch.floor(u3); fy64 = v3 - torch.floor(v3); fz64 = w3 - torch.floor(w3)
+                px = 2.0 * fx64 * (1.0 - fx64); py = 2.0 * fy64 * (1.0 - fy64); pz = 2.0 * fz64 * (1.0 - fz64)
+                e0 = (1.0 - px) * (1.0 - py) * (1.0 - pz)
+                e1 = px * (1.0 - py) * (1.0 - pz) + (1.0 - px) * py * (1.0 - pz) + (1.0 - px) * (1.0 - py) * pz
+                e2 = px * py * (1.0 - pz) + px * (1.0 - py) * pz + (1.0 - px) * py * pz
+                e3 = px * py * pz
+                h2_fb = h.double() * h.double()
+                q_ii = e0 + e1 / (1.0 + h2_fb) + e2 / (1.0 + 2.0 * h2_fb) + e3 / (1.0 + 3.0 * h2_fb)
+                m2_buf = (m_in.double().square() * q_ii).sum()
                 del grid_flat
             rho_fft = torch.fft.rfftn(rho_pad)
             del rho_pad
@@ -247,7 +258,7 @@ def _fft_cauchy_repulsion_3d_impl(
                 Fx_k = torch.fft.rfftn(dx * dK)
                 del dK
                 h2_s = h * h
-                s_cic3 = (8.0 / 27.0) + (12.0 / 27.0) / (1.0 + h2_s) + (6.0 / 27.0) / (1.0 + 2.0 * h2_s) + (1.0 / 27.0) / (1.0 + 3.0 * h2_s)
+                s_cic3 = torch.ones_like(h2_s)
                 if box_cache is not None and G <= 64:
                     prev3 = box_cache.get("_ker_fft3")
                     if prev3 is not None and prev3[0].shape == K_fft_re.shape and prev3[1].shape == Fx_k.shape:
@@ -261,7 +272,7 @@ def _fft_cauchy_repulsion_3d_impl(
                 K_fft_re, Fx_k, s_cic3 = cached3
             pw = (rho_fft.real.square() + rho_fft.imag.square()) * K_fft_re
             z_raw = (2.0 * pw.sum() - pw[:, :, 0].sum() - pw[:, :, G].sum()) / float(G2 * G2 * G2)
-            z_t = (z_raw - s_cic3 * m2_buf.reshape(())).clamp_min(1e-12)
+            z_t = (z_raw.double() - m2_buf.reshape(()).double()).to(torch.float32).clamp_min(1e-12)
             del pw
             Fx_grid = torch.fft.irfftn(rho_fft * Fx_k, s=(G2, G2, G2))[:G, :G, :G].contiguous()
             Fy_grid = torch.fft.irfftn(rho_fft * Fx_k.transpose(0, 1), s=(G2, G2, G2))[:G, :G, :G].contiguous()
@@ -362,10 +373,19 @@ def _fft_cauchy_repulsion_3d_impl(
         fz_i = fz_i * decay_grad
         if mf is not None:
             fx_i = fx_i * mf; fy_i = fy_i * mf; fz_i = fz_i * mf
-        m2_in_ex = float((m_in.double() ** 2).sum().item())
         h2_ex = float(h) * float(h)
-        s_cic_ex = (8.0 / 27.0) + (12.0 / 27.0) / (1.0 + h2_ex) + (6.0 / 27.0) / (1.0 + 2.0 * h2_ex) + (1.0 / 27.0) / (1.0 + 3.0 * h2_ex)
-        Z_part = max(float(phi_in.sum().item()) - s_cic_ex * m2_in_ex, 1e-12)
+        u3 = torch.clamp((Y[:, 0] - origin[0]) * inv_h, 0.0, G - 1.0001).double()
+        v3 = torch.clamp((Y[:, 1] - origin[1]) * inv_h, 0.0, G - 1.0001).double()
+        w3 = torch.clamp((Y[:, 2] - origin[2]) * inv_h, 0.0, G - 1.0001).double()
+        fx64 = u3 - torch.floor(u3); fy64 = v3 - torch.floor(v3); fz64 = w3 - torch.floor(w3)
+        px = 2.0 * fx64 * (1.0 - fx64); py = 2.0 * fy64 * (1.0 - fy64); pz = 2.0 * fz64 * (1.0 - fz64)
+        e0 = (1.0 - px) * (1.0 - py) * (1.0 - pz)
+        e1 = px * (1.0 - py) * (1.0 - pz) + (1.0 - px) * py * (1.0 - pz) + (1.0 - px) * (1.0 - py) * pz
+        e2 = px * py * (1.0 - pz) + px * (1.0 - py) * pz + (1.0 - px) * py * pz
+        e3 = px * py * pz
+        q_ii = e0 + e1 / (1.0 + h2_ex) + e2 / (1.0 + 2.0 * h2_ex) + e3 / (1.0 + 3.0 * h2_ex)
+        z_self_ex = float((m_in.double().square() * q_ii).sum().item())
+        Z_part = max(float(phi_in.double().sum().item()) - z_self_ex, 1e-12)
         scale = -4.0 * beta_rep / Z_part
         grad_rep = torch.stack([fx_i * scale, fy_i * scale, fz_i * scale], dim=1)
 

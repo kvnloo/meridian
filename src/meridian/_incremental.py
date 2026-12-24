@@ -161,8 +161,11 @@ class _FrozenRefField2D:
 
         phi_r = w00 * self.Phi_flat[idx00] + w10 * self.Phi_flat[idx10] + w01 * self.Phi_flat[idx01] + w11 * self.Phi_flat[idx11]
         h2 = float(h) * float(h)
-        s_cic = (4.0 / 9.0) + (4.0 / 9.0) / (1.0 + h2) + (1.0 / 9.0) / (1.0 + 2.0 * h2)
-        self.Z_ref_ref = max(float((phi_r * m_in).sum().item()) - s_cic * float(m_in.double().sum().item()), 0.0)
+        fx64 = fx.double(); fy64 = fy.double()
+        px = 2.0 * fx64 * (1.0 - fx64); py = 2.0 * fy64 * (1.0 - fy64)
+        q_ii = (1.0 - px) * (1.0 - py) + (px * (1.0 - py) + (1.0 - px) * py) / (1.0 + h2) + (px * py) / (1.0 + 2.0 * h2)
+        z_self_ref = float((m_in.double().square() * q_ii).sum().item())
+        self.Z_ref_ref = max(float((phi_r.double() * m_in.double()).sum().item()) - z_self_ref, 0.0)
         self._new_box_cache: dict = {}
 
     def repulsion_on_new(self, Y_new: torch.Tensor, beta_rep: float, lr: float) -> tuple[torch.Tensor, float]:
@@ -871,13 +874,7 @@ def _warm_relax_reference(
                     W_comp.fill_diagonal_(0.0)
 
         base_steps = max(40, min(160, int(model.n_epochs // 4)))
-        if n_update_epochs is not None:
-            n_steps = max(1, int(n_update_epochs))
-        elif f_new_frac > 0.0:
-            # Smoothly interpolate warm-relax iteration budget by new-population fraction (zero early exaggeration)
-            n_steps = max(base_steps, int(round(base_steps + float(f_new_frac) * max(0, int(model.n_epochs) - base_steps))))
-        else:
-            n_steps = base_steps
+        n_steps = max(1, int(n_update_epochs)) if n_update_epochs is not None else base_steps
         n_early_w = 0
         warm_flag = True
         ramp_w = 1.0

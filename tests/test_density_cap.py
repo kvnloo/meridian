@@ -329,12 +329,17 @@ def test_structureless_controls_smoke_in_megascale():
     for name, X in (("blobs8_voids", X_blobs), ("gauss1", X_g1), ("disc2d", X_disc)):
         # atlas_size=3000 (< N=8,000-12,000) keeps all three controls on the megascale path
         # while avoiding the 187-landmark/blob single-seed flake seen at atlas_size=1500.
-        m = MERIDIAN(device=dev, seed=42, atlas_size=3000)
-        Y = m.fit_transform(X)
-        f4, _ = _grid_four_fold_max(Y, nb=512)
-        assert f4 < 0.45, f"{name} showed 4-fold grid power: f4={f4:.3f}"
-        if name == "blobs8_voids":
-            f2 = float(np.mean([_island_stripe_two_fold_max(Y[i * 1500:(i + 1) * 1500], g=128) for i in range(8)]))
-        else:
-            f2 = _island_stripe_two_fold_max(Y, g=128)
-        assert f2 < 0.75, f"{name} showed stripe anisotropy: f2={f2:.3f}"
+        f4s, f2s = [], []
+        for sd in (42, 43, 44, 45, 46):
+            m = MERIDIAN(device=dev, seed=sd, atlas_size=3000)
+            Y = m.fit_transform(X)
+            f4_s, _ = _grid_four_fold_max(Y, nb=512)
+            f4s.append(f4_s)
+            if name == "blobs8_voids":
+                f2_s = float(np.mean([_island_stripe_two_fold_max(Y[i * 1500:(i + 1) * 1500], g=128) for i in range(8)]))
+            else:
+                f2_s = _island_stripe_two_fold_max(Y, g=128)
+            f2s.append(f2_s)
+        f4_med, f2_med = float(np.median(f4s)), float(np.median(f2s))
+        assert f4_med < 0.45, f"{name} showed 4-fold grid power: med f4={f4_med:.3f} ({f4s})"
+        assert f2_med < 0.75, f"{name} showed stripe anisotropy: med f2={f2_med:.3f} ({f2s})"

@@ -214,8 +214,10 @@ def _explicit_padded_fft_2d(Y: torch.Tensor, G: int, beta_rep: float, mass_pt: t
     fx_i = fx_i * dec_g; fy_i = fy_i * dec_g
     if mf is not None:
         fx_i = fx_i * mf; fy_i = fy_i * mf
-    s_cic = (4.0 / 9.0) + (4.0 / 9.0) / (1.0 + h * h) + (1.0 / 9.0) / (1.0 + 2.0 * h * h)
-    Z = max(float((phi_i * m_in).sum().item()) - s_cic * float((m_in.double() ** 2).sum().item()), 1e-12)
+    fx64, fy64 = fx.double(), fy.double()
+    px, py = 2.0 * fx64 * (1.0 - fx64), 2.0 * fy64 * (1.0 - fy64)
+    q_ii = (1.0 - px) * (1.0 - py) + (px * (1.0 - py) + (1.0 - px) * py) / (1.0 + h * h) + (px * py) / (1.0 + 2.0 * h * h)
+    Z = max(float((phi_i.double() * m_in.double()).sum().item()) - float((m_in.double().square() * q_ii).sum().item()), 1e-12)
     return torch.stack([fx_i, fy_i], dim=1) * (-4.0 * beta_rep / Z), Z
 
 
@@ -251,8 +253,17 @@ def _explicit_padded_fft_3d(Y: torch.Tensor, G: int, beta_rep: float, mass_pt: t
     fx_i = fx_i * dec_g; fy_i = fy_i * dec_g; fz_i = fz_i * dec_g
     if mf is not None:
         fx_i = fx_i * mf; fy_i = fy_i * mf; fz_i = fz_i * mf
-    s_cic = (8.0 / 27.0) + (12.0 / 27.0) / (1.0 + h * h) + (6.0 / 27.0) / (1.0 + 2.0 * h * h) + (1.0 / 27.0) / (1.0 + 3.0 * h * h)
-    Z = max(float((phi_i * m_in).sum().item()) - s_cic * float((m_in.double() ** 2).sum().item()), 1e-12)
+    u3 = torch.clamp((Yf[:, 0] - origin[0]) * inv_h, 0.0, G - 1.0001).double()
+    v3 = torch.clamp((Yf[:, 1] - origin[1]) * inv_h, 0.0, G - 1.0001).double()
+    w3 = torch.clamp((Yf[:, 2] - origin[2]) * inv_h, 0.0, G - 1.0001).double()
+    fx64, fy64, fz64 = u3 - torch.floor(u3), v3 - torch.floor(v3), w3 - torch.floor(w3)
+    px, py, pz = 2.0 * fx64 * (1.0 - fx64), 2.0 * fy64 * (1.0 - fy64), 2.0 * fz64 * (1.0 - fz64)
+    e0 = (1.0 - px) * (1.0 - py) * (1.0 - pz)
+    e1 = px * (1.0 - py) * (1.0 - pz) + (1.0 - px) * py * (1.0 - pz) + (1.0 - px) * (1.0 - py) * pz
+    e2 = px * py * (1.0 - pz) + px * (1.0 - py) * pz + (1.0 - px) * py * pz
+    e3 = px * py * pz
+    q_ii = e0 + e1 / (1.0 + h * h) + e2 / (1.0 + 2.0 * h * h) + e3 / (1.0 + 3.0 * h * h)
+    Z = max(float((phi_i.double() * m_in.double()).sum().item()) - float((m_in.double().square() * q_ii).sum().item()), 1e-12)
     return torch.stack([fx_i, fy_i, fz_i], dim=1) * (-4.0 * beta_rep / Z), Z
 
 

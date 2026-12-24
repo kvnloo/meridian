@@ -877,9 +877,9 @@ def fft_cauchy_repulsion_2d(
                 if box_cache is not None:
                     box_cache["_fft_state"] = fft_state
                     box_cache["_z_raw_buf"] = fft_state[:1]
-                    box_cache["_m2_buf"] = fft_state[1:2].view(torch.float32)[:1]
+                    box_cache["_m2_buf"] = fft_state[1:2]
             fft_state.zero_()
-            m2_buf = box_cache["_m2_buf"] if box_cache is not None else fft_state[1:2].view(torch.float32)[:1]
+            m2_buf = box_cache["_m2_buf"] if box_cache is not None else fft_state[1:2]
             used_fused = cic_scatter_2d_cuda(Y_c, origin, inv_h, mass_pt, rho_pad, G, m2_out=m2_buf)
             if not used_fused:
                 top = G - 1.0001
@@ -896,7 +896,10 @@ def fft_cauchy_repulsion_2d(
                 grid_flat.scatter_add_(0, idx00, w00 * m_in); grid_flat.scatter_add_(0, idx10, w10 * m_in)
                 grid_flat.scatter_add_(0, idx01, w01 * m_in); grid_flat.scatter_add_(0, idx11, w11 * m_in)
                 rho_pad[:G, :G] = grid_flat.view(G, G)
-                m2_buf = (m_in * m_in).sum()
+                fx64 = fx.double(); fy64 = fy.double(); h2_fb = h.double() * h.double()
+                px = 2.0 * fx64 * (1.0 - fx64); py = 2.0 * fy64 * (1.0 - fy64)
+                q_ii = (1.0 - px) * (1.0 - py) + (px * (1.0 - py) + (1.0 - px) * py) / (1.0 + h2_fb) + (px * py) / (1.0 + 2.0 * h2_fb)
+                m2_buf = (m_in.double().square() * q_ii).sum()
             # Batched 1xG2xG2 rfft2 returns row-major contiguous (G+1, 1) so rfft_spec_2d coalesces all 6 arrays.
             rho_fft = torch.fft.rfft2(rho_pad.unsqueeze(0))[0]
             ker_key = (G, bool(core))
@@ -915,7 +918,7 @@ def fft_cauchy_repulsion_2d(
                 dK = (K / (h * h + r2)) if core else (K * K)
                 ker_fft = torch.fft.rfft2(torch.stack([K, dx * dK, dy * dK], dim=0))
                 h2_s = h * h
-                s_cic = (4.0 / 9.0) + (4.0 / 9.0) / (1.0 + h2_s) + (1.0 / 9.0) / (1.0 + 2.0 * h2_s)
+                s_cic = torch.ones_like(h2_s)
                 if box_cache is not None:
                     if "_ker_fft" in box_cache and box_cache["_ker_fft"].shape == ker_fft.shape and box_cache["_ker_fft"].dtype == ker_fft.dtype:
                         box_cache["_ker_fft"].copy_(ker_fft); ker_fft = box_cache["_ker_fft"]
@@ -949,8 +952,8 @@ def fft_cauchy_repulsion_2d(
                     1.0 / float(G2 * G2), -4.0 * float(beta_rep),
                 ):
                     return grad_rep, z_t_buf
-                z_raw = z_raw_buf[0].to(torch.float32) * (1.0 / float(G2 * G2))
-                z_t = (z_raw - s_cic * m2_buf.reshape(())).clamp_min(1e-12)
+                z_raw64 = z_raw_buf[0] * (1.0 / float(G2 * G2))
+                z_t = (z_raw64 - m2_buf.reshape(()).double()).to(torch.float32).clamp_min(1e-12)
                 scale_t = ((-4.0 * beta_rep) / z_t).reshape(1)
                 F_grid = F_full[:, :G, :G].contiguous()
                 if cic_gather_2d_cuda(Y_c, origin, inv_h, mass_pt, F_grid[0], F_grid[1], scale_t, grad_rep, G):
@@ -968,7 +971,7 @@ def fft_cauchy_repulsion_2d(
                 pw = (rho_fft.real.square() + rho_fft.imag.square()) * ker_fft[0].real
                 z_raw = (2.0 * pw.sum() - pw[:, 0].sum() - pw[:, G].sum()) / float(G2 * G2)
                 # Subtract exact expected 2D CIC diagonal self-energy (critical for weighted HT atlases)
-                z_t = (z_raw - s_cic * m2_buf.reshape(())).clamp_min(1e-12)
+                z_t = (z_raw.double() - m2_buf.reshape(()).double()).to(torch.float32).clamp_min(1e-12)
                 F_grid = torch.fft.irfft2(rho_fft.unsqueeze(0) * ker_fft[1:], s=(G2, G2))[:, :G, :G].contiguous()
                 scale_t = (-4.0 * beta_rep) / z_t
                 if not isinstance(scale_t, torch.Tensor):
@@ -1079,10 +1082,12 @@ def fft_cauchy_repulsion_2d(
         fy_i = fy_i * decay_grad
         if mf is not None:
             fx_i = fx_i * mf; fy_i = fy_i * mf
-        m2_in_ex = float((m_in.double() ** 2).sum().item())
         h2_ex = float(h) * float(h)
-        s_cic_ex = (4.0 / 9.0) + (4.0 / 9.0) / (1.0 + h2_ex) + (1.0 / 9.0) / (1.0 + 2.0 * h2_ex)
-        Z_part = max(float(phi_in.sum().item()) - s_cic_ex * m2_in_ex, 1e-12)
+        fx64 = fx.double(); fy64 = fy.double()
+        px = 2.0 * fx64 * (1.0 - fx64); py = 2.0 * fy64 * (1.0 - fy64)
+        q_ii = (1.0 - px) * (1.0 - py) + (px * (1.0 - py) + (1.0 - px) * py) / (1.0 + h2_ex) + (px * py) / (1.0 + 2.0 * h2_ex)
+        z_self_ex = float((m_in.double().square() * q_ii).sum().item())
+        Z_part = max(float(phi_in.double().sum().item()) - z_self_ex, 1e-12)
         scale = -4.0 * beta_rep / Z_part
         grad_rep = torch.stack([fx_i * scale, fy_i * scale], dim=1)
 

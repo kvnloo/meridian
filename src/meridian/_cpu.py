@@ -610,17 +610,25 @@ class Mesh:
         density = torch.fft.rfft2(self.grid).numpy()
         spectra, energy = _compute(_multiply_fields, density, potential, force)
         y_np, orig_np, inv_h_f, m_np = self.points
+        top = float(g) - 1.0001
+        ux = (y_np[:, 0] - orig_np[0]) * float(inv_h_f)
+        uy = (y_np[:, 1] - orig_np[1]) * float(inv_h_f)
         if self.drop_outside:
-            top = float(g) - 1.0001
-            ux = (y_np[:, 0] - orig_np[0]) * float(inv_h_f)
-            uy = (y_np[:, 1] - orig_np[1]) * float(inv_h_f)
             ok = (ux >= 0.0) & (ux <= top) & (uy >= 0.0) & (uy <= top)
-            m2_in = float(np.sum((m_np[ok].astype(np.float64)) ** 2))
+            fx64 = ux[ok].astype(np.float64) - np.floor(ux[ok].astype(np.float64))
+            fy64 = uy[ok].astype(np.float64) - np.floor(uy[ok].astype(np.float64))
+            m2_64 = m_np[ok].astype(np.float64) ** 2
         else:
-            m2_in = float(np.sum((m_np.astype(np.float64)) ** 2))
+            uc = np.clip(ux, 0.0, top).astype(np.float64)
+            vc = np.clip(uy, 0.0, top).astype(np.float64)
+            fx64 = uc - np.floor(uc)
+            fy64 = vc - np.floor(vc)
+            m2_64 = m_np.astype(np.float64) ** 2
         h2_f = float(h) * float(h)
-        s_cic = (4.0 / 9.0) + (4.0 / 9.0) / (1.0 + h2_f) + (1.0 / 9.0) / (1.0 + 2.0 * h2_f)
-        total = max(float(energy.sum() / self.grid.numel()) - s_cic * m2_in, 1e-6)
+        px = 2.0 * fx64 * (1.0 - fx64); py = 2.0 * fy64 * (1.0 - fy64)
+        q_ii = (1.0 - px) * (1.0 - py) + (px * (1.0 - py) + (1.0 - px) * py) / (1.0 + h2_f) + (px * py) / (1.0 + 2.0 * h2_f)
+        z_self = float(np.sum(m2_64 * q_ii))
+        total = max(float(energy.sum() / self.grid.numel()) - z_self, 1e-12)
         fields = fft.ifft(spectra, axis=1, workers=workers, overwrite_x=True)[:, :g]
         fx, fy = fft.irfft(fields, axis=2, workers=workers, overwrite_x=True)[:, :, :g]
         force = _compute(_field_at_points, *self.points, fx, fy, self.drop_outside)
@@ -876,15 +884,23 @@ class Mesh3D:
         uy = (y_np[:, 1] - orig_np[1]) * float(inv_h_f)
         uz = (y_np[:, 2] - orig_np[2]) * float(inv_h_f)
         ok = (ux >= 0.0) & (ux <= top) & (uy >= 0.0) & (uy <= top) & (uz >= 0.0) & (uz <= top)
-        m2_in = float(np.sum((m_np[ok].astype(np.float64)) ** 2))
+        fx64 = ux[ok].astype(np.float64) - np.floor(ux[ok].astype(np.float64))
+        fy64 = uy[ok].astype(np.float64) - np.floor(uy[ok].astype(np.float64))
+        fz64 = uz[ok].astype(np.float64) - np.floor(uz[ok].astype(np.float64))
+        px = 2.0 * fx64 * (1.0 - fx64); py = 2.0 * fy64 * (1.0 - fy64); pz = 2.0 * fz64 * (1.0 - fz64)
+        e0 = (1.0 - px) * (1.0 - py) * (1.0 - pz)
+        e1 = px * (1.0 - py) * (1.0 - pz) + (1.0 - px) * py * (1.0 - pz) + (1.0 - px) * (1.0 - py) * pz
+        e2 = px * py * (1.0 - pz) + px * (1.0 - py) * pz + (1.0 - px) * py * pz
+        e3 = px * py * pz
         h2_f = float(h) * float(h)
-        s_cic3 = (8.0 / 27.0) + (12.0 / 27.0) / (1.0 + h2_f) + (6.0 / 27.0) / (1.0 + 2.0 * h2_f) + (1.0 / 27.0) / (1.0 + 3.0 * h2_f)
+        q_ii = e0 + e1 / (1.0 + h2_f) + e2 / (1.0 + 2.0 * h2_f) + e3 / (1.0 + 3.0 * h2_f)
+        z_self3 = float(np.sum((m_np[ok].astype(np.float64) ** 2) * q_ii))
 
-        total = 1e-6
+        total = 1e-12
         for ax in (0, 1, 2):
             energy = _compute(_multiply_axis_and_energy_3d, dens_np, potential, force, ax, spec_np)
             if ax == 0:
-                total = max(float(energy.sum() / float(g2 * g2 * g2)) - s_cic3 * m2_in, 1e-6)
+                total = max(float(energy.sum() / float(g2 * g2 * g2)) - z_self3, 1e-12)
             a = fft.ifft(spec_np, axis=0, workers=workers, overwrite_x=True)[:g]
             b = fft.ifft(a, axis=1, workers=workers, overwrite_x=True)[:, :g]
             f_xyz[ax] = fft.irfft(b, n=g2, axis=2, workers=workers, overwrite_x=True)[:, :, :g]
