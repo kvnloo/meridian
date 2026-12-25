@@ -55,7 +55,7 @@ def test_v0200_query_device_recovers_gpu_after_cpu_fallback():
     low_free = 100 * 2**20       # 100 MiB free -> forces CPU fallback
     high_free = 12 * 2**30       # 12 GiB free -> plenty of room on GPU
 
-    with mock.patch("meridian.meridian.get_device", return_value=cuda_dev),          mock.patch("torch.cuda.mem_get_info", return_value=(low_free, 24 * 2**30)),          mock.patch("torch.cuda.memory_reserved", return_value=0),          mock.patch("torch.cuda.memory_allocated", return_value=0):
+    with mock.patch("meridian.meridian.get_device", return_value=cuda_dev), mock.patch("meridian._opt_cuda._get_driver", return_value=object()),          mock.patch("torch.cuda.mem_get_info", return_value=(low_free, 24 * 2**30)),          mock.patch("torch.cuda.memory_reserved", return_value=0),          mock.patch("torch.cuda.memory_allocated", return_value=0):
         with warnings.catch_warnings(record=True) as ws:
             warnings.simplefilter("always")
             d1 = m._query_device(n_queries=1000)
@@ -65,7 +65,7 @@ def test_v0200_query_device_recovers_gpu_after_cpu_fallback():
     # Simulate _get_dev_state(cpu) having populated a CPU cache during the fallback call.
     m._dev_cache = {"dev": torch.device("cpu")}
 
-    with mock.patch("meridian.meridian.get_device", return_value=cuda_dev),          mock.patch("torch.cuda.mem_get_info", return_value=(high_free, 24 * 2**30)),          mock.patch("torch.cuda.memory_reserved", return_value=0),          mock.patch("torch.cuda.memory_allocated", return_value=0):
+    with mock.patch("meridian.meridian.get_device", return_value=cuda_dev), mock.patch("meridian._opt_cuda._get_driver", return_value=object()),          mock.patch("torch.cuda.mem_get_info", return_value=(high_free, 24 * 2**30)),          mock.patch("torch.cuda.memory_reserved", return_value=0),          mock.patch("torch.cuda.memory_allocated", return_value=0):
         d2 = m._query_device(n_queries=1000)
     assert d2.type == "cuda", f"Sticky CPU fallback: expected CUDA recovery, got {d2}"
 
@@ -76,7 +76,7 @@ def test_v0200_query_device_uses_streamed_chunk_bytes():
     cuda_dev = torch.device("cuda:0")
     free_12g = 12 * 2**30        # Reference ~0.8 GB + 1 streamed chunk ~0.14 GB + 0.3 GB = ~1.24 GB << 12 GB
 
-    with mock.patch("meridian.meridian.get_device", return_value=cuda_dev),          mock.patch("torch.cuda.mem_get_info", return_value=(free_12g, 24 * 2**30)),          mock.patch("torch.cuda.memory_reserved", return_value=0),          mock.patch("torch.cuda.memory_allocated", return_value=0):
+    with mock.patch("meridian.meridian.get_device", return_value=cuda_dev), mock.patch("meridian._opt_cuda._get_driver", return_value=object()),          mock.patch("torch.cuda.mem_get_info", return_value=(free_12g, 24 * 2**30)),          mock.patch("torch.cuda.memory_reserved", return_value=0),          mock.patch("torch.cuda.memory_allocated", return_value=0):
         d_uncached = m._query_device(n_queries=6_000_000)
         assert d_uncached.type == "cuda", f"Spurious CPU fallback on streamed 6M x 1000 query: got {d_uncached}"
 
@@ -84,6 +84,14 @@ def test_v0200_query_device_uses_streamed_chunk_bytes():
         m._dev_cache = {"dev": cuda_dev}
         d_cached = m._query_device(n_queries=6_000_000)
         assert d_cached.type == "cuda", f"Spurious cached CPU fallback on streamed 6M x 1000 query: got {d_cached}"
+
+
+def test_v0210_query_device_cpu_fallback_without_driver():
+    """Without cuda-bindings (_get_driver() is None), _query_device falls back cleanly to CPU."""
+    m = _fake_every_row_model(N=10_000, D=16)
+    with mock.patch("meridian.meridian.get_device", return_value=torch.device("cuda:0")), \
+         mock.patch("meridian._opt_cuda._get_driver", return_value=None):
+        assert m._query_device(n_queries=100).type == "cpu"
 
 
 @pytest.mark.parametrize("mode", ["matmul", "global"])
