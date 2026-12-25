@@ -1697,13 +1697,14 @@ class MERIDIAN:
         if dev.type != "cuda" or not getattr(self, "_every_row", False):
             return dev
         N, D = self._X_ref.shape
-        q_bytes = max(0, int(n_queries)) * (4 * D + 128)
+        # Queries stream in chunks of at most min(1 << 18, (1 << 25) // D) rows; size GPU headroom for one chunk.
+        q_stream = min(max(0, int(n_queries)), max(64, min(1 << 18, (1 << 25) // max(D, 1))))
+        q_bytes = q_stream * (4 * D + 128)
         free = max(0, int(torch.cuda.mem_get_info(dev)[0]) + int(torch.cuda.memory_reserved(dev)) - int(torch.cuda.memory_allocated(dev)))
-        if self._dev_cache is not None:
-            cached = self._dev_cache["dev"]
-            if cached.type != "cuda" or q_bytes == 0 or q_bytes + 3e8 <= free:
-                return cached
-            warnings.warn(f"Query batch ({n_queries:,} rows) needs about {(q_bytes + 3e8) / 2**30:.1f} GB of GPU memory, {free / 2**30:.1f} GB are free; "
+        if self._dev_cache is not None and self._dev_cache["dev"].type == "cuda":
+            if q_bytes == 0 or q_bytes + 3e8 <= free:
+                return self._dev_cache["dev"]
+            warnings.warn(f"Query chunk ({q_stream:,} of {n_queries:,} rows) needs about {(q_bytes + 3e8) / 2**30:.1f} GB of GPU memory, {free / 2**30:.1f} GB are free; "
                           "placing new rows on the CPU.", RuntimeWarning, stacklevel=4)
             return torch.device("cpu")
         need = N * (4 * D + 110) + q_bytes + 3e8
@@ -1723,9 +1724,15 @@ class MERIDIAN:
         sr = self._shift_ref.to(dev) if is_pre else self.__dict__.get("_shift_ref_cache")
         if sr is not None and sr.device != dev:
             sr = sr.to(dev)
+        every_cuda = getattr(self, "_every_row", False) and dev.type == "cuda"
+        if every_cuda:
+            from ._list_search import transfer_reference
+            reference = transfer_reference(self._X_ref, dev)
+        else:
+            reference = None if self._X_ref is None else self._X_ref.to(dev)
         st = {
             "dev": dev,
-            "X_ref": None if self._X_ref is None else self._X_ref.to(dev),
+            "X_ref": reference,
             "Y_ref": self._Y_ref.to(dev),
             "ivf_c": None if self._ivf_centroids is None else self._ivf_centroids.to(dev),
             "ivf_a": None if self._ivf_assign is None else self._ivf_assign.to(dev),
@@ -1742,7 +1749,7 @@ class MERIDIAN:
         }
         if not getattr(self, "_is_atlas", False):
             st["r2_ref"] = map_radius2(st["Y_ref"], int(getattr(self, "_k_eff", min(self.n_neighbors, len(st["Y_ref"])))))
-        if getattr(self, "_every_row", False) and dev.type == "cuda":
+        if every_cuda:
             from ._graph_cuda import ListSearch
             st["row_search"] = ListSearch(st["X_ref"], st["ivf_a"], st["ivf_c"], self._n_probe_eff)
         self._dev_cache = st
@@ -1851,9 +1858,16 @@ class MERIDIAN:
                     place_chunk = max(64, (1 << 26) // max(D * k, 2 * k * k))
             # Stream large/wide non-atlas query batches in memory-bounded chunks (never densify all at once!)
             q_chunk = min(M, max(64, min(at_once, (1 << 25) // max(D, 1))))
+
+            def query_block(rows):
+                if "row_search" in st and metric == "euclidean" and not (is_sp or is_backed):
+                    from ._list_search import transfer_euclidean
+                    return transfer_euclidean(rows, x_mean, x_scale, run_dev)
+                prepare = preprocess_transform if q_chunk >= M else normalize_rows_float32
+                return torch.as_tensor(prepare(rows, metric, x_mean, x_scale), device=run_dev, dtype=torch.float32)
+
             if q_chunk >= M:
-                X_proc = preprocess_transform(X_src, metric, x_mean, x_scale)
-                X_q = torch.as_tensor(X_proc, device=run_dev, dtype=torch.float32)
+                X_q = query_block(X_src)
                 q_idx, q_dists = search(X_q, k)
                 out = self._place_neighbors(X_q, q_idx, q_dists, st, n_newton, compute_ift,
                                             return_diagnostics, chunk_size=place_chunk)
@@ -1869,8 +1883,7 @@ class MERIDIAN:
             for a in range(0, M, q_chunk):
                 b = min(a + q_chunk, M)
                 part = X_src if (is_sp and a == 0 and b == M) else X_src[a:b]
-                blk = normalize_rows_float32(part, metric, x_mean, x_scale)
-                X_q = torch.as_tensor(blk, device=run_dev, dtype=torch.float32)
+                X_q = query_block(part)
                 q_idx, q_dists = search(X_q, k)
                 part = self._place_neighbors(X_q, q_idx, q_dists, st, n_newton, compute_ift,
                                              return_diagnostics, chunk_size=place_chunk)

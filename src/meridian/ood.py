@@ -234,7 +234,7 @@ def map_radius2(Y: torch.Tensor, k: int) -> torch.Tensor:
         for c in range(dim):
             code |= ((cell[:, c] >> bit) & 1) << (bit * dim + c)
     code, order = code.sort()
-    ball = math.pi ** (dim / 2) / math.gamma(dim / 2 + 1)
+    log_ball = 0.5 * dim * math.log(math.pi) - math.lgamma(0.5 * dim + 1.0)
     r2 = torch.empty(N, device=Y.device, dtype=Y.dtype)
     for level in range(depth + 1):
         _, of_row, size = torch.unique_consecutive(code >> (dim * (depth - level)), return_inverse=True, return_counts=True)
@@ -243,7 +243,9 @@ def map_radius2(Y: torch.Tensor, k: int) -> torch.Tensor:
         if not bool(enough.any()):
             break
         finfo = torch.finfo(Y.dtype)
-        r2_lvl = ((k / rows.double() / ball).pow(2.0 / dim) * (span / (1 << level)) ** 2).clamp(finfo.tiny, finfo.max).to(Y.dtype)
+        log_span = math.log(span) - level * math.log(2.0)
+        log_r2 = (2.0 / dim) * (math.log(k) - torch.log(rows.double()) - log_ball) + 2.0 * log_span
+        r2_lvl = torch.exp(log_r2.clamp(math.log(finfo.tiny), math.log(finfo.max))).to(Y.dtype)
         r2 = torch.where(enough, r2_lvl, r2)
     return torch.empty_like(r2).index_copy_(0, order, r2)
 
@@ -552,7 +554,8 @@ def place_queries_with_diagnostics(
             if d.is_floating_point():
                 eps = max(eps, float(torch.finfo(d.dtype).eps))
             scale_sq = 4.0 * (dim + 2) * eps
-            if x.is_cuda and x.dtype == torch.float32 and torch.backends.cuda.matmul.allow_tf32:
+            from ._list_search import _strict_fp32_matmul
+            if x.is_cuda and x.dtype == torch.float32 and not _strict_fp32_matmul(True):
                 scale_sq += 4.0 / 1024.0
             x_norm = torch.linalg.vector_norm(x if x.is_floating_point() else x.float(), dim=1)
             tol = x_norm * math.sqrt(scale_sq)

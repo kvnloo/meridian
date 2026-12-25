@@ -1,4 +1,4 @@
-# Principal Fixed Dimensionless Constants (MERIDIAN v0.19.0)
+# Principal Fixed Dimensionless Constants (MERIDIAN v0.20.0)
 
 MERIDIAN has **zero dataset-specific tuning knobs** (every dataset runs the same default call `MERIDIAN().fit_transform(X)`). Like every practical numerical algorithm, it retains a small set of fixed dimensionless structural and numerical constants. Below is an explicit audit of the principal fixed constants in `v0.16.1` (31 swept, derived, structural, edge-case, or opt-in; 21 documented without full 0.5×/2× GPU sweeps (including `perp_init` and `eps = 1e-6`), 13 of them medium-severity).
 
@@ -189,7 +189,13 @@ The constants of the neighbour search (`_graph_cuda.py`) and of the order target
 - **Derived / infrastructure numerical guards (non-cliff, documented for completeness):**
   - `_cap_r2_by_neighbors` (`src/meridian/ood.py`): zero-constant neighbor-median cap on each neighbor's `r_j^2` inside `place_among` and `_sensitivity`, protecting against multi-outlier span inflation.
   - Near-tie tolerance `1e-5` and eigenvalue floor `1e-6` inside local tangent/sensitivity estimation (`src/meridian/ood.py`).
-  - `_query_device()` VRAM headroom estimate (`~110 B` per reference row + query-batch bytes + `0.3 GB` safety margin, with automatic `torch.cuda.OutOfMemoryError` fallback to CPU + `RuntimeWarning`), and `ListSearch._gather` skewed-list batch cap `most_cand * D < (1 << 26)` (`src/meridian/_graph_cuda.py`).
-  - Scoped shrink-only `s* <= 1.0` Cauchy KL equilibrium scale restricted strictly to full-row prior maps (`_prev_all_rows` in `src/meridian/_incremental.py`; zero new constants).
+  - `_query_device()` VRAM headroom estimate (`~110 B` per reference row + streamed query-chunk bytes + `0.3 GB` safety margin, re-checking GPU headroom on each call with automatic `torch.cuda.OutOfMemoryError` fallback to CPU + `RuntimeWarning`) (the `v0.19.0` `ListSearch._gather` size cap was removed in `v0.20.0` by the paged CUDA list search).
+  - Scoped shrink-only `s* <= 1.0` Cauchy KL equilibrium scale skips direct-start first capped updates while applying to full-row prior maps and subsequent chained capped updates (`_prev_all_rows` in `src/meridian/_incremental.py`; zero new constants).
 
 **Total open non-derived constants in `v0.19.0`: `9`** (2 direct-path [`c_tail = 0.010`, `(1 - H_2)^2`] + 5 full-row CUDA + 2 every-row `transform()` [`power = 4.0`, `kernel_width = 1.0`]).
+
+### v0.20.0 Exact Paged & Certified Dense-Panel CUDA List Search (`_list_search.py`, `_graph_cuda.py`, `_cuda.py`, `ood.py`, `meridian.py`)
+
+- **Zero new statistical/accuracy constants (`9` open non-derived statistical constants unchanged):** Both `_page_search` and `_products` compute the exact binary64 top-`k` distances with deterministic increasing row-ID tie-breaking (`0` differing neighbor sets between layouts).
+- **Hardware layout-dispatch threshold (`INFRA/TILE`, `0` accuracy effect, tracked transparently in `KEPT_CLIFFS.md`):** `_products` switches from paged streaming to tiled cuBLAS matrix products once feature-weighted pairs per list reach `wave = max(1, (SM_count * 32 * 128 * 256) // max(D, 256))`, and `_page_search` scales `page_size = max(128, ((4096 * 256) // max(D, 256)) // 128 * 128)` inversely with width above `256` features (`ListSearch` caches `x2` norms once per device state).
+- **Hardening guards (zero new constants):** Log-space `math.lgamma` inside `map_radius2` (`ood.py`, eliminates `n_components >= 342` overflow), `_strict_fp32_matmul(True)` in `ood.py:557` (fixes `fp32_precision = "tf32"` crash), non-sticky GPU recovery and streamed query-chunk VRAM sizing in `_query_device()` (`meridian.py`).

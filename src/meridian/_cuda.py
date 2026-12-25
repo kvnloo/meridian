@@ -17,21 +17,29 @@ def _checked(result):
 
 
 @lru_cache(None)
-def _compiled(device, source, name, fast_math):
+def _module(device, source, fast_math):
+    """Compile a translation unit once, even if it contains several entry points."""
     from cuda.bindings import driver, nvrtc
 
     major, minor = torch.cuda.get_device_capability(device)
     options = [f"--gpu-architecture=compute_{major}{minor}".encode()]
     if fast_math:
         options.append(b"--use_fast_math")
-    prog = _checked(nvrtc.nvrtcCreateProgram(source.encode(), name + b".cu", 0, [], []))
+    prog = _checked(nvrtc.nvrtcCreateProgram(source.encode(), b"kernels.cu", 0, [], []))
     try:
         _checked(nvrtc.nvrtcCompileProgram(prog, len(options), options))
         ptx = bytes(_checked(nvrtc.nvrtcGetPTXSize(prog)))
         _checked(nvrtc.nvrtcGetPTX(prog, ptx))
     finally:
         _checked(nvrtc.nvrtcDestroyProgram(prog))
-    module = _checked(driver.cuModuleLoadData(np.frombuffer(ptx, dtype=np.uint8)))
+    return _checked(driver.cuModuleLoadData(np.frombuffer(ptx, dtype=np.uint8)))
+
+
+@lru_cache(None)
+def _compiled(device, source, name, fast_math):
+    from cuda.bindings import driver
+
+    module = _module(device, source, fast_math)
     return module, _checked(driver.cuModuleGetFunction(module, name))
 
 

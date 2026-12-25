@@ -11,7 +11,8 @@ import math
 import torch
 
 from ._opt_cuda import _launch_ex
-from .primitives import _bisect_gaussian_shell, calibrate_local_affinities, far_norm_threshold, far_rank_scores
+from ._list_search import _SCAN, _strict_fp32_matmul, exhaustive_ids, scan_lists
+from .primitives import _bisect_gaussian_shell, calibrate_local_affinities, far_norm_threshold
 
 MAX_SHELL = 256          # largest neighbour count the fixed-size shared buffers below can hold
 _MIN_LIST = 1024         # mean rows per inverted list at least: with shorter ones launches take longer than distances
@@ -131,6 +132,10 @@ extern "C" __global__ void attract(const float2* __restrict__ Y, const int* __re
 }
 """
 
+# Fit already compiles this unit for its exact arithmetic. Do not ask for the
+# query kernels a second time when compiling attraction with fast math.
+_SEARCH = _SRC + _SCAN
+
 
 def _encode(x: torch.Tensor) -> torch.Tensor:
     """[0, 1] -> 16-bit code of the square root (relative error below 1e-4 for weights above 1e-3)."""
@@ -195,11 +200,49 @@ def merge_rows(x: torch.Tensor, query: torch.Tensor, cand: torch.Tensor, first: 
         step = max(1, (1 << 25) // len(part))
         for a in range(0, len(x), step):
             q = query[a:a + step]
-            if not _launch_ex(_SRC, b"merge_nearest", (x[a:a + step] @ part.T, q, x2[a:a + step], c2, D, I), (len(q), len(part), k, first + b), len(q), 256):
+            if not _launch_ex(_SEARCH, b"merge_nearest", (x[a:a + step] @ part.T, q, x2[a:a + step], c2, D, I), (len(q), len(part), k, first + b), len(q), 256):
                 raise RuntimeError("CUDA kernel launch failed")
 
 
-_ONE_MORE = 2e6        # numbers that are compared in the time that a search list by list needs to start on one more list
+def _query_lists(Q: torch.Tensor, C: torch.Tensor, probes: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Same probed set and far decision as double distances (order inside a set does not matter)."""
+    tab = torch.empty((len(Q), probes), dtype=torch.int16, device=Q.device)
+    near = torch.empty(len(Q), dtype=torch.bool, device=Q.device)
+    cut = far_norm_threshold(Q.dtype) ** 2
+    fi = torch.finfo(torch.float32)
+    g = (Q.shape[1] + 6) * fi.eps
+    if (not Q.is_cuda or Q.dtype != torch.float32 or C.dtype != Q.dtype or g >= 1
+            or not _strict_fp32_matmul(Q.is_cuda)):
+        for a, d2 in _squared_distances(Q, C):
+            v, j = d2.topk(probes, 1, largest=False)
+            tab[a:a + len(d2)], near[a:a + len(d2)] = j.short(), v[:, 0] <= cut
+        return tab, near
+
+    # A float product is enough if neither the probe boundary nor the far
+    # threshold can change. Sum of absolute terms in |q|² + |c|² - 2q·c
+    # is at most (|q| + |c|)². Include cast, additions and final rounding.
+    c2 = C.double().square().sum(1)
+    norm, bias = c2.max().sqrt(), c2.float()
+    step = max(1, (1 << 25) // len(C))
+    for a in range(0, len(Q), step):
+        sl = slice(a, a + step)
+        x = Q[sl]
+        x2 = x.double().square().sum(1)
+        d2 = torch.addmm(bias, x, C.T, alpha=-2.0).add_(x2.float()[:, None])
+        v, j = d2.topk(min(probes + 1, len(C)), 1, largest=False)
+        del d2
+        tab[sl], near[sl] = j[:, :probes].short(), v[:, 0] <= cut
+        total = (norm + x2.sqrt()).square()
+        error = g / (1 - g) * total + (Q.shape[1] + 6) * fi.tiny
+        ok = ((v[:, 0].double() - cut).abs() > error) & (total + error <= fi.max)
+        if probes < len(C):
+            ok &= v[:, probes].double() - v[:, probes - 1].double() > 2 * error
+        redo = (~ok).nonzero().flatten()
+        if len(redo):
+            _, exact = next(_squared_distances(x[redo], C))  # subset of a single tile
+            v, j = exact.topk(probes, 1, largest=False)
+            tab[a + redo], near[a + redo] = j.short(), v[:, 0] <= cut
+    return tab, near
 
 
 class ListSearch:
@@ -214,6 +257,7 @@ class ListSearch:
         self.count = torch.bincount(lists, minlength=len(centers))
         self.ends = torch.cat([self.count.new_zeros(1), self.count.cumsum(0)]).to(torch.int32)
         self.start, self.size = self.ends[:-1].tolist(), self.count.tolist()
+        self._x2_cache = [None]
 
     def merge(self, Q: torch.Tensor, tab: torch.Tensor, D: torch.Tensor, I: torch.Tensor, first_id: int = 0) -> None:
         """Merge the rows of the lists in tab, (len(Q), w), into the squared distances D and ids I of the queries. Row r of X has the id first_id + r."""
@@ -236,60 +280,38 @@ class ListSearch:
     def __call__(self, Q: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
         """(ids, distances) of the k nearest rows of every query, nearest first."""
         M, dev = len(Q), Q.device
-        tab, near = torch.empty((M, self.probes), device=dev, dtype=torch.int16), torch.empty(M, device=dev)
-        for a, d2 in _squared_distances(Q, self.centers):
-            v, at = d2.topk(self.probes, dim=1, largest=False)
-            tab[a:a + len(d2)], near[a:a + len(d2)] = at.to(torch.int16), v[:, 0]
-        cand_counts = self.count[tab.long()]
-        most_cand = max(int(cand_counts.sum(dim=1).max().item()), k) if M > 0 else k
-        if (most_cand * Q.shape[1] < (1 << 26)
-                and float(cand_counts.sum().item()) * Q.shape[1] < _ONE_MORE * min(tab.numel(), len(self.size))):
-            I = self._gather(Q, tab.long(), k)
-        else:
-            D, I = torch.full((M, k), float("inf"), device=dev), torch.full((M, k), -1, device=dev, dtype=torch.int32)
-            self.merge(Q, tab, D, I, first_id=M)                                        # above the numbers of the queries: the kernel skips a row with the query's own
-            I = I.long() - M
-        I = I.sort(dim=1).values                                                        # the same rows are at the same distances, however they were found
-        D, step = torch.empty((M, k), device=dev), max(1, (1 << 27) // (k * Q.shape[1]))
-        for a in range(0, M, step):
-            D[a:a + step] = (Q[a:a + step, None] - self.X[I[a:a + step].clamp_min(0)]).norm(dim=2)
-        lost = I[:, 0] < 0
-        D, at = D.sort(dim=1, stable=True)
-        I = I.gather(1, at)
-        alone = (lost | ~(near <= far_norm_threshold(Q.dtype) ** 2)).nonzero().squeeze(1)
-        if len(alone):                                                                  # lists with fewer than k rows, or a query so far out that its squares lose half their digits
-            I[alone], D[alone] = self._among_all(Q[alone], k)
-        return I, D
+        tab, ordinary = _query_lists(Q, self.centers, self.probes)
+        far = (~ordinary).nonzero().flatten()
+        if len(far):
+            ids = torch.empty((M, k), dtype=torch.long, device=dev)
+            dist = torch.empty((M, k), dtype=Q.dtype, device=dev)
+            ids[far], dist[far] = self._among_all(Q[far], k)
+            rest = ordinary.nonzero().flatten()
+            if len(rest):
+                ids[rest], dist[rest] = self._within_lists(Q[rest], tab[rest], k)
+            return ids, dist
+        return self._within_lists(Q, tab, k)
 
-    def _gather(self, Q: torch.Tensor, tab: torch.Tensor, k: int) -> torch.Tensor:
-        """For few queries: ids of the k nearest rows among those of the lists in tab, which are gathered for every query; -1 where there are fewer."""
-        size, dev = self.count[tab], Q.device
-        ends, rows = size.cumsum(1), size.sum(1)
-        first = self.ends[tab].long() - (ends - size)                                    # number of a list's first row, less the rows gathered before it
-        out = torch.full((len(Q), k), -1, device=dev, dtype=torch.int64)
-        most = max(int(rows.max()), k)
-        step = max(1, (1 << 26) // (most * Q.shape[1]))
+    def _within_lists(self, Q: torch.Tensor, tab: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+        ids = scan_lists(self.X, Q, tab, self.ends, k, _SEARCH, x2_cache=self._x2_cache)
+        short = (ids < 0).any(1).nonzero().flatten()
+        if len(short):  # selected lists hold fewer than k rows; compare with all rows
+            ends = self.ends.new_tensor([0, len(self.X)])
+            ids[short] = scan_lists(self.X, Q[short], tab.new_zeros((len(short), 1)), ends, k, _SEARCH, x2_cache=self._x2_cache)
+        # Public distances use the same final norm and reference-id tie rule as before.
+        ids = ids.sort(dim=1).values
+        d = Q.new_empty((len(Q), k))
+        step = max(1, (1 << 27) // (k * Q.shape[1]))
         for a in range(0, len(Q), step):
-            at = torch.arange(most, device=dev).expand(len(ends[a:a + step]), -1).contiguous()
-            on = at < rows[a:a + step, None]
-            cand = torch.where(on, at + first[a:a + step].gather(1, torch.searchsorted(ends[a:a + step].contiguous(), at, right=True).clamp_max(tab.shape[1] - 1)), 0)
-            d = (self.X[cand] - Q[a:a + step, None]).square_().sum(2)
-            best, i = torch.where(on, d, torch.full_like(d, float("inf"))).topk(k, dim=1, largest=False)
-            out[a:a + step] = torch.where(best < float("inf"), cand.gather(1, i), -1)
-        return out
+            d[a:a + step] = (Q[a:a + step, None] - self.X[ids[a:a + step]]).norm(dim=2)
+        d, at = d.sort(dim=1, stable=True)
+        return ids.gather(1, at), d
 
     def _among_all(self, Q: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Search over all rows in double precision."""
         q = Q.double()
         length = q.norm(dim=1).clamp_min(1.0)
-        best = torch.full((len(q), k), float("inf"), device=q.device, dtype=torch.float64)
-        ids = torch.zeros((len(q), k), device=q.device, dtype=torch.int64)
-        step = max(k, (1 << 24) // max(len(q), self.X.shape[1]))
-        for a in range(0, len(self.X), step):
-            x = self.X[a:a + step].double()
-            score = far_rank_scores(q, x, x.square().sum(1), length)
-            best, at = torch.cat([best, score], 1).topk(k, dim=1, largest=False)
-            ids = torch.cat([ids, torch.arange(a, a + len(x), device=q.device).expand(len(q), -1)], 1).gather(1, at)
+        ids = exhaustive_ids(self.X, q, length, k)
         d = (q[:, None] - self.X[ids].double()).norm(dim=2)
         d, at = d.sort(dim=1)
         return ids.gather(1, at), d.clamp_max(torch.finfo(Q.dtype).max).to(Q.dtype)
@@ -407,7 +429,8 @@ class SharedNeighborGraph:
         return self
 
     def _run(self, name, tensors, scalars, blocks, threads):
-        if not _launch_ex(_SRC, name, tensors, scalars, blocks, threads, fast_math=name == b"attract"):
+        fast = name == b"attract"
+        if not _launch_ex(_SRC if fast else _SEARCH, name, tensors, scalars, blocks, threads, fast_math=fast):
             raise RuntimeError("CUDA kernel launch failed")
 
     def _reverse_edges(self, to, p, one_way, step: int = 1 << 25, block: int = 1 << 23):

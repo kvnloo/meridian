@@ -12,6 +12,7 @@ def test_v0180_ood_multi_outlier_median_scale():
     """Multi-outlier extreme geometry (far=2,3,5 at D=100 around tight cluster): median scale stays < 1 sd."""
     from meridian.ood import fit_ood_state, place_queries_with_diagnostics
 
+    torch.manual_seed(0)
     for landmarks in (False, True):
         for n_far in (2, 3, 5, 6):
             rng = np.random.default_rng(7)
