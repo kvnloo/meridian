@@ -144,7 +144,7 @@ def test_probe_knn_is_exact_where_it_searched():
     dev = torch.device("cuda")
     X = torch.as_tensor(_blobs(6000)[0], device=dev)
     Z = X.clone()
-    order, idx, dist, lists = probe_knn(Z, 40, seed=0)
+    order, idx, dist, lists, _ = probe_knn(Z, 40, seed=0)
     assert torch.equal(Z, X[order]) and sorted(order.tolist()) == list(range(6000))
     assert bool((lists[1:] >= lists[:-1]).all())
     assert torch.allclose(dist, (Z[:, None] - Z[idx.long()]).norm(dim=2), rtol=2e-3, atol=2e-3)
@@ -167,7 +167,7 @@ def test_probe_knn_returns_real_neighbours_at_size(k):
     X = 1.5 * torch.randn(300, D, device=dev, generator=g)[y] + torch.randn(N, D, device=dev, generator=g) * (0.1 + torch.rand(300, 1, device=dev, generator=g))[y]
     for seed in range(3):
         Z = X.clone()
-        _, idx, dist, _ = probe_knn(Z, k, seed=seed)
+        _, idx, dist, *_ = probe_knn(Z, k, seed=seed)
         assert int(idx.min()) >= 0 and int(idx.max()) < N
         assert bool(torch.isfinite(dist).all()) and bool((dist[:, 1:] >= dist[:, :-1]).all())
         for a in range(0, N, 50_000):
@@ -183,7 +183,7 @@ def test_probe_knn_keeps_its_precision_far_from_the_origin():
     far[3000:] += 3000.0
     dev = torch.device("cuda")
     Z = torch.as_tensor(far, device=dev)
-    order, idx, _, _ = probe_knn(Z, 15, seed=0)
+    order, idx, *_ = probe_knn(Z, 15, seed=0)
     d = torch.cdist(torch.as_tensor(far[3000:], device=dev).double(), torch.as_tensor(far[3000:], device=dev).double()).fill_diagonal_(float("inf"))
     true = d.topk(15, largest=False).indices + 3000
     nb = torch.empty_like(idx, dtype=torch.long)
@@ -196,7 +196,7 @@ def test_shared_neighbour_graph_matches_reference():
     from meridian._graph_cuda import SharedNeighborGraph, probe_knn
     from meridian._opt_cuda import CudaAttraction
     X = torch.as_tensor(_blobs(5000)[0], device="cuda")
-    _, idx, dist, _ = probe_knn(X, 60, seed=0)
+    _, idx, dist, *_ = probe_knn(X, 60, seed=0)
     src, dst, w, sigma = calibrate_hybrid_affinities(idx.long(), dist, k_local=15)
     G = SharedNeighborGraph(idx, dist, 15).symmetrise()
     assert len(src) == idx.numel() + len(G.rev)
@@ -304,7 +304,7 @@ def test_fit_over_all_rows(kw):
     m = MERIDIAN(device="cuda", seed=0, atlas_size=1000, **kw)
     Y = m.fit_transform(X)
     assert Y.shape == (3000, 2) and np.isfinite(Y).all()
-    assert m._is_atlas and m._n_ref == 1000 and len(m._X_ref) == 1000
+    assert not m._is_atlas and m._n_ref == 3000 and len(m._X_ref) == 3000                     # every row is the reference of transform()
     if kw.get("n_epochs") is None:
         c = np.stack([Y[y == i].mean(0) for i in range(5)])
         near = ((Y[:, None] - c[None]) ** 2).sum(2).argmin(1)
@@ -326,9 +326,9 @@ def test_reference_carries_final_coordinates_and_never_moves(tmp_path):
     m = MERIDIAN(device="cuda", seed=0, atlas_size=1000).fit(X[:3500])
     ref, emb = m._Y_ref.clone(), m.embedding_.copy()
     unit = ((X[:3500].astype(np.float64) - m._x_mean) / m._x_scale).astype(np.float32)                     # as transform() reads a query
-    rows = [int(np.flatnonzero((unit == r).all(1))[0]) for r in m._X_ref.numpy()]
-    assert np.array_equal(emb[rows], ref.numpy())
-    assert np.median(np.linalg.norm(m.transform(X[rows]) - emb[rows], axis=1)) < 0.01 * np.linalg.norm(emb, axis=1).max()
+    rows = m._ref_rows.numpy()
+    assert sorted(rows) == list(range(3500)) and np.array_equal(unit[rows], m._X_ref.numpy()) and np.array_equal(emb[rows], ref.numpy())
+    assert np.array_equal(m.transform(X[:3500]), emb)                                                      # a fitted row returns to its place
     Y = m.transform(X[3500:])
     assert torch.equal(ref, m._Y_ref) and np.array_equal(emb, m.embedding_)
     m.save(str(tmp_path / "m.pkl"))
@@ -504,7 +504,7 @@ def test_probe_knn_with_most_rows_in_one_list(monkeypatch):
             blocks.append(tuple(scalars[:2]))
         return inner(source, name, tensors, scalars, *a, **k)
     monkeypatch.setattr(G, "_launch_ex", launch)
-    _, idx, dist, _ = G.probe_knn(X, 30, seed=0)
+    _, idx, dist, *_ = G.probe_knn(X, 30, seed=0)
     assert int(idx.min()) >= 0 and bool(torch.isfinite(dist).all())
     assert max(c for _, c in blocks) <= 1 << 14
 
@@ -521,7 +521,7 @@ def test_probe_knn_finds_the_rows_of_a_lost_list(monkeypatch):
         if len(calls) > 1:                                                              # the first list gets lost
             inner(x, query, cand, first, D, I)
     monkeypatch.setattr(G, "merge_rows", merge)
-    order, idx, dist, _ = G.probe_knn(X, 256, seed=0)
+    order, idx, dist, *_ = G.probe_knn(X, 256, seed=0)
     assert calls[-1] == 300 and int(idx.min()) >= 0 and bool(torch.isfinite(dist).all())
     true = torch.cdist(X.double(), X.double()).fill_diagonal_(float("inf")).topk(256, largest=False).values
     assert torch.allclose(dist.double(), true, atol=1e-3)
@@ -541,6 +541,8 @@ def test_every_legal_mesh_size_fits(grid_size):
 def test_a_reference_smaller_than_the_neighbourhood(atlas_size):
     X, _ = _blobs(400)
     m = MERIDIAN(device="cuda", seed=0, atlas_size=atlas_size, n_neighbors=15).fit(X)
+    assert len(m._X_ref) == 400
+    m._keep_landmarks(atlas_size)                                                       # what a joint partial_fit() starts from
     assert len(m._X_ref) == atlas_size and m._k_eff < atlas_size
     assert np.isfinite(m.embedding_).all() and np.isfinite(m.transform(X[:20] + 0.01)).all()
 
@@ -653,7 +655,7 @@ def _far_links(n=120_000, **kw):
     from meridian._far_links import FarLinks
     from meridian._graph_cuda import probe_knn
     X = _clusters(n, **kw)
-    order, idx, dist, lists = probe_knn(X, 60, seed=0)                                    # re-orders X
+    order, idx, dist, lists, _ = probe_knn(X, 60, seed=0)                                 # re-orders X
     return X, FarLinks(X, lists, 15, seed=0), idx, dist
 
 

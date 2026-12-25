@@ -11,7 +11,7 @@ import math
 import torch
 
 from ._opt_cuda import _launch_ex
-from .primitives import _bisect_gaussian_shell, calibrate_local_affinities
+from .primitives import _bisect_gaussian_shell, calibrate_local_affinities, far_norm_threshold, far_rank_scores
 
 MAX_SHELL = 256          # largest neighbour count the fixed-size shared buffers below can hold
 _MIN_LIST = 1024         # mean rows per inverted list at least: with shorter ones launches take longer than distances
@@ -199,16 +199,113 @@ def merge_rows(x: torch.Tensor, query: torch.Tensor, cand: torch.Tensor, first: 
                 raise RuntimeError("CUDA kernel launch failed")
 
 
+_ONE_MORE = 2e6        # numbers that are compared in the time that a search list by list needs to start on one more list
+
+
+class ListSearch:
+    """The k rows of X nearest to a query, by exact distances to the rows of the inverted lists nearest to it (CUDA).
+
+    X: the rows in the order of their lists; lists: the list of every row, ascending; centers: the centre of every list;
+    probes: number of lists searched for a query.
+    """
+
+    def __init__(self, X: torch.Tensor, lists: torch.Tensor, centers: torch.Tensor, probes: int):
+        self.X, self.centers, self.probes = X, centers, min(int(probes), len(centers))
+        self.count = torch.bincount(lists, minlength=len(centers))
+        self.ends = torch.cat([self.count.new_zeros(1), self.count.cumsum(0)]).to(torch.int32)
+        self.start, self.size = self.ends[:-1].tolist(), self.count.tolist()
+
+    def merge(self, Q: torch.Tensor, tab: torch.Tensor, D: torch.Tensor, I: torch.Tensor, first_id: int = 0) -> None:
+        """Merge the rows of the lists in tab, (len(Q), w), into the squared distances D and ids I of the queries. Row r of X has the id first_id + r."""
+        w = tab.shape[1]
+        tab = tab.reshape(-1)
+        by_list = tab.argsort(stable=True)
+        n_query = torch.bincount(tab.long(), minlength=len(self.size)).tolist()
+        rows = torch.div(by_list, w, rounding_mode="floor").to(torch.int32)
+        p = 0
+        for j, n in enumerate(n_query):
+            if n and self.size[j]:
+                a0, c = self.start[j], self.centers[j]
+                cand = self.X[a0:a0 + self.size[j]] - c                                 # relative to the centre: no cancellation far from the origin
+                for a in range(p, p + n, 1 << 18):
+                    q = rows[a:min(a + (1 << 18), p + n)]
+                    merge_rows(Q[q.long()] - c, q, cand, first_id + a0, D, I)
+            p += n
+
+    @torch.no_grad()
+    def __call__(self, Q: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """(ids, distances) of the k nearest rows of every query, nearest first."""
+        M, dev = len(Q), Q.device
+        tab, near = torch.empty((M, self.probes), device=dev, dtype=torch.int16), torch.empty(M, device=dev)
+        for a, d2 in _squared_distances(Q, self.centers):
+            v, at = d2.topk(self.probes, dim=1, largest=False)
+            tab[a:a + len(d2)], near[a:a + len(d2)] = at.to(torch.int16), v[:, 0]
+        cand_counts = self.count[tab.long()]
+        most_cand = max(int(cand_counts.sum(dim=1).max().item()), k) if M > 0 else k
+        if (most_cand * Q.shape[1] < (1 << 26)
+                and float(cand_counts.sum().item()) * Q.shape[1] < _ONE_MORE * min(tab.numel(), len(self.size))):
+            I = self._gather(Q, tab.long(), k)
+        else:
+            D, I = torch.full((M, k), float("inf"), device=dev), torch.full((M, k), -1, device=dev, dtype=torch.int32)
+            self.merge(Q, tab, D, I, first_id=M)                                        # above the numbers of the queries: the kernel skips a row with the query's own
+            I = I.long() - M
+        I = I.sort(dim=1).values                                                        # the same rows are at the same distances, however they were found
+        D, step = torch.empty((M, k), device=dev), max(1, (1 << 27) // (k * Q.shape[1]))
+        for a in range(0, M, step):
+            D[a:a + step] = (Q[a:a + step, None] - self.X[I[a:a + step].clamp_min(0)]).norm(dim=2)
+        lost = I[:, 0] < 0
+        D, at = D.sort(dim=1, stable=True)
+        I = I.gather(1, at)
+        alone = (lost | ~(near <= far_norm_threshold(Q.dtype) ** 2)).nonzero().squeeze(1)
+        if len(alone):                                                                  # lists with fewer than k rows, or a query so far out that its squares lose half their digits
+            I[alone], D[alone] = self._among_all(Q[alone], k)
+        return I, D
+
+    def _gather(self, Q: torch.Tensor, tab: torch.Tensor, k: int) -> torch.Tensor:
+        """For few queries: ids of the k nearest rows among those of the lists in tab, which are gathered for every query; -1 where there are fewer."""
+        size, dev = self.count[tab], Q.device
+        ends, rows = size.cumsum(1), size.sum(1)
+        first = self.ends[tab].long() - (ends - size)                                    # number of a list's first row, less the rows gathered before it
+        out = torch.full((len(Q), k), -1, device=dev, dtype=torch.int64)
+        most = max(int(rows.max()), k)
+        step = max(1, (1 << 26) // (most * Q.shape[1]))
+        for a in range(0, len(Q), step):
+            at = torch.arange(most, device=dev).expand(len(ends[a:a + step]), -1).contiguous()
+            on = at < rows[a:a + step, None]
+            cand = torch.where(on, at + first[a:a + step].gather(1, torch.searchsorted(ends[a:a + step].contiguous(), at, right=True).clamp_max(tab.shape[1] - 1)), 0)
+            d = (self.X[cand] - Q[a:a + step, None]).square_().sum(2)
+            best, i = torch.where(on, d, torch.full_like(d, float("inf"))).topk(k, dim=1, largest=False)
+            out[a:a + step] = torch.where(best < float("inf"), cand.gather(1, i), -1)
+        return out
+
+    def _among_all(self, Q: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Search over all rows in double precision."""
+        q = Q.double()
+        length = q.norm(dim=1).clamp_min(1.0)
+        best = torch.full((len(q), k), float("inf"), device=q.device, dtype=torch.float64)
+        ids = torch.zeros((len(q), k), device=q.device, dtype=torch.int64)
+        step = max(k, (1 << 24) // max(len(q), self.X.shape[1]))
+        for a in range(0, len(self.X), step):
+            x = self.X[a:a + step].double()
+            score = far_rank_scores(q, x, x.square().sum(1), length)
+            best, at = torch.cat([best, score], 1).topk(k, dim=1, largest=False)
+            ids = torch.cat([ids, torch.arange(a, a + len(x), device=q.device).expand(len(q), -1)], 1).gather(1, at)
+        d = (q[:, None] - self.X[ids].double()).norm(dim=2)
+        d, at = d.sort(dim=1)
+        return ids.gather(1, at), d.clamp_max(torch.finfo(Q.dtype).max).to(Q.dtype)
+
+
 @torch.no_grad()
-def probe_knn(X: torch.Tensor, k: int, *, seed: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+def probe_knn(X: torch.Tensor, k: int, *, seed: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, ListSearch]:
     """The k nearest neighbours of every row; re-orders X in place by inverted list.
 
     Every row probes the lists nearest to itself, and distances are exact, so the only approximation
     is which lists were probed. The number of other lists doubles until a doubling shortens the mean
     distance to the k neighbours by less than one part in k; with all lists probed the search is exact.
 
-    Returns (order, idx, dist, lists): order[r] is the original row now at r, idx (N, k) int32 and
-    dist (N, k) float32 are ascending and refer to the new order, lists[r] is the inverted list of r.
+    Returns (order, idx, dist, lists, search): order[r] is the original row now at r, idx (N, k) int32 and
+    dist (N, k) float32 are ascending and refer to the new order, lists[r] is the inverted list of r, and
+    search finds the neighbours of new rows in as many lists.
     """
     N = len(X)
     dev = X.device
@@ -226,9 +323,7 @@ def probe_knn(X: torch.Tensor, k: int, *, seed: int) -> tuple[torch.Tensor, torc
     order = lab.argsort(stable=True)
     X.copy_(X[order])
     lab = lab[order]
-    size = torch.bincount(lab, minlength=L)
-    start = (size.cumsum(0) - size).tolist()
-    size = size.tolist()
+    found = ListSearch(X, lab, C, L)
     D = torch.full((N, k), float("inf"), device=dev)
     I = torch.full((N, k), -1, device=dev, dtype=torch.int32)
 
@@ -240,22 +335,6 @@ def probe_knn(X: torch.Tensor, k: int, *, seed: int) -> tuple[torch.Tensor, torc
             tab[a:b] = d2.scatter_(1, lab[a:b, None], -1.0).topk(hi, dim=1, largest=False, sorted=True).indices[:, lo:hi].to(torch.int16)
         return tab
 
-    def search(tab: torch.Tensor) -> None:
-        """Merge the rows of the lists in tab (N, w) into the neighbours of every row."""
-        w = tab.shape[1]
-        tab = tab.reshape(-1)
-        by_list = tab.argsort(stable=True)
-        n_query = torch.bincount(tab.long(), minlength=L).tolist()
-        rows = torch.div(by_list, w, rounding_mode="floor").to(torch.int32)
-        p = 0
-        for j in range(L):
-            if n_query[j] and size[j]:
-                cand = X[start[j]:start[j] + size[j]] - C[j]                            # relative to the centre: no cancellation far from the origin
-                for a in range(p, p + n_query[j], 1 << 18):
-                    q = rows[a:min(a + (1 << 18), p + n_query[j])]
-                    merge_rows(X[q.long()] - C[j], q, cand, start[j], D, I)
-            p += n_query[j]
-
     def mean_distance() -> float:
         return sum(float(D[a:a + (1 << 18)].sqrt().sum(dtype=torch.float64)) for a in range(0, N, 1 << 18)) / (float(N) * k)
 
@@ -266,7 +345,7 @@ def probe_knn(X: torch.Tensor, k: int, *, seed: int) -> tuple[torch.Tensor, torc
         while done < goal:
             tab = nearest_lists(done, min(done + wide, goal))
             for a in range(0, tab.shape[1], at_once):
-                search(tab[:, a:a + at_once])
+                found.merge(X, tab[:, a:a + at_once], D, I)
             done += tab.shape[1]
         now = mean_distance()
         if math.isfinite(now) and before - now <= now / k:
@@ -277,7 +356,8 @@ def probe_knn(X: torch.Tensor, k: int, *, seed: int) -> tuple[torch.Tensor, torc
         D[short], I[short] = float("inf"), -1
         mean = X.mean(0)
         merge_rows(X[short] - mean, short.to(torch.int32), X - mean, 0, D, I)
-    return order, I, D.clamp_min_(0.0).sqrt_(), lab
+    found.probes = done
+    return order, I, D.clamp_min_(0.0).sqrt_(), lab, found
 
 
 class SharedNeighborGraph:

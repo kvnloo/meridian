@@ -35,7 +35,8 @@ def fit_ood_state(
     with torch.no_grad():
         if valid is None:
             d_ref = ref_knn_dists.mean(dim=1).clamp_min(1e-12)
-            scale = d_ref[ref_knn_idx].mean(dim=1)
+            step = max(1, (1 << 25) // max(ref_knn_idx.shape[1], 1))
+            scale = torch.cat([d_ref[part.long()].mean(dim=1) for part in ref_knn_idx.split(step)])
             d_near = ref_knn_dists.min(dim=1).values
         else:
             vf = valid.to(ref_knn_dists.dtype)
@@ -214,47 +215,262 @@ def _distortion(x, y, state, input_scale, map_scale):
     return loss @ (mass / mass.sum().clamp_min(1.e-12))
 
 
-def _local_sensitivity(x, features, delta, curvature, scale, d):
-    """Gauss-Newton sensitivity of the local mode, not of the novelty rank.
+def map_radius2(Y: torch.Tensor, k: int) -> torch.Tensor:
+    """For every row, the squared radius of a ball of the map that holds k rows at the density around it.
 
-    Treat neighbors, mode selection, widths and radial extrapolation as
-    fixed. Never materialize a feature-by-feature matrix per query.
+    The density is that of the smallest cell with at least k rows of a tree that halves the bounding cube along every axis.
     """
-    prod = scale * d
-    far_norm = far_norm_threshold(x.dtype)
-    bad_rows = (~torch.isfinite(prod)).any(dim=1)
-    if x.numel() > 0:
-        bad_rows = bad_rows | (x.abs().amax(dim=1) > far_norm)
-    if bool(bad_rows.any().item()):
-        near_ids = torch.nonzero(~bad_rows, as_tuple=False).squeeze(1)
-        far_ids = torch.nonzero(bad_rows, as_tuple=False).squeeze(1)
-        jac = x.new_empty((len(x), delta.shape[2], x.shape[1]))
-        if near_ids.numel() > 0:
-            w_n = curvature[near_ids] / prod[near_ids].clamp_min(1.e-8)
-            jac[near_ids] = torch.bmm(
-                (w_n[:, :, None] * delta[near_ids]).transpose(1, 2),
-                x[near_ids, None] - features[near_ids],
-            )
-        denom64 = (scale[far_ids].double() * d[far_ids].double()).clamp_min(1.e-8)
-        unit_f = ((x[far_ids, None].double() - features[far_ids].double()) / denom64[:, :, None]).to(x.dtype)
-        jac[far_ids] = torch.bmm((curvature[far_ids, :, None] * delta[far_ids]).transpose(1, 2), unit_f)
+    N, dim = Y.shape
+    if N == 0:
+        return Y.new_empty(0)
+    low = Y.amin(dim=0)
+    span = float((Y.amax(dim=0) - low).max())
+    if not span > 0.0:
+        return torch.ones(N, device=Y.device, dtype=Y.dtype)
+    depth = min(62 // dim, 20)                                                           # float32 tells no finer cells apart
+    cell = ((Y - low).double() / span * (1 << depth)).long().clamp_(0, (1 << depth) - 1)
+    code = torch.zeros(N, device=Y.device, dtype=torch.int64)
+    for bit in range(depth):                                                             # rows of a cell of any level are neighbours in this order
+        for c in range(dim):
+            code |= ((cell[:, c] >> bit) & 1) << (bit * dim + c)
+    code, order = code.sort()
+    ball = math.pi ** (dim / 2) / math.gamma(dim / 2 + 1)
+    r2 = torch.empty(N, device=Y.device, dtype=Y.dtype)
+    for level in range(depth + 1):
+        _, of_row, size = torch.unique_consecutive(code >> (dim * (depth - level)), return_inverse=True, return_counts=True)
+        rows = size[of_row]
+        enough = rows >= (k if level else 0)
+        if not bool(enough.any()):
+            break
+        finfo = torch.finfo(Y.dtype)
+        r2_lvl = ((k / rows.double() / ball).pow(2.0 / dim) * (span / (1 << level)) ** 2).clamp(finfo.tiny, finfo.max).to(Y.dtype)
+        r2 = torch.where(enough, r2_lvl, r2)
+    return torch.empty_like(r2).index_copy_(0, order, r2)
+
+
+def _cap_r2_by_neighbors(places: torch.Tensor, r2: torch.Tensor,
+                         valid: torch.Tensor | None = None,
+                         apart: torch.Tensor | None = None) -> torch.Tensor:
+    """Cap each neighbour's squared kernel width at its median squared map distance to the other k - 1 neighbours.
+
+    On small or sparse references where a tight cluster holds fewer than k rows, map_radius2 falls back to a coarse
+    ancestor cell spanning empty space; capping against the query's own neighbour geometry prevents distant outliers
+    from pulling the placed point out of the cluster, with zero new tuning constants.
+    """
+    k = places.shape[1]
+    if k < 2:
+        return r2
+    tiny = torch.finfo(r2.dtype).tiny
+    if apart is None:
+        apart = (places[:, :, None] - places[:, None]).square().sum(3)
+    if valid is None:
+        other = apart.sort(dim=2).values[:, :, 1:]
+        med = other[:, :, (k - 2) // 2]
+        return torch.where(med > tiny, torch.minimum(r2, med), r2)
+    eye = torch.eye(k, device=places.device, dtype=torch.bool)[None]
+    ok_col = valid[:, None, :] & (~eye)
+    masked = torch.where(ok_col, apart, torch.full_like(apart, float("inf")))
+    sorted_d = masked.sort(dim=2).values
+    n_other = ok_col.sum(dim=2)
+    mid = ((n_other - 1) // 2).clamp_min(0)
+    med = sorted_d.gather(2, mid.unsqueeze(2)).squeeze(2)
+    use = (n_other >= 1) & valid & torch.isfinite(med) & (med > tiny)
+    return torch.where(use, torch.minimum(r2, med), r2)
+
+
+def place_among(places: torch.Tensor, r2: torch.Tensor, d: torch.Tensor, s: torch.Tensor, steps: int,
+                valid: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+    """The place on the map where the neighbours of a new row are densest, and the weights of the neighbours.
+
+    y = argmax sum_j (s_j / d_j)^4 / (1 + |y - y_j|^2 / r_j^2) over the k nearest reference rows j. d_j is the distance to
+    row j and s_j the mean distance of row j to its own neighbours, so a neighbour counts by how near the new row is by
+    the measure of that neighbour: a hub, which is among the nearest rows of very many others, does not collect them, and a copy of a
+    reference row takes its place. The kernel is the similarity of the map, as wide as the ball that holds k rows at y_j,
+    capped at the neighbour's median squared distance to the other neighbours.
+    Mean shift, from the neighbour's place with the largest sum.
+    """
+    tiny = torch.finfo(d.dtype).tiny
+    d_fin = torch.isfinite(d)
+    valid_eff = d_fin if valid is None else (valid & d_fin)
+    any_fin = valid_eff.any(dim=1, keepdim=True)
+    d_safe = torch.where(valid_eff, d.clamp_min(tiny), torch.ones_like(d))
+    u = torch.log(d_safe) - torch.log(s.clamp_min(tiny))
+    u = torch.where(valid_eff, u, torch.full_like(u, float("inf")))
+    u_min = torch.where(any_fin, u.amin(dim=1, keepdim=True), torch.zeros_like(u[:, :1]))
+    w = torch.where(valid_eff, torch.exp(4.0 * (u_min - u)), torch.zeros_like(u))
+    if not bool(any_fin.all()):
+        fallback_mask = (~any_fin) & (torch.ones_like(valid_eff) if valid is None else valid)
+        w = torch.where(any_fin, w, fallback_mask.to(w.dtype))
+    apart = (places[:, :, None] - places[:, None]).square().sum(3)
+    r2_eff = _cap_r2_by_neighbors(places, r2, valid, apart=apart)
+    value = (w[:, None] / (1.0 + apart / r2_eff[:, None])).sum(2)
+    if valid is not None:
+        value = torch.where(valid, value, torch.full_like(value, -1.0))
+    tied = value >= (1.0 - 1e-5) * value.amax(dim=1, keepdim=True)                         # the leftmost of equal ones: the order of the rows does not matter
+    first = torch.where(tied, places[:, :, 0], torch.full_like(value, float("inf"))).argmin(dim=1)
+    y = places[torch.arange(len(places), device=places.device), first]
+    for _ in range(steps):
+        off = places - y[:, None]
+        g = w / r2_eff / (1.0 + off.square().sum(2) / r2_eff).square()
+        y = y + (g[:, :, None] * off).sum(1) / g.sum(1, keepdim=True).clamp_min(tiny)
+    return y, w
+
+
+@torch.no_grad()
+def place_among_landmarks(x: torch.Tensor, idx: torch.Tensor, d: torch.Tensor, dev_state: dict, steps: int,
+                          sensitivity: bool = False) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Places of rows whose reference is a set of landmarks, each standing for many rows, and, if asked for, dy/dx (dy/dx)^T.
+
+    Many rows share the same nearest landmarks, and `place_among` would bring them to nearly one place. Here a regression of the
+    landmarks' places on their features (kernel-ridge moving least squares around a robust mode) keeps them apart.
+    """
+    from .primitives import calibrate_local_affinities
+
+    dev, k = d.device, idx.shape[1]
+    nbr = dev_state["Y_ref"][idx]
+    weights = calibrate_local_affinities(d)[2]
+    f_dual = dev_state.get("sinkhorn_dual")
+    if f_dual is not None and len(f_dual) == len(dev_state["Y_ref"]):
+        # Empirical-Bayes damped Sinkhorn marginal scaling (gamma* = CV_0 / (1 + CV_0)):
+        # p_{j|q} proportional to K_{qj} * exp(gamma* * f_j), where hubs have f_j < 0.
+        exact_hit = (d <= 1e-12).any(dim=1, keepdim=True)
+        gamma_s = float(dev_state.get("sinkhorn_gamma", 0.5))
+        lv = gamma_s * f_dual[idx].clamp_max(0.0)
+        w_adj = weights * torch.exp(lv - lv.amax(dim=1, keepdim=True))
+        w_sum = w_adj.sum(dim=1, keepdim=True)
+        weights = torch.where(exact_hit | (w_sum <= 1e-12), weights, w_adj / w_sum.clamp_min(1e-12))
+    r2 = (nbr[:, :, None] - nbr[:, None]).square().sum(3)
+    if k > 1:
+        r2_max = r2.amax(dim=(1, 2))
+        eps_m = float(torch.finfo(r2.dtype).eps)
+        r2_loc = r2.median(dim=2).values.clamp_min(1e-24)
+        tol = (r2_loc * eps_m).clamp_min(1e-24)[:, :, None]
+        distinct_r2 = torch.where(r2 > tol, r2, torch.full_like(r2, float("inf")))
+        nn_r2 = distinct_r2.min(dim=2).values
+        fin_nn = torch.isfinite(nn_r2)
+        cnt_nn = fin_nn.sum(dim=1)
+        inv_sum = torch.where(fin_nn, 1.0 / nn_r2.clamp_min(1e-12), torch.zeros_like(nn_r2)).sum(dim=1)
+        h2_hm = cnt_nn.clamp_min(1).to(r2.dtype) / inv_sum.clamp_min(1e-12)
+        fallback = torch.where(r2_max > 1e-12, r2_max, torch.ones_like(r2_max))
+        h2 = torch.where(cnt_nn > 0, h2_hm, fallback).clamp_min(1e-12)
     else:
-        w = curvature / prod.clamp_min(1.e-8)
-        jac = torch.bmm((w[:, :, None] * delta).transpose(1, 2), x[:, None] - features)
-    jac /= (curvature.sum(1) + 0.15)[:, None, None]
-    if jac.shape[1] == 2:
-        a, b = jac.unbind(1)
-        g00, g11, g01 = a.square().sum(1), b.square().sum(1), (a * b).sum(1)
-        trace = g00 + g11
-        gap = ((g00 - g11).square() + 4 * g01.square()).sqrt()
-        s1 = ((trace + gap) * 0.5).clamp_min(1.e-12).sqrt()
-        s2 = ((trace - gap) * 0.5).clamp_min(1.e-12).sqrt()
-        return s1, torch.log(s1 / s2)
-    gram = torch.bmm(jac, jac.transpose(1, 2))
-    evals = torch.linalg.eigvalsh(gram).clamp_min(1.e-12).sqrt()
-    s1 = evals[:, -1]
-    s_min = evals[:, 0]
-    return s1, torch.log(s1 / s_min)
+        h2 = torch.ones(len(idx), device=dev, dtype=r2.dtype)
+
+    # 1. Smooth weighted-KDE mode initialization (no discontinuous nbr[:, 0] anchor)
+    kde = (weights[:, None, :].double() / (1.0 + r2.double() / h2.double()[:, None, None])).sum(dim=2)
+    j_star = kde.argmax(dim=1)
+    y = nbr[torch.arange(len(idx), device=dev), j_star]
+    del r2
+    # 2. Cauchy-IRLS on raw weights (rejects torn-manifold outliers smoothly across bisectors)
+    delta = y[:, None] - nbr
+    gc = weights / (1.0 + delta.square().sum(2) / h2[:, None])
+    for _ in range(steps):
+        y = (gc[:, :, None] * nbr).sum(1) / gc.sum(1, keepdim=True).clamp_min(1.e-12)
+        delta = y[:, None] - nbr
+        gc = weights / (1.0 + delta.square().sum(2) / h2[:, None])
+    near = d.min(dim=1).values
+    y_placed, gram = y, d.new_zeros((len(d), nbr.shape[2], nbr.shape[2]))                  # one neighbour: every query near it takes its place
+    # 3. Dual k x k kernel-ridge Moving Least Squares (1st-order local tangent projection)
+    # with continuous 1-Lipschitz OOD attenuation alpha_tan = 1 / (1 + d_min^2 / tr(K)).
+    if k >= 2:
+        g_sum = gc.sum(dim=1, keepdim=True)
+        g = gc / g_sum.clamp_min(1.e-12)
+        x_nbr = dev_state["X_ref"][idx]
+        x_bar = (g[:, :, None] * x_nbr).sum(dim=1)
+        dX = x_nbr - x_bar[:, None]
+        dY = nbr - y[:, None]
+        sg = g.sqrt()
+        Xw = sg[:, :, None] * dX
+        Yw = sg[:, :, None] * dY
+        K = torch.bmm(Xw, Xw.transpose(1, 2))
+        trK = K.diagonal(dim1=1, dim2=2).sum(dim=1)
+        lam = (trK / float(k)).clamp_min(1.e-12)
+        eye_k = torch.eye(k, device=dev, dtype=K.dtype).unsqueeze(0)
+        A_mat = K + lam[:, None, None] * eye_k
+        far_norm = far_norm_threshold(x.dtype)
+        far_mls = (near > far_norm) | (x.abs().amax(dim=1) > far_norm)
+        far_ids = None
+        if bool(far_mls.any().item()):
+            near_ids = torch.nonzero(~far_mls, as_tuple=False).squeeze(1)
+            far_ids = torch.nonzero(far_mls, as_tuple=False).squeeze(1)
+            y_placed = y.clone()
+            alpha_tan = y.new_empty(len(idx))
+            ok_mls = torch.zeros(len(idx), device=dev, dtype=torch.bool)
+            if near_ids.numel() > 0:
+                rhs_n = torch.bmm(Xw[near_ids], (x[near_ids] - x_bar[near_ids]).unsqueeze(-1))
+                coef_n = torch.linalg.solve(A_mat[near_ids], rhs_n)
+                dy_n = torch.bmm(Yw[near_ids].transpose(1, 2), coef_n).squeeze(-1)
+                at_n = 1.0 / (1.0 + near[near_ids].square() / trK[near_ids].clamp_min(1.e-12))
+                ok_n = (trK[near_ids] > 1.e-12) & (g_sum[near_ids].squeeze(1) > 1.e-12)
+                bad_n = ok_n & ~torch.isfinite(dy_n).all(dim=1)
+                if bool(bad_n.any().item()):
+                    far_ids = torch.cat([far_ids, near_ids[bad_n]])
+                    keep_n = ~bad_n
+                    near_ids = near_ids[keep_n]
+                    dy_n, at_n, ok_n = dy_n[keep_n], at_n[keep_n], ok_n[keep_n]
+                if near_ids.numel() > 0:
+                    alpha_tan[near_ids] = at_n
+                    ok_mls[near_ids] = ok_n
+                    y_placed[near_ids] = torch.where(ok_n[:, None], y[near_ids] + at_n[:, None] * dy_n, y[near_ids])
+        else:
+            rhs = torch.bmm(Xw, (x - x_bar).unsqueeze(-1))
+            coef = torch.linalg.solve(A_mat, rhs)
+            dy = torch.bmm(Yw.transpose(1, 2), coef).squeeze(-1)
+            alpha_tan = 1.0 / (1.0 + near.square() / trK.clamp_min(1.e-12))
+            ok_mls = (trK > 1.e-12) & (g_sum.squeeze(1) > 1.e-12)
+            y_placed = torch.where(ok_mls[:, None], y + alpha_tan[:, None] * dy, y)
+            bad_post = ok_mls & ~torch.isfinite(dy).all(dim=1)
+            if bool(bad_post.any().item()):
+                far_ids = torch.nonzero(bad_post, as_tuple=False).squeeze(1)
+        if far_ids is not None:
+            near_f = near[far_ids].double()
+            trK_f = trK[far_ids].double().clamp_min(1.e-12)
+            at64_f = 1.0 / (1.0 + (near_f * near_f) / trK_f)
+            # Attenuate (x - x_bar) before solving only for overflow-risk rows.
+            dx_att = (at64_f[:, None] * (x[far_ids].double() - x_bar[far_ids].double())).to(x.dtype)
+            rhs_f = torch.bmm(Xw[far_ids], dx_att.unsqueeze(-1))
+            coef_f = torch.linalg.solve(A_mat[far_ids], rhs_f)
+            dy_f = torch.bmm(Yw[far_ids].transpose(1, 2), coef_f).squeeze(-1)
+            ok_f = (trK[far_ids] > 1.e-12) & (g_sum[far_ids].squeeze(1) > 1.e-12) & torch.isfinite(dy_f).all(dim=1)
+            alpha_tan[far_ids] = at64_f.to(y.dtype)
+            ok_mls[far_ids] = ok_f
+            y_placed[far_ids] = torch.where(ok_f[:, None], y[far_ids] + dy_f, y[far_ids])
+        if not sensitivity:
+            return y_placed, None
+        # Exact local Jacobian Gram matrix J J^T = Yw^T A^{-1} K A^{-1} Yw (out_dim x out_dim)
+        # without ever materializing a D x D or D x out_dim matrix.
+        AY = torch.linalg.solve(A_mat, Yw)
+        raw_gram = torch.bmm(AY.transpose(1, 2), torch.bmm(K, AY)) * alpha_tan.square()[:, None, None]
+        gram = torch.where(ok_mls[:, None, None], raw_gram, torch.zeros_like(raw_gram))
+    return y_placed, gram
+
+
+def _sensitivity(y, places, r2, w, x, features, d):
+    """dy/dx (dy/dx)^T for the place of `place_among`.
+
+    By the implicit function theorem dy/dx = 4 H^-1 sum_j a_j (y - y_j) (x - x_j)^T / d_j^2 with a_j = w_j q_j^2 / r_j^2 and
+    H = sum_j a_j (1 - 4 q_j (y - y_j) (y - y_j)^T / r_j^2). The scale factors stay in the matrices of k x k, so no
+    matrix of the size of the features is formed.
+    """
+    r2 = _cap_r2_by_neighbors(places, r2)
+    delta = y[:, None] - places
+    q = 1.0 / (1.0 + delta.square().sum(2) / r2)
+    a = w * q.square() / r2
+    far = torch.where(d > 0.0, d.double(), torch.full_like(d, float("inf"), dtype=torch.float64))        # at a copy of a reference row the map is flat
+    unit = (x[:, None].double() - features.double()) / far[:, :, None]
+    b = a.double() / far
+    left = b[:, :, None] * delta.double()
+    gram = left.transpose(1, 2) @ (unit @ unit.transpose(1, 2)) @ left
+    H = torch.diag_embed(a.sum(1, keepdim=True).expand(-1, delta.shape[2])) - 4.0 * ((a * q / r2)[:, :, None] * delta).transpose(1, 2) @ delta
+    values, vectors = torch.linalg.eigh(H.double())
+    values = values.clamp_min(1e-6 * a.sum(1, keepdim=True).double())                      # not at a maximum yet (few steps)
+    inverse = (vectors / values[:, None]) @ vectors.transpose(1, 2)
+    res = 16.0 * inverse @ gram @ inverse
+    res = torch.where(torch.isfinite(res), res, torch.zeros_like(res))
+    cap = math.sqrt(float(torch.finfo(y.dtype).max))
+    peak = res.abs().amax(dim=(1, 2), keepdim=True)
+    res = torch.where(peak > cap, res * (cap / peak.clamp_min(1.0)), res)
+    return res.to(y.dtype)
 
 
 def _distortion_from_dist(d_in, y, state, input_scale, map_scale):
@@ -285,18 +501,14 @@ def place_queries_with_diagnostics(
     return_diagnostics: bool = True,
     chunk_size: int = 4096,
     q_valid: torch.Tensor | None = None,
+    landmarks: bool = False,
 ) -> dict[str, torch.Tensor]:
     """Project independent queries without changing any reference coordinates.
 
-    Each connected query is initialized at its highest weighted-KDE neighbor,
-    refined by Cauchy-IRLS on raw perplexity-calibrated weights, and projected
-    via dual k x k kernel-ridge Moving Least Squares (lambda = tr(K) / k) with
-    continuous OOD attenuation alpha_tan = 1 / (1 + d_min^2 / tr(K)), preserving
-    local tangent geometry without displacing OOD clouds along shared 1D patch
-    rays. Only strictly edgeless precomputed query rows
-    (zero graph neighbors) fall back to an open-space site outside the reference
-    cloud. Novelty, in-distribution support, macro distortion, and local
-    sensitivity are returned as diagnostics without distorting map coordinates.
+    Every query is placed by `place_among`, or by `place_among_landmarks` if the reference is a set of landmarks,
+    in n_newton steps. Precomputed query rows without any neighbour go to an open-space site outside the reference
+    cloud. Novelty, in-distribution support, macro distortion and local sensitivity are returned as diagnostics and
+    do not change the place.
     """
     if n_newton < 0 or chunk_size < 1:
         raise ValueError("Expected nonnegative n_newton and positive chunk_size")
@@ -314,6 +526,9 @@ def place_queries_with_diagnostics(
             result["jacobian_norm"] = q_dists.new_empty(n)
     if n == 0:
         return result
+    radius2 = dev_state.get("r2_ref")
+    if radius2 is None and not landmarks:
+        radius2 = map_radius2(dev_state["Y_ref"], k)
     # Bound neighbor feature gathers, the pairwise mode kernel and the
     # optional all-landmark comparison independently of the query count.
     chunk_size = min(chunk_size, max(1, (1 << 28) // max(k*dim, 2*k*k)))
@@ -353,141 +568,14 @@ def place_queries_with_diagnostics(
                 if bool(hits.any().item()):
                     d = d.clone()
                     d[rows[hits], cols[hits]] = 0.0
-        novelty, support = score_ood(idx, d, ood_dev_state, valid=v_sl)
-        nbr = dev_state["Y_ref"][idx]
-        # Unified scale-invariant perplexity-calibrated Weiszfeld placement across all N
-        from .primitives import calibrate_local_affinities
-        _, sigma_q, weights = calibrate_local_affinities(d, valid=v_sl)
-        f_dual = dev_state.get("sinkhorn_dual")
-        if f_dual is not None and v_sl is None and len(f_dual) == len(dev_state["Y_ref"]):
-            # Empirical-Bayes damped Sinkhorn marginal scaling (gamma* = CV_0 / (1 + CV_0)):
-            # p_{j|q} proportional to K_{qj} * exp(gamma* * f_j), where hubs have f_j < 0.
-            # score_ood and near/alpha_tan remain strictly on raw distances d.
-            exact_hit = (d <= 1e-12).any(dim=1, keepdim=True)
-            gamma_s = float(dev_state.get("sinkhorn_gamma", 0.5))
-            lv = gamma_s * f_dual[idx].clamp_max(0.0)
-            w_adj = weights * torch.exp(lv - lv.amax(dim=1, keepdim=True))
-            w_sum = w_adj.sum(dim=1, keepdim=True)
-            weights = torch.where(exact_hit | (w_sum <= 1e-12), weights, w_adj / w_sum.clamp_min(1e-12))
-        width = sigma_q[:, None].clamp_min(1.e-6)
         empty_q = (v_sl.sum(dim=1) == 0) if v_sl is not None else None
-        if v_sl is not None:
-            weights = torch.where(v_sl, weights, torch.zeros_like(weights))
-
-        r2 = (nbr[:, :, None] - nbr[:, None]).square().sum(3)
-        if k > 1:
-            r2_max = r2.amax(dim=(1, 2))
-            eps_m = float(torch.finfo(r2.dtype).eps)
-            r2_loc = r2.median(dim=2).values.clamp_min(1e-24)
-            tol = (r2_loc * eps_m).clamp_min(1e-24)[:, :, None]
-            distinct_r2 = torch.where(r2 > tol, r2, torch.full_like(r2, float("inf")))
-            nn_r2 = distinct_r2.min(dim=2).values
-            fin_nn = torch.isfinite(nn_r2)
-            cnt_nn = fin_nn.sum(dim=1)
-            inv_sum = torch.where(fin_nn, 1.0 / nn_r2.clamp_min(1e-12), torch.zeros_like(nn_r2)).sum(dim=1)
-            h2_hm = cnt_nn.clamp_min(1).to(r2.dtype) / inv_sum.clamp_min(1e-12)
-            fallback = torch.where(r2_max > 1e-12, r2_max, torch.ones_like(r2_max))
-            h2 = torch.where(cnt_nn > 0, h2_hm, fallback).clamp_min(1e-12)
+        nbr = dev_state["Y_ref"][idx]
+        if landmarks:
+            y_placed, gram = place_among_landmarks(x, idx, d, dev_state, n_newton, sensitivity=return_diagnostics and compute_ift)
         else:
-            h2 = torch.ones(len(idx), device=dev, dtype=r2.dtype)
-
-        # 1. Smooth weighted-KDE mode initialization (no discontinuous nbr[:, 0] anchor)
-        kde = (weights[:, None, :].double() / (1.0 + r2.double() / h2.double()[:, None, None])).sum(dim=2)
-        if v_sl is not None:
-            kde = torch.where(v_sl, kde, torch.full_like(kde, -1.0))
-        j_star = kde.argmax(dim=1)
-        y = nbr[torch.arange(len(idx), device=dev), j_star]
-        del r2
-        # 2. Cauchy-IRLS on raw weights (rejects torn-manifold outliers smoothly across bisectors)
-        delta = y[:, None] - nbr
-        gc = weights / (1.0 + delta.square().sum(2) / h2[:, None])
-        for _ in range(n_newton):
-            y = (gc[:, :, None] * nbr).sum(1) / gc.sum(1, keepdim=True).clamp_min(1.e-12)
-            delta = y[:, None] - nbr
-            gc = weights / (1.0 + delta.square().sum(2) / h2[:, None])
-        delta = y[:, None] - nbr
-        d2 = delta.square().sum(2)
-        if v_sl is not None:
-            d_fin = torch.where(v_sl, d, torch.full_like(d, float("inf")))
-            near, near_col = d_fin.min(dim=1)
-            near = torch.where(torch.isfinite(near), near, torch.zeros_like(near))
-        else:
-            near, near_col = d.min(dim=1)
-        y_placed = y
-        mls_gram = None
-
-        # 3. Dual k x k kernel-ridge Moving Least Squares (1st-order local tangent projection)
-        # with continuous 1-Lipschitz OOD attenuation alpha_tan = 1 / (1 + d_min^2 / tr(K)).
-        if has_features and k >= 2:
-            g_sum = gc.sum(dim=1, keepdim=True)
-            g = gc / g_sum.clamp_min(1.e-12)
-            x_nbr = dev_state["X_ref"][idx]
-            x_bar = (g[:, :, None] * x_nbr).sum(dim=1)
-            dX = x_nbr - x_bar[:, None]
-            dY = nbr - y[:, None]
-            sg = g.sqrt()
-            Xw = sg[:, :, None] * dX
-            Yw = sg[:, :, None] * dY
-            K = torch.bmm(Xw, Xw.transpose(1, 2))
-            trK = K.diagonal(dim1=1, dim2=2).sum(dim=1)
-            lam = (trK / float(k)).clamp_min(1.e-12)
-            eye_k = torch.eye(k, device=dev, dtype=K.dtype).unsqueeze(0)
-            A_mat = K + lam[:, None, None] * eye_k
-            far_norm = far_norm_threshold(x.dtype)
-            far_mls = (near > far_norm) | (x.abs().amax(dim=1) > far_norm)
-            far_ids = None
-            if bool(far_mls.any().item()):
-                near_ids = torch.nonzero(~far_mls, as_tuple=False).squeeze(1)
-                far_ids = torch.nonzero(far_mls, as_tuple=False).squeeze(1)
-                y_placed = y.clone()
-                alpha_tan = y.new_empty(len(idx))
-                ok_mls = torch.zeros(len(idx), device=dev, dtype=torch.bool)
-                if near_ids.numel() > 0:
-                    rhs_n = torch.bmm(Xw[near_ids], (x[near_ids] - x_bar[near_ids]).unsqueeze(-1))
-                    coef_n = torch.linalg.solve(A_mat[near_ids], rhs_n)
-                    dy_n = torch.bmm(Yw[near_ids].transpose(1, 2), coef_n).squeeze(-1)
-                    at_n = 1.0 / (1.0 + near[near_ids].square() / trK[near_ids].clamp_min(1.e-12))
-                    ok_n = (trK[near_ids] > 1.e-12) & (g_sum[near_ids].squeeze(1) > 1.e-12)
-                    bad_n = ok_n & ~torch.isfinite(dy_n).all(dim=1)
-                    if bool(bad_n.any().item()):
-                        far_ids = torch.cat([far_ids, near_ids[bad_n]])
-                        keep_n = ~bad_n
-                        near_ids = near_ids[keep_n]
-                        dy_n, at_n, ok_n = dy_n[keep_n], at_n[keep_n], ok_n[keep_n]
-                    if near_ids.numel() > 0:
-                        alpha_tan[near_ids] = at_n
-                        ok_mls[near_ids] = ok_n
-                        y_placed[near_ids] = torch.where(ok_n[:, None], y[near_ids] + at_n[:, None] * dy_n, y[near_ids])
-            else:
-                rhs = torch.bmm(Xw, (x - x_bar).unsqueeze(-1))
-                coef = torch.linalg.solve(A_mat, rhs)
-                dy = torch.bmm(Yw.transpose(1, 2), coef).squeeze(-1)
-                alpha_tan = 1.0 / (1.0 + near.square() / trK.clamp_min(1.e-12))
-                ok_mls = (trK > 1.e-12) & (g_sum.squeeze(1) > 1.e-12)
-                y_placed = torch.where(ok_mls[:, None], y + alpha_tan[:, None] * dy, y)
-                bad_post = ok_mls & ~torch.isfinite(dy).all(dim=1)
-                if bool(bad_post.any().item()):
-                    far_ids = torch.nonzero(bad_post, as_tuple=False).squeeze(1)
-            if far_ids is not None:
-                near_f = near[far_ids].double()
-                trK_f = trK[far_ids].double().clamp_min(1.e-12)
-                at64_f = 1.0 / (1.0 + (near_f * near_f) / trK_f)
-                # Attenuate (x - x_bar) before solving only for overflow-risk rows.
-                dx_att = (at64_f[:, None] * (x[far_ids].double() - x_bar[far_ids].double())).to(x.dtype)
-                rhs_f = torch.bmm(Xw[far_ids], dx_att.unsqueeze(-1))
-                coef_f = torch.linalg.solve(A_mat[far_ids], rhs_f)
-                dy_f = torch.bmm(Yw[far_ids].transpose(1, 2), coef_f).squeeze(-1)
-                ok_f = (trK[far_ids] > 1.e-12) & (g_sum[far_ids].squeeze(1) > 1.e-12) & torch.isfinite(dy_f).all(dim=1)
-                alpha_tan[far_ids] = at64_f.to(y.dtype)
-                ok_mls[far_ids] = ok_f
-                y_placed[far_ids] = torch.where(ok_f[:, None], y[far_ids] + dy_f, y[far_ids])
-            if return_diagnostics and compute_ift:
-                # Exact local Jacobian Gram matrix J J^T = Yw^T A^{-1} K A^{-1} Yw (out_dim x out_dim)
-                # without ever materializing a D x D or D x out_dim matrix.
-                AY = torch.linalg.solve(A_mat, Yw)
-                KAY = torch.bmm(K, AY)
-                raw_gram = torch.bmm(AY.transpose(1, 2), KAY) * alpha_tan.square()[:, None, None]
-                mls_gram = torch.where(ok_mls[:, None, None], raw_gram, torch.zeros_like(raw_gram))
+            y_placed, weights = place_among(nbr, radius2[idx], d, ood_dev_state["d_ref"][idx], n_newton, v_sl)
+        near, near_col = (d if v_sl is None else torch.where(v_sl, d, torch.full_like(d, float("inf")))).min(dim=1)
+        near = torch.where(torch.isfinite(near), near, torch.zeros_like(near))
 
         if empty_q is not None and bool(empty_q.any()):
             y_ref = dev_state["Y_ref"]
@@ -504,8 +592,7 @@ def place_queries_with_diagnostics(
             y_placed = torch.where(empty_q[:, None], open_pt[None, :].expand_as(y_placed), y_placed)
         result["Y"][sl] = y_placed
         if return_diagnostics:
-            result["novelty"][sl] = novelty
-            result["in_dist_support"][sl] = support
+            result["novelty"][sl], result["in_dist_support"][sl] = score_ood(idx, d, ood_dev_state, valid=v_sl)
             if x is not None and dev_state.get("mac_c") is not None:
                 result["distortion_kl"][sl] = _distortion(x, result["Y"][sl], dev_state, med_d_macro, R0)
             elif dev_state.get("D_macro") is not None and dev_state.get("macro_assign") is not None:
@@ -519,16 +606,10 @@ def place_queries_with_diagnostics(
             else:
                 result["distortion_kl"][sl] = 0.0
             if compute_ift and has_features:
-                if mls_gram is not None:
-                    evals = torch.linalg.eigvalsh(mls_gram).clamp_min(1.e-12).sqrt()
-                    s1 = evals[:, -1]
-                    s_min = evals[:, 0]
-                    result["jacobian_norm"][sl] = s1
-                    result["crowding_anisotropy"][sl] = torch.log(s1 / s_min)
-                else:
-                    curv_denom = (h2[:, None] + d2) if h2 is not None else (1.0 + d2)
-                    jac, ani = _local_sensitivity(x, dev_state["X_ref"][idx], delta,
-                                                  2 * gc / curv_denom, width, d)
-                    result["jacobian_norm"][sl] = jac
-                    result["crowding_anisotropy"][sl] = ani
+                if not landmarks:
+                    r2_sens = _cap_r2_by_neighbors(nbr, radius2[idx], v_sl)
+                    gram = _sensitivity(y_placed, nbr, r2_sens, weights, x, dev_state["X_ref"][idx], d)
+                spectrum = torch.linalg.eigvalsh(gram).clamp_min(1.e-12).sqrt()
+                result["jacobian_norm"][sl] = spectrum[:, -1]
+                result["crowding_anisotropy"][sl] = torch.log(spectrum[:, -1] / spectrum[:, 0])
     return result

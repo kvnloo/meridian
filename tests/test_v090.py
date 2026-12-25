@@ -71,7 +71,7 @@ def test_v090_dual_mls_continuity_and_zero_ood_rays():
     ])[:, None]
     Qt = torch.as_tensor(q_pts, device=dev)
     qi, qd = ivf_knn(x_ref, None, None, k=15, n_probe=1, exclude_self=False, Q=Qt)
-    res = place_queries_with_diagnostics(Qt, qi, qd, dev_st, ood_st, 1.0, 1.0, compute_ift=True)
+    res = place_queries_with_diagnostics(Qt, qi, qd, dev_st, ood_st, 1.0, 1.0, compute_ift=True, landmarks=True)
     yp = res["Y"][:, 0].numpy()
 
     assert abs(yp[0]) < 0.15, f"boundary error {yp[0]}"
@@ -226,7 +226,8 @@ def test_v090_ood_n_newton_zero_and_alpha_tan_jacobian():
     rng = np.random.default_rng(31)
     X = rng.normal(0.0, 1.0, (300, 8)).astype(np.float32)
     m = MERIDIAN(device="cpu", n_epochs=40, seed=0).fit(X)
-    r0 = m.transform_with_diagnostics(X[:10], n_newton=0, compute_ift=True)
+    near = X[:10] + 0.3 * rng.normal(0.0, 1.0, (10, 8)).astype(np.float32)               # at a fitted row itself the map is flat
+    r0 = m.transform_with_diagnostics(near, n_newton=0, compute_ift=True)
     r_far = m.transform_with_diagnostics(X[:10] + 1e4, n_newton=5, compute_ift=True)
     assert np.isfinite(r0["Y"]).all() and np.isfinite(r0["jacobian_norm"]).all()
     assert float(r_far["jacobian_norm"].mean()) < float(r0["jacobian_norm"].mean()) * 1e-2
@@ -328,7 +329,7 @@ def test_extreme_finite_ood_transform_stays_finite_and_preserves_direction(mode,
 
 
 def test_extreme_ood_k1_ift_and_calibrate_local_affinities_scale_invariance():
-    """k=1 IFT, near-duplicate Jacobian continuity, and calibrate_local_affinities stay finite across scales."""
+    """k=1 IFT and calibrate_local_affinities stay finite across scales."""
     from meridian.primitives import calibrate_local_affinities
 
     rng = np.random.default_rng(7)
@@ -338,22 +339,6 @@ def test_extreme_ood_k1_ift_and_calibrate_local_affinities_scale_invariance():
     res = m.transform_with_diagnostics(Q, compute_ift=True)
     for key, val in res.items():
         assert np.isfinite(val).all(), f"k=1 non-finite {key}"
-
-    # Near-duplicate query at d=1e-9 preserves smooth product-clamp Jacobian continuity (no spike)
-    from meridian.ood import _local_sensitivity
-    x0 = torch.zeros((1, 4), dtype=torch.float32)
-    feats = torch.tensor([[[0.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]]], dtype=torch.float32)
-    delta = torch.tensor([[[1.0, 0.0], [0.0, 1.0]]], dtype=torch.float32)
-    curv = torch.tensor([[1.0, 1.0]], dtype=torch.float32)
-    sc = torch.tensor([[1.0, 1.0]], dtype=torch.float32)
-    jn0, _ = _local_sensitivity(x0, feats, delta, curv, sc, torch.tensor([[0.0, 1.0]]))
-    x_tiny = torch.tensor([[1e-9, 0.0, 0.0, 0.0]], dtype=torch.float32)
-    jn_tiny, _ = _local_sensitivity(x_tiny, feats, delta, curv, sc, torch.tensor([[1e-9, 1.0]]))
-    x_smaller = torch.tensor([[1e-11, 0.0, 0.0, 0.0]], dtype=torch.float32)
-    jn_smaller, _ = _local_sensitivity(x_smaller, feats, delta, curv, sc, torch.tensor([[1e-11, 1.0]]))
-    # Exact product-clamp decays smoothly as O(d / 1e-8) -> 0 (no unit jump when scale * d < 1e-8)
-    assert abs(float(jn_tiny[0] - jn0[0])) < 0.01
-    assert abs(float(jn_smaller[0] - jn0[0])) < 1e-4
 
     d_base = torch.tensor([[0.1, 0.2, 0.4, 0.8, 1.5], [1.0, 1.0, 1.0, 1.0, 1.0]], dtype=torch.float32)
     _, s_base, p_base = calibrate_local_affinities(d_base)
@@ -384,13 +369,21 @@ def test_extreme_ood_k1_ift_and_calibrate_local_affinities_scale_invariance():
     assert torch.isfinite(nov_v_m).all() and torch.isfinite(sup_v_m).all()
     assert torch.equal(nov_v_m[:1], nov_v_n) and torch.equal(sup_v_m[:1], sup_v_n)
 
-    # Same per-row isolation in _local_sensitivity
+    # Near-duplicate & extreme-scale row isolation in _sensitivity (plus coincident-pair finiteness)
+    from meridian.ood import _sensitivity
+    places_s = torch.tensor([[[0.0, 0.0], [1.0, 0.0]]], dtype=torch.float32)
+    r2_s = torch.tensor([[1.0, 1.0]], dtype=torch.float32)
+    w_s = torch.tensor([[1.0, 1.0]], dtype=torch.float32)
+    feats_s = torch.tensor([[[0.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]]], dtype=torch.float32)
+    y_s = torch.tensor([[0.1, 0.0]], dtype=torch.float32)
+    g_tiny = _sensitivity(y_s, places_s, r2_s, w_s, torch.tensor([[1e-9, 0.0, 0.0, 0.0]]), feats_s, torch.tensor([[1e-9, 1.0]]))
+    assert torch.isfinite(g_tiny).all()
+    # Two near-coincident rows at d=1e-25 sitting at distinct places must stay finite in float32 (no Inf/NaN eigvalsh!)
+    g_coinc = _sensitivity(y_s, places_s, r2_s, w_s, torch.tensor([[1e-25, 0.0, 0.0, 0.0]]), feats_s, torch.tensor([[1e-25, 1e-25]]))
+    assert torch.isfinite(g_coinc).all() and torch.isfinite(torch.linalg.eigvalsh(g_coinc)).all()
+    # Per-row isolation with x_mix = [1e-9, 1e35]
     x_mix = torch.tensor([[1e-9, 0.0, 0.0, 0.0], [1e35, 0.0, 0.0, 0.0]], dtype=torch.float32)
-    feats_mix = feats.expand(2, -1, -1).contiguous()
-    delta_mix = delta.expand(2, -1, -1).contiguous()
-    curv_mix = curv.expand(2, -1).contiguous()
-    sc_mix = torch.tensor([[1.0, 1.0], [1e10, 1e10]], dtype=torch.float32)
-    d_sens = torch.tensor([[1e-9, 1.0], [1e35, 1e35]], dtype=torch.float32)
-    jn_m, an_m = _local_sensitivity(x_mix, feats_mix, delta_mix, curv_mix, sc_mix, d_sens)
-    assert torch.isfinite(jn_m).all() and torch.isfinite(an_m).all()
-    assert torch.equal(jn_m[:1], jn_tiny)
+    d_mix = torch.tensor([[1e-9, 1.0], [1e35, 1e35]], dtype=torch.float32)
+    g_mix = _sensitivity(y_s.expand(2, -1), places_s.expand(2, -1, -1), r2_s.expand(2, -1), w_s.expand(2, -1), x_mix, feats_s.expand(2, -1, -1), d_mix)
+    assert torch.isfinite(g_mix).all()
+    assert torch.equal(g_mix[:1], g_tiny)

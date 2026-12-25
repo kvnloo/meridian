@@ -211,8 +211,13 @@ def ivf_knn(x, centers, assignment, q, k, n_probe, exclude_self):
         raise ValueError('k and n_probe must be positive')
     # At k^2 >= N a dense scan is cheaper than neighbor-of-neighbor search.
     n_probe = len(centers) if exclude_self and k*k >= len(x) else min(n_probe, len(centers))
-    order = np.argsort(assignment.numpy(), kind='stable')
-    counts = np.bincount(assignment.numpy(), minlength=len(centers))
+    lists, rows = assignment.numpy(), x.numpy()
+    counts = np.bincount(lists, minlength=len(centers))
+    if (lists[1:] >= lists[:-1]).all():                                          # the rows lie list by list already
+        order, by_list = np.arange(len(lists)), np.ascontiguousarray(rows)
+    else:
+        order = np.argsort(lists, kind='stable')
+        by_list = np.ascontiguousarray(rows[order])
     offsets = np.r_[0, np.cumsum(counts)]
     probes = torch.empty((len(q), n_probe), dtype=torch.long)
     norms = centers.square().sum(1)
@@ -241,7 +246,7 @@ def ivf_knn(x, centers, assignment, q, k, n_probe, exclude_self):
         # The query norm is common to every center and cancels in the ranking.
         d2 = torch.addmm(norms, qb, centers.T, alpha=-2)
         probes[sl] = d2.topk(n_probe, largest=False, sorted=False).indices
-    idx, dist = _compute(_scan_lists, np.ascontiguousarray(x.numpy()[order]), order,
+    idx, dist = _compute(_scan_lists, by_list, order,
                          offsets, np.ascontiguousarray(q.numpy()), probes.numpy(), k, exclude_self, far_thresh)
     if exclude_self and n_probe < len(centers):
         idx, dist = _compute(_refine, np.ascontiguousarray(x.numpy()), idx)

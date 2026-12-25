@@ -1,4 +1,4 @@
-# Principal Fixed Dimensionless Constants (MERIDIAN v0.18.0)
+# Principal Fixed Dimensionless Constants (MERIDIAN v0.19.0)
 
 MERIDIAN has **zero dataset-specific tuning knobs** (every dataset runs the same default call `MERIDIAN().fit_transform(X)`). Like every practical numerical algorithm, it retains a small set of fixed dimensionless structural and numerical constants. Below is an explicit audit of the principal fixed constants in `v0.16.1` (31 swept, derived, structural, edge-case, or opt-in; 21 documented without full 0.5×/2× GPU sweeps (including `perp_init` and `eps = 1e-6`), 13 of them medium-severity).
 
@@ -35,6 +35,27 @@ MERIDIAN has **zero dataset-specific tuning knobs** (every dataset runs the same
 - Chart optimizer internals: log-Newton bandwidth solver (6 iterations, tol `0.02`, deriv floor `0.15`, step clamp `±2.5`), energy-distance weight `0.25`, momentum `0.8/0.2`, RMS `0.95/0.05`, quadratic step decay `1 - (t / steps_c)^2`.
 
 ## 6. Online `transform()` & OOD Diagnostics (`ood.py`)
+
+### Where the reference is every fitted row (`place_among`, `map_radius2`)
+A new row goes to the maximum of `sum_j (s_j / d_j)^4 / (1 + |y - y_j|^2 / r_j^2)` over its k nearest fitted rows. Halved and doubled on 11 inputs (8 real data sets, 3 structureless ones; a quarter of the rows, at most 20,000, are new):
+
+| constant | value | real data: recall, label agreement | structureless 50-D Gaussian: unevenness of new rows (1 = even; 0.18.0: 108) |
+|---|---|---|---|
+| power of `s_j / d_j` | 4 | 0.480, 0.887 | 15 |
+| | 2 | 0.495, 0.888 | 46 |
+| | 8 | 0.452, 0.885 | 3 |
+| width of the kernel over `r_j` | 1 | 0.480, 0.887 | 15 |
+| | 1/2 | 0.461, 0.887 | 4 |
+| | 2 | 0.483, 0.888 | 48 |
+| rows used | k = 15 | 0.480, 0.887 | 15 |
+| | 8 | 0.465, 0.887 | 10 |
+| | 30 | 0.473, 0.889 | 36 |
+| steps | 10 | 0.480, 0.887 | 15 |
+| | 5 and 20 | 0.480, 0.887 | 15 |
+
+The number of steps is flat. The power (`4`) and the kernel width (`1`) trade recall for evenness: both stay open as non-derived constants, bringing MERIDIAN's total open non-derived constants from `7` to **`9`** (tracked in `KEPT_CLIFFS.md`). Infrastructure and numerical-safety constants on this route: tie-break tolerance `1e-5` in `place_among` (flat from `1e-7` to `1e-3`), Hessian eigenvalue floor `1e-6 * sum(a)` in `_sensitivity` (caps rare Jacobian spikes before full convergence), GPU-to-CPU query memory estimate `N * (4 * D + 110) + q_bytes + 3e8` (`0.3 GB` headroom) in `_query_device`, and `_ONE_MORE = 2e6` in `_graph_cuda.py` (selects between two equivalent exact-distance search kernels). Multi-outlier scale capping (`_cap_r2_by_neighbors`) uses the median squared map distance to the other `k - 1` query neighbours with zero new constants.
+
+### Where the reference is a set of landmarks (`place_among_landmarks`)
 - Smooth weighted-KDE mode initialization (`j* = argmax_j sum_l w_l / (1 + r_{jl}^2 / h^2)`) followed by Cauchy-IRLS on raw perplexity-calibrated weights (`n_newton = 10`) and dual `k x k` kernel-ridge Moving Least Squares with isotropic spectral ridge `lambda = tr(K) / k` and continuous 1-Lipschitz OOD attenuation `alpha_tan = 1 / (1 + d_min^2 / tr(K))`. Attenuated local Jacobian singular values (scaled by `alpha_tan`, zeroed where the local Gram trace is degenerate) are evaluated from the `out_dim x out_dim` dual Gram matrix without materializing `D x D`. Lazy open-space fallback is reserved strictly for edgeless `metric="precomputed"` query rows.
 
 ### Geodesic structural guards & v0.12.0 notes (`geodesic.py`)
@@ -158,3 +179,17 @@ The constants of the neighbour search (`_graph_cuda.py`) and of the order target
   3. `free room share = 0.5` (`src/meridian/_allrows.py:198`; Pareto balance between global order and far links).
   4. `far-link level base = 4` (`src/meridian/_far_links.py:84`; geometric scale-spacing base).
   5. `epochs per factor 4 = n_epochs / 14` (`src/meridian/_allrows.py:173`; monotone convergence-budget floor; plus moderate layout-width constant `_FIRST = 8.0` at `_allrows.py:31` and inherited `_W_GLOBAL = 4.8`, `_W_PATCH = 1.5`).
+
+### v0.19.0 Every-Row `transform()`, Frozen `partial_fit()` & Hardening (Open Cliffs `7 -> 9`)
+
+- **Every-row inverted-list query search & local placement (`ood.py`, `_graph_cuda.py`, `meridian.py`, `_incremental.py`, `_cpu.py`):** Full-row CUDA fits retain an inverted-list index (`ListSearch`) over every fitted row and place new cells via `place_among` and factored `float64` `map_radius2`.
+- **Two newly audited open non-derived constants on the every-row `transform()` path (`9` open non-derived constants total, tracked honestly in `KEPT_CLIFFS.md`):**
+  1. `power = 4.0` (`src/meridian/ood.py:place_among`): local distance-weight exponent (controls sharpness of local placement around nearest fitted neighbors).
+  2. `kernel_width = 1.0` (`src/meridian/ood.py:place_among`): local Cauchy map-radius kernel width multiplier (`r_j^2` scale inside `place_among`).
+- **Derived / infrastructure numerical guards (non-cliff, documented for completeness):**
+  - `_cap_r2_by_neighbors` (`src/meridian/ood.py`): zero-constant neighbor-median cap on each neighbor's `r_j^2` inside `place_among` and `_sensitivity`, protecting against multi-outlier span inflation.
+  - Near-tie tolerance `1e-5` and eigenvalue floor `1e-6` inside local tangent/sensitivity estimation (`src/meridian/ood.py`).
+  - `_query_device()` VRAM headroom estimate (`~110 B` per reference row + query-batch bytes + `0.3 GB` safety margin, with automatic `torch.cuda.OutOfMemoryError` fallback to CPU + `RuntimeWarning`), and `ListSearch._gather` skewed-list batch cap `most_cand * D < (1 << 26)` (`src/meridian/_graph_cuda.py`).
+  - Scoped shrink-only `s* <= 1.0` Cauchy KL equilibrium scale restricted strictly to full-row prior maps (`_prev_all_rows` in `src/meridian/_incremental.py`; zero new constants).
+
+**Total open non-derived constants in `v0.19.0`: `9`** (2 direct-path [`c_tail = 0.010`, `(1 - H_2)^2`] + 5 full-row CUDA + 2 every-row `transform()` [`power = 4.0`, `kernel_width = 1.0`]).

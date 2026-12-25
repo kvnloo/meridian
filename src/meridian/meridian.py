@@ -36,7 +36,7 @@ from ._metrics import (
     validate_metric,
 )
 from .geodesic import compute_developable_macro_metric
-from .ood import fit_ood_state, fit_open_space, place_queries_with_diagnostics
+from .ood import fit_ood_state, fit_open_space, map_radius2, place_queries_with_diagnostics
 from .primitives import (
     build_soft_barycenter_weights,
     burer_monteiro_init,
@@ -1102,7 +1102,7 @@ class MERIDIAN:
                     x_scale = math.sqrt(max(float(sq_sum.item()) / float(max(N * D, 1)), 0.0))
                     if not math.isfinite(x_scale) or x_scale == 0.0:
                         x_scale = 1.0
-                    if x_scale < 1e-30 or x_scale > 1e30:
+                    if all_rows or x_scale < 1e-30 or x_scale > 1e30:                    # rounded once, as transform() rounds its queries
                         for a in range(0, N, step_n):
                             b = min(a + step_n, N)
                             t_blk = torch.as_tensor(np.ascontiguousarray(X_src[a:b]), device=dev)
@@ -1184,8 +1184,9 @@ class MERIDIAN:
             need_ivf = atlas or (not is_cuda)
             if all_rows:
                 from ._graph_cuda import SharedNeighborGraph, probe_knn
-                ivf_centroids = ivf_assign = None
-                row_of, knn_idx, knn_dists, row_list = probe_knn(X_t, k_shell, seed=self.seed)
+                row_of, knn_idx, knn_dists, row_list, found = probe_knn(X_t, k_shell, seed=self.seed)
+                ivf_centroids, ivf_assign, self._n_probe_eff = found.centers.cpu(), row_list.to(torch.int32).cpu(), found.probes
+                del found
             elif not need_ivf:
                 ivf_centroids = None
                 ivf_assign = None
@@ -1212,6 +1213,8 @@ class MERIDIAN:
             else:
                 self._sinkhorn_dual = None
                 self._sinkhorn_gamma = 0.0
+                if all_rows:
+                    self._ood_state = fit_ood_state(knn_idx_loc, knn_dists_loc)          # now: the graph does not keep the distances
             if mass_pt_t is not None:
                 mass_pt_t = mass_pt_t * (float(N) / mass_pt_t.sum().clamp_min(1e-12))
             if all_rows:
@@ -1550,7 +1553,8 @@ class MERIDIAN:
             ramp_steps = min(50.0, max(5.0, 0.15 * max(1, n_total - n_early)))
             if all_rows:
                 from ._allrows import optimize_all_rows
-                aside = [t if t is None else t.cpu() for t in (X_t, row_of, row_list, first, copy_of, macro_assign)]      # not needed on the device until the map is done
+                self._ref_rows = (row_of if first is None else first[row_of]).to(torch.int32).cpu()
+                aside = [t if t is None else t.cpu() for t in (X_t, row_of, copy_of)]    # not needed on the device until the map is done
                 del knn_idx, X_t, row_of, row_list, first, copy_of, macro_assign
                 Y = optimize_all_rows(
                     Y, graph, links, typical=typical, between=between, lm_idx=lm_idx, B_vals=B_vals, lm_mass=lm_mass, targets=pop_state,
@@ -1558,8 +1562,7 @@ class MERIDIAN:
                     gamma=float(self.gamma_macro), n_epochs=n_total, k=k_eff, seed=int(self.seed), grid_size=self.grid_size,
                 )
                 del graph, links, pop_state
-                X_t, row_of, row_list, first, copy_of, macro_assign = (t if t is None else t.to(dev) for t in aside)
-                del aside
+                X_t, row_of, copy_of = (t if t is None else t.to(dev) for t in aside)
             else:
                 Y = _run_optimization(
                     Y=Y, N=N, out_dim=out_dim, dev=dev,
@@ -1592,11 +1595,22 @@ class MERIDIAN:
         self._Z_ref = Z_final.detach().cpu()
         self._m_tilde = m_tilde.detach().cpu()
         self.beta_eq_ = 1.0
-        if all_rows:
-            del X_t
-            return self._keep_landmarks(X_src, Y, macro_assign, row_of if first is None else first[row_of], row_list, row_of, copy_of)
-
+        self._every_row = all_rows
         self._list_links = None
+        if all_rows:
+            # Every different row is the reference of transform(), in the order of the inverted lists: row r of it is row _ref_rows[r] of the data
+            embedding = torch.empty_like(Y)
+            embedding[row_of] = Y
+            if copy_of is not None:
+                embedding = embedding[copy_of]
+                self._ref_ht_weights = torch.bincount(copy_of)[row_of].double().cpu().numpy()
+            self.embedding_ = embedding.cpu().numpy()
+            self._X_ref, self._Y_ref = aside[0], Y.cpu()
+            self._ivf_centroids, self._ivf_assign = ivf_centroids, ivf_assign
+            self.__dict__["_shift_ref_cache"] = None
+            self._dev_cache = None
+            return self
+
         if not atlas or X_t is None:
             self._sinkhorn_dual = None
             self._sinkhorn_gamma = 0.0
@@ -1615,44 +1629,34 @@ class MERIDIAN:
         return self
 
     @torch.no_grad()
-    def _keep_landmarks(self, X, Y, macro_assign, source, row_list, row_of, copy_of) -> "MERIDIAN":
-        """After a fit over all rows, keep atlas_size of them, with their final coordinates, as the reference of transform().
+    def _keep_landmarks(self, atlas_size: int) -> "MERIDIAN":
+        """Reduce a reference of every row to atlas_size landmarks, which a joint partial_fit() can relax together with new rows.
 
         Rows are drawn without replacement with weight 1 / sqrt(rows in their inverted list), as on the landmark
-        route; the inverse inclusion probabilities weight the Sinkhorn marginals. The r-th fitted row is row
-        source[r] of X and the row_of[r]-th distinct one; copy_of gives the distinct row of every row of X (None if all differ).
+        route; the inverse inclusion probabilities weight the Sinkhorn marginals.
         """
         from ._atlas import fit_atlas_sinkhorn_dual, fit_atlas_sinkhorn_gamma, fit_routes
-        from ._graph_cuda import probe_knn
 
-        N, dev = len(Y), Y.device
-        embedding = torch.empty_like(Y)
-        embedding[row_of] = Y
-        if copy_of is not None:
-            embedding = embedding[copy_of]
-        in_list = torch.bincount(row_list)
+        dev = get_device(self.device_str)
+        N, lists = len(self._X_ref), self._ivf_assign.to(dev).long()
+        in_list = torch.bincount(lists)
         gen = torch.Generator(device=dev).manual_seed(self.seed + 29)
-        clock = torch.empty(N, device=dev, dtype=torch.float64).exponential_(generator=gen) * in_list[row_list].double().sqrt()
-        pick = clock.topk(min(self.atlas_size, N), largest=False).indices
-        pick = pick[source[pick].argsort()]
+        clock = torch.empty(N, device=dev, dtype=torch.float64).exponential_(generator=gen) * in_list[lists].double().sqrt()
+        pick = clock.topk(min(max(int(atlas_size), 4), N), largest=False).indices
         k = self._k_eff = min(self._k_eff, max(1, len(pick) - 1))
-        kept = torch.bincount(row_list[pick], minlength=len(in_list))
-        weight = (in_list / kept.clamp_min(1))[row_list[pick]]
+        kept = torch.bincount(lists[pick], minlength=len(in_list))
+        weight = (in_list / kept.clamp_min(1))[lists[pick]]
         weight = (weight * (len(pick) / weight.sum())).float()
-        mean = None if self._x_mean is None else torch.as_tensor(self._x_mean, device=dev, dtype=torch.float64)
-        rows, step = source[pick].cpu().numpy(), max(1, (1 << 26) // X.shape[1])
-        x = torch.empty((len(pick), X.shape[1]), device=dev)
-        for a in range(0, len(rows), step):
-            part = X[rows[a:a + step]]
-            part = torch.as_tensor(part.toarray() if hasattr(part, "toarray") else part, device=dev)
-            x[a:a + step] = normalize_chunk_torch(part, self.metric, mean, self._x_scale)                  # to the last bit as transform() reads its queries
-        y = Y[pick]
+        chosen = pick.cpu()
+        by_row = self._ref_rows[chosen].argsort()
+        pick, weight, chosen = pick[by_row.to(dev)], weight[by_row.to(dev)], chosen[by_row]           # in the order of the data
+        x, y = self._X_ref[chosen].to(dev), self._Y_ref[chosen].to(dev)
         centers, cell, _ = density_tempered_seeding(
             x, n_landmarks=min(self.n_ivf, max(4, len(x) // 2)), alpha=self.alpha_seed, seed=self.seed, n_lloyd=2,
         )
-        order, idx, dist, _ = probe_knn(x.clone(), min(4 * k, len(x) - 1), seed=self.seed)
-        nb, d = torch.empty_like(idx, dtype=torch.long), torch.empty_like(dist)
-        nb[order], d[order] = order[idx.long()], dist
+        probes = self.n_probe if dev.type == "cuda" else max(self.n_probe, math.isqrt(len(centers)))
+        self._n_probe_eff = min(probes, len(centers))
+        nb, d = ivf_knn(x, centers, cell, k=min(4 * k, len(x) - 1), n_probe=self._n_probe_eff, exclude_self=True)
         self._sinkhorn_dual = fit_atlas_sinkhorn_dual(nb, d, sample_weights=weight, k_tau=k).cpu()
         nb, d = nb[:, :k].contiguous(), d[:, :k].contiguous()
         self._sinkhorn_gamma = fit_atlas_sinkhorn_gamma(nb, d)
@@ -1660,13 +1664,12 @@ class MERIDIAN:
         self._list_links = links.cpu()
         self._ood_state = fit_ood_state(nb, d)
         self.__dict__["_shift_ref_cache"] = None
-        self._macro_assign_ref = macro_assign[pick].cpu()
+        self._macro_assign_ref = self._macro_assign_ref[chosen]
         self._ivf_centroids, self._ivf_assign = centers.cpu(), cell.cpu()
         self._X_ref, self._Y_ref = x.cpu(), y.cpu()
-        self._is_atlas, self._n_ref = True, len(pick)
-        stands_for = weight.double() if copy_of is None else weight.double() * torch.bincount(copy_of)[row_of[pick]]
-        self._ref_ht_weights = (stands_for * (len(embedding) / stands_for.sum())).cpu().numpy()                 # rows of the data that each kept row stands for
-        self.embedding_ = embedding.cpu().numpy()
+        self._every_row, self._is_atlas, self._n_ref = False, True, len(pick)
+        stands_for = weight.double().cpu().numpy() * np.asarray(self._ref_ht_weights)[chosen.numpy()]
+        self._ref_ht_weights = stands_for * (len(self.embedding_) / stands_for.sum())                 # rows of the data that each landmark stands for
         self._dev_cache = None
         return self
 
@@ -1687,6 +1690,28 @@ class MERIDIAN:
         )
         self._ivf_centroids = ivf_centroids.detach().cpu()
         self._ivf_assign = ivf_assign.detach().cpu()
+
+    def _query_device(self, n_queries: int = 0) -> torch.device:
+        """The device of transform(): the CPU if the GPU has no room for the reference, which may be every fitted row."""
+        dev = get_device(self.device_str)
+        if dev.type != "cuda" or not getattr(self, "_every_row", False):
+            return dev
+        N, D = self._X_ref.shape
+        q_bytes = max(0, int(n_queries)) * (4 * D + 128)
+        free = max(0, int(torch.cuda.mem_get_info(dev)[0]) + int(torch.cuda.memory_reserved(dev)) - int(torch.cuda.memory_allocated(dev)))
+        if self._dev_cache is not None:
+            cached = self._dev_cache["dev"]
+            if cached.type != "cuda" or q_bytes == 0 or q_bytes + 3e8 <= free:
+                return cached
+            warnings.warn(f"Query batch ({n_queries:,} rows) needs about {(q_bytes + 3e8) / 2**30:.1f} GB of GPU memory, {free / 2**30:.1f} GB are free; "
+                          "placing new rows on the CPU.", RuntimeWarning, stacklevel=4)
+            return torch.device("cpu")
+        need = N * (4 * D + 110) + q_bytes + 3e8
+        if need <= free:
+            return dev
+        warnings.warn(f"The {N:,} reference rows need about {need / 2**30:.1f} GB of GPU memory, {free / 2**30:.1f} GB are free; "
+                      "placing new rows on the CPU.", RuntimeWarning, stacklevel=4)
+        return torch.device("cpu")
 
     def _get_dev_state(self, dev: torch.device) -> dict:
         if self._dev_cache is not None and self._dev_cache["dev"] == dev:
@@ -1715,6 +1740,11 @@ class MERIDIAN:
             "macro_assign": None if getattr(self, "_macro_assign_ref", None) is None else self._macro_assign_ref.to(dev),
             "ood_state": {k: (v.to(dev) if isinstance(v, torch.Tensor) else v) for k, v in self._ood_state.items()},
         }
+        if not getattr(self, "_is_atlas", False):
+            st["r2_ref"] = map_radius2(st["Y_ref"], int(getattr(self, "_k_eff", min(self.n_neighbors, len(st["Y_ref"])))))
+        if getattr(self, "_every_row", False) and dev.type == "cuda":
+            from ._graph_cuda import ListSearch
+            st["row_search"] = ListSearch(st["X_ref"], st["ivf_a"], st["ivf_c"], self._n_probe_eff)
         self._dev_cache = st
         return st
 
@@ -1736,7 +1766,8 @@ class MERIDIAN:
         if n_newton < 0 or chunk_size < 1:
             raise ValueError("Expected nonnegative n_newton and positive chunk_size")
         metric = getattr(self, "metric", "euclidean")
-        dev = get_device(self.device_str)
+        n_q_est = int(X_new.shape[0]) if hasattr(X_new, "shape") and len(X_new.shape) >= 1 else 0
+        dev = self._query_device(n_queries=n_q_est)
         if metric == "precomputed":
             st = self._get_dev_state(dev)
             n_ref = int(getattr(self, "_n_ref", len(self._Y_ref)))
@@ -1796,51 +1827,71 @@ class MERIDIAN:
                 return project_atlas(self, X_src, n_newton=n_newton, compute_ift=compute_ift, diagnostics=return_diagnostics)
             M, D = int(X_src.shape[0]), int(X_src.shape[1])
 
-        st = self._get_dev_state(dev)
-        x_mean = getattr(self, "_x_mean", None)
-        x_scale = float(getattr(self, "_x_scale", 1.0))
-        k = getattr(self, "_k_eff", min(self.n_neighbors, st["X_ref"].shape[0]))
-        n_probe_eff = getattr(self, "_n_probe_eff", self.n_probe)
-        if M == 0:
-            empty_q = torch.empty((0, D), device=dev, dtype=torch.float32)
-            empty_idx = torch.empty((0, k), device=dev, dtype=torch.long)
-            empty_d = torch.empty((0, k), device=dev, dtype=torch.float32)
-            out = self._place_neighbors(empty_q, empty_idx, empty_d, st, n_newton, compute_ift,
-                                        return_diagnostics, chunk_size=chunk_size)
-            return {name: value.cpu().numpy() for name, value in out.items()}
+        def _run_on(run_dev: torch.device) -> dict[str, np.ndarray]:
+            st = self._get_dev_state(run_dev)
+            x_mean = getattr(self, "_x_mean", None)
+            x_scale = float(getattr(self, "_x_scale", 1.0))
+            k = getattr(self, "_k_eff", min(self.n_neighbors, st["X_ref"].shape[0]))
+            n_probe_eff = getattr(self, "_n_probe_eff", self.n_probe)
+            if M == 0:
+                empty_q = torch.empty((0, D), device=run_dev, dtype=torch.float32)
+                empty_idx = torch.empty((0, k), device=run_dev, dtype=torch.long)
+                empty_d = torch.empty((0, k), device=run_dev, dtype=torch.float32)
+                out = self._place_neighbors(empty_q, empty_idx, empty_d, st, n_newton, compute_ift,
+                                            return_diagnostics, chunk_size=chunk_size)
+                return {name: value.cpu().numpy() for name, value in out.items()}
 
-        # Stream large/wide non-atlas query batches in memory-bounded chunks (never densify all at once!)
-        q_chunk = min(M, max(64, min(chunk_size, (1 << 25) // max(D, 1))))
-        if q_chunk >= M:
-            X_proc = preprocess_transform(X_src, metric, x_mean, x_scale)
-            X_q = torch.as_tensor(X_proc, device=dev, dtype=torch.float32)
-            q_idx, q_dists = ivf_knn(
-                st["X_ref"], st["ivf_c"], st["ivf_a"], k=k, n_probe=n_probe_eff, exclude_self=False, Q=X_q
-            )
-            out = self._place_neighbors(X_q, q_idx, q_dists, st, n_newton, compute_ift,
-                                        return_diagnostics, chunk_size=chunk_size)
-            return {name: value.cpu().numpy() for name, value in out.items()}
+            search, at_once, place_chunk = st.get("row_search"), chunk_size, chunk_size
+            if search is None:
+                def search(Q, k):
+                    return ivf_knn(st["X_ref"], st["ivf_c"], st["ivf_a"], k=k, n_probe=n_probe_eff, exclude_self=False, Q=Q)
+            else:
+                at_once = 1 << 18                                                        # one pass over the lists serves many queries
+                if not return_diagnostics:
+                    place_chunk = max(64, (1 << 26) // max(D * k, 2 * k * k))
+            # Stream large/wide non-atlas query batches in memory-bounded chunks (never densify all at once!)
+            q_chunk = min(M, max(64, min(at_once, (1 << 25) // max(D, 1))))
+            if q_chunk >= M:
+                X_proc = preprocess_transform(X_src, metric, x_mean, x_scale)
+                X_q = torch.as_tensor(X_proc, device=run_dev, dtype=torch.float32)
+                q_idx, q_dists = search(X_q, k)
+                out = self._place_neighbors(X_q, q_idx, q_dists, st, n_newton, compute_ift,
+                                            return_diagnostics, chunk_size=place_chunk)
+                return {name: value.cpu().numpy() for name, value in out.items()}
 
-        out_dim = int(st["Y_ref"].shape[1])
-        keys = ["Y"]
-        if return_diagnostics:
-            keys.extend(["novelty", "in_dist_support", "distortion_kl"])
-            if compute_ift and st.get("X_ref") is not None:
-                keys.extend(["crowding_anisotropy", "jacobian_norm"])
-        res_np = {key: np.empty((M, out_dim) if key == "Y" else M, dtype=np.float32) for key in keys}
-        for a in range(0, M, q_chunk):
-            b = min(a + q_chunk, M)
-            part = X_src if (is_sp and a == 0 and b == M) else X_src[a:b]
-            blk = normalize_rows_float32(part, metric, x_mean, x_scale)
-            X_q = torch.as_tensor(blk, device=dev, dtype=torch.float32)
-            q_idx, q_dists = ivf_knn(
-                st["X_ref"], st["ivf_c"], st["ivf_a"], k=k, n_probe=n_probe_eff, exclude_self=False, Q=X_q
+            out_dim = int(st["Y_ref"].shape[1])
+            keys = ["Y"]
+            if return_diagnostics:
+                keys.extend(["novelty", "in_dist_support", "distortion_kl"])
+                if compute_ift and st.get("X_ref") is not None:
+                    keys.extend(["crowding_anisotropy", "jacobian_norm"])
+            res_np = {key: np.empty((M, out_dim) if key == "Y" else M, dtype=np.float32) for key in keys}
+            for a in range(0, M, q_chunk):
+                b = min(a + q_chunk, M)
+                part = X_src if (is_sp and a == 0 and b == M) else X_src[a:b]
+                blk = normalize_rows_float32(part, metric, x_mean, x_scale)
+                X_q = torch.as_tensor(blk, device=run_dev, dtype=torch.float32)
+                q_idx, q_dists = search(X_q, k)
+                part = self._place_neighbors(X_q, q_idx, q_dists, st, n_newton, compute_ift,
+                                             return_diagnostics, chunk_size=place_chunk)
+                for key in keys:
+                    res_np[key][a:b] = part[key].cpu().numpy()
+            return res_np
+
+        try:
+            return _run_on(dev)
+        except torch.cuda.OutOfMemoryError:
+            if dev.type != "cuda" or not getattr(self, "_every_row", False):
+                raise
+            self._dev_cache = None
+            torch.cuda.empty_cache()
+            warnings.warn(
+                "GPU ran out of memory while placing new rows against the every-row reference; "
+                "retrying on the CPU.",
+                RuntimeWarning,
+                stacklevel=2,
             )
-            part = self._place_neighbors(X_q, q_idx, q_dists, st, n_newton, compute_ift,
-                                         return_diagnostics, chunk_size=chunk_size)
-            for key in keys:
-                res_np[key][a:b] = part[key].cpu().numpy()
-        return res_np
+            return _run_on(torch.device("cpu"))
 
     def _place_neighbors(self, X_q, q_idx, q_dists, st, n_newton, compute_ift,
                          diagnostics, chunk_size=65536, q_valid=None):
@@ -1857,6 +1908,7 @@ class MERIDIAN:
             return_diagnostics=diagnostics,
             chunk_size=chunk_size,
             q_valid=q_valid,
+            landmarks=getattr(self, "_is_atlas", False),
         )
 
     def partial_fit(

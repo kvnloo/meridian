@@ -6,7 +6,7 @@ import numpy as np
 import torch
 
 from ._metrics import preprocess_fit, preprocess_transform, validate_metric
-from .ood import fit_ood_state
+from .ood import fit_ood_state, map_radius2, place_among
 from .primitives import (
     robust_quantile_bounds,
     build_soft_barycenter_weights,
@@ -252,6 +252,7 @@ def _frozen_reference_relax_new(
     k: int,
     n_probe_eff: int,
     n_epochs: int | None = None,
+    neighbors: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Relax ONLY Y_new against frozen (X_ref, Y_ref) under MERIDIAN's attraction + PM repulsion.
 
@@ -261,22 +262,26 @@ def _frozen_reference_relax_new(
     cleanly into open space by the frozen reference's particle-mesh repulsion field.
     """
     dev = X_new_t.device
-    N_ref = len(X_ref_t)
+    N_ref = len(Y_ref_t)
     M = len(X_new_t)
-    X_all = torch.cat([X_ref_t, X_new_t], dim=0)
-    k_eff = min(k, max(1, len(X_all) - 1))
+    if neighbors is not None:
+        nn_idx, nn_d = neighbors
+        k_eff = nn_idx.shape[1]
+    else:
+        X_all = torch.cat([X_ref_t, X_new_t], dim=0)
+        k_eff = min(k, max(1, len(X_all) - 1))
 
-    # Exact k-NN of every new point inside [X_ref, X_new] (excluding self at N_ref + i)
-    k_search = min(k_eff + 1, len(X_all))
-    nn_idx, nn_d = ivf_knn(
-        X_all, ivf_c, ivf_a_all, k=k_search, n_probe=n_probe_eff, exclude_self=False, Q=X_new_t
-    )
-    self_ids = torch.arange(N_ref, N_ref + M, device=dev)[:, None]
-    keep = nn_idx != self_ids
-    if k_search > k_eff:
-        keep[:, -1] &= ~keep.all(dim=1)
-        nn_idx = nn_idx[keep].view(M, k_eff)
-        nn_d = nn_d[keep].view(M, k_eff)
+        # Exact k-NN of every new point inside [X_ref, X_new] (excluding self at N_ref + i)
+        k_search = min(k_eff + 1, len(X_all))
+        nn_idx, nn_d = ivf_knn(
+            X_all, ivf_c, ivf_a_all, k=k_search, n_probe=n_probe_eff, exclude_self=False, Q=X_new_t
+        )
+        self_ids = torch.arange(N_ref, N_ref + M, device=dev)[:, None]
+        keep = nn_idx != self_ids
+        if k_search > k_eff:
+            keep[:, -1] &= ~keep.all(dim=1)
+            nn_idx = nn_idx[keep].view(M, k_eff)
+            nn_d = nn_d[keep].view(M, k_eff)
 
     _, sigma_new, p_dir = calibrate_local_affinities(nn_d)
 
@@ -349,9 +354,12 @@ def _frozen_reference_relax_new(
         settled = 0
         out_dim_r = Y_comb.shape[1]
         frozen_field_2d = None
-        if out_dim_r == 2 and (dev.type != "cuda" or M <= 1024):
+        if out_dim_r == 2 and (dev.type != "cuda" or M <= 1024 or neighbors is not None):
             if model.grid_size is None:
                 g_inc = 1024 if dev.type == "cuda" else (256 if N_tot <= 16384 else 512)
+                if dev.type == "cuda" and neighbors is not None:
+                    from ._repulsion_cuda import finest_mesh
+                    g_inc = max(g_inc, finest_mesh(N_tot))                               # a map of every row grows with their number
             else:
                 g_inc = int(model.grid_size)
             frozen_field_2d = _FrozenRefField2D(Y_ref_t, Y_new, grid_size=g_inc, core=model.core)
@@ -420,8 +428,91 @@ def _frozen_reference_relax_new(
     return Y_new, nn_idx, nn_d
 
 
+@torch.no_grad()
+def _append_every_row(model, X_new, *, step: int, n_update_epochs: int | None) -> object:
+    """Zero-drift append to a reference that holds every row: new rows are placed, relaxed against the frozen map, and all kept, `step` at a time."""
+    import warnings
+    metric = validate_metric(getattr(model, "metric", "euclidean"))
+    X_new = X_new.tocsr() if hasattr(X_new, "tocsr") else np.asarray(X_new)
+    X_norm = preprocess_transform(X_new, metric, getattr(model, "_x_mean", None), float(getattr(model, "_x_scale", 1.0)))
+    k = model._k_eff
+
+    def _run_chunk(x_chunk_np: np.ndarray, y_init_np: np.ndarray, run_dev: torch.device):
+        centers = model._ivf_centroids.to(run_dev)
+        x = torch.as_tensor(x_chunk_np, device=run_dev, dtype=torch.float32)
+        y = torch.as_tensor(y_init_np, device=run_dev, dtype=torch.float32)
+        st = model._get_dev_state(run_dev)
+        lists = _assign_to_centroids(x, centers)
+        n_ref = len(st["Y_ref"])
+        if "row_search" in st:
+            idx, d = st["row_search"](x, k)
+        else:
+            idx, d = ivf_knn(st["X_ref"], centers, st["ivf_a"], k=k, n_probe=model._n_probe_eff, exclude_self=False, Q=x)
+        if len(x) > 1:                                                                    # and among the rest of the batch
+            idx_b, d_b = ivf_knn(x, centers, lists, k=min(k, len(x) - 1), n_probe=model._n_probe_eff, exclude_self=True)
+            d, at = torch.cat([d, d_b], 1).topk(k, dim=1, largest=False)
+            idx = torch.cat([idx, idx_b + n_ref], 1).gather(1, at)
+        y, idx, d = _frozen_reference_relax_new(
+            model, None, st["Y_ref"], x, y, None, None, k, 0, n_epochs=n_update_epochs, neighbors=(idx, d),
+        )
+        # Now that rows of a new kind have found their own room, every new row takes the place that transform() would give it among all others
+        places = torch.cat([st["Y_ref"], y.float()])
+        spacing = torch.cat([st["ood_state"]["d_ref"], d.mean(dim=1).clamp_min(1e-12)])
+        y = place_among(places[idx], map_radius2(places, k)[idx], d, spacing[idx], 10)[0].cpu()
+        return x.cpu(), y, idx.cpu(), d.cpu(), lists.cpu()
+
+    for a in range(0, len(X_norm), step):
+        x_slice_np = X_norm[a:a + step]
+        y_init_np = model.transform(X_new[a:a + step])
+        dev = model._query_device(n_queries=len(x_slice_np))
+        try:
+            x_cpu, y, idx, d, lists = _run_chunk(x_slice_np, y_init_np, dev)
+        except torch.cuda.OutOfMemoryError:
+            if dev.type != "cuda":
+                raise
+            model._dev_cache = None
+            torch.cuda.empty_cache()
+            warnings.warn(
+                "GPU ran out of memory while appending new rows to the every-row reference; "
+                "retrying chunk on the CPU.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            dev = torch.device("cpu")
+            x_cpu, y, idx, d, lists = _run_chunk(x_slice_np, y_init_np, dev)
+        ood = _merge_ood_state_append(model._ood_state, idx, d)
+        lists = torch.cat([model._ivf_assign.long(), lists])
+        order = lists.argsort(stable=True)                                                # the reference stays in the order of its lists
+        n_old = len(model.embedding_)
+        model._X_ref = torch.cat([model._X_ref, x_cpu])[order]
+        model._Y_ref = torch.cat([model._Y_ref, y])[order]
+        model._ivf_assign = lists[order].to(torch.int32)
+        model._ref_rows = torch.cat([model._ref_rows, torch.arange(n_old, n_old + len(y), dtype=torch.int32)])[order]
+        model._ref_ht_weights = np.concatenate([np.asarray(model._ref_ht_weights), np.ones(len(y))])[order.numpy()]
+        model._ood_state = {**ood, "d_ref": ood["d_ref"][order], "d_near": ood["d_near"][order]}
+        model.embedding_ = np.concatenate([model.embedding_, y.numpy()], axis=0)
+        model._n_ref, model._dev_cache = len(order), None
+    aux_dev = model._query_device()
+    try:
+        _refresh_atlas_auxiliary(model, aux_dev)
+    except torch.cuda.OutOfMemoryError:
+        if aux_dev.type != "cuda":
+            raise
+        model._dev_cache = None
+        torch.cuda.empty_cache()
+        warnings.warn(
+            "GPU ran out of memory while refreshing every-row auxiliary state; retrying on the CPU.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        _refresh_atlas_auxiliary(model, torch.device("cpu"))
+    return model
+
+
 def _partial_fit_frozen(model, X_new, *, atlas_size: int, n_update_epochs: int | None = None) -> object:
     """Zero-drift append: existing embedding_[:N_old] stays bit-for-bit unchanged."""
+    if getattr(model, "_every_row", False):
+        return _append_every_row(model, X_new, step=max(atlas_size, 4), n_update_epochs=n_update_epochs)
     metric = validate_metric(getattr(model, "metric", "euclidean"))
     dev = get_device(model.device_str)
     X_new_norm = preprocess_transform(X_new, metric, getattr(model, "_x_mean", None), float(getattr(model, "_x_scale", 1.0)))
@@ -692,6 +783,7 @@ def _warm_relax_reference(
     X_t = torch.as_tensor(X_centered, device=dev, dtype=torch.float32)
     N, _ = X_t.shape
     model._n_ref = N
+    _prev_all_rows = ((getattr(model, "fit_route_", None) or {}).get("rows") == "all" and bool(getattr(model, "_is_atlas", False)))
     model._is_atlas = atlas
     k_eff = min(model.n_neighbors, max(1, N - 1))
     k_shell = min(4 * k_eff, max(1, N - 1))
@@ -770,10 +862,10 @@ def _warm_relax_reference(
     with torch.no_grad():
         Y = torch.as_tensor(Y_init_np, device=dev, dtype=torch.float32).clone()
         Y = Y - Y.mean(dim=0, keepdim=True)
-        # Zero-constant exact 1-D Cauchy KL equilibrium scale s* = argmin_{s>0} KL(P || Q(s*Y)):
-        # aligns any warm-start scale (e.g. an all-rows fit with std ~ sqrt(N_old)) to the M-atom
-        # Cauchy stationary radius with zero magic constants and zero route branches (s* ~ 1 when already matched).
-        if atlas and N >= 8 and edge_src.numel() > 0:
+        # Zero-constant exact 1-D Cauchy KL equilibrium scale s* = argmin_{s<=1} KL(P || Q(s*Y)):
+        # converts an oversized full-row CUDA fit (std ~ sqrt(N_old)) handed into a capped atlas update
+        # to the M-atom Cauchy stationary radius, leaving direct-start and landmark fits untouched.
+        if atlas and _prev_all_rows and N >= 8 and edge_src.numel() > 0:
             d2_e = (Y[edge_src] - Y[edge_dst]).square().sum(dim=1).double()
             w_e = edge_w.double()
             w_e_sum = w_e.sum().clamp_min(1e-30)
@@ -1106,6 +1198,8 @@ def _partial_fit_joint(model, X_new, *, n_update_epochs: int | None, atlas_size:
     Y_new_init = model.transform(X_new).astype(np.float32, copy=False)
     N_old = len(Y_old)
     M = len(Y_new_init)
+    if getattr(model, "_every_row", False):
+        model._keep_landmarks(atlas_size)                                                # old and new rows relax together on a bounded set
 
     from scipy import sparse
 

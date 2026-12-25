@@ -335,8 +335,10 @@ def test_transform_sparse_zero_col0_duplicates_direct_and_atlas(metric, use_atla
     kwargs = dict(device=device, n_neighbors=10, metric=metric, n_epochs=20, seed=0)
     if use_atlas:
         kwargs["atlas_size"] = 48
-    m = MERIDIAN(**kwargs).fit(X)
-    if use_atlas:
+    m = MERIDIAN(**kwargs)
+    if use_atlas:                                                                       # a landmark model, which a fit over every row is not
+        from meridian.megascale import fit_meridian_megascale
+        fit_meridian_megascale(m, X, atlas_size=48)
         assert getattr(m, "_is_atlas", False) is True
         from meridian._metrics import normalize_rows_float32
         X_norm = torch.from_numpy(normalize_rows_float32(X, metric, m._x_mean, m._x_scale))
@@ -347,6 +349,7 @@ def test_transform_sparse_zero_col0_duplicates_direct_and_atlas(metric, use_atla
         m._ivf_assign[1] = m._ivf_assign[0]
         q_row = X[r0:r0 + 1]
     else:
+        m.fit(X)
         q_row = X[:1]
 
     Y_a = m._Y_ref.clone()

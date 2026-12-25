@@ -12,24 +12,50 @@ def test_v0180_ood_multi_outlier_median_scale():
     """Multi-outlier extreme geometry (far=2,3,5 at D=100 around tight cluster): median scale stays < 1 sd."""
     from meridian.ood import fit_ood_state, place_queries_with_diagnostics
 
-    for n_far in (2, 3, 5):
-        rng = np.random.default_rng(7)
-        n_tight = 15 - n_far
-        Y_tight = rng.normal(0.0, 0.003, (n_tight, 2)).astype(np.float32)
-        Y_far = np.column_stack([np.full(n_far, 100.0), np.arange(n_far, dtype=np.float32)]).astype(np.float32)
-        Y_ref = np.vstack([Y_tight, Y_far])
-        X_ref = rng.normal(0.0, 1.0, (15, 8)).astype(np.float32)
-        q_idx = torch.arange(15, dtype=torch.long).unsqueeze(0)
-        q_d = torch.ones((1, 15), dtype=torch.float32)
-        ood_st = fit_ood_state(torch.randint(0, 15, (15, 14)), torch.rand(15, 14) + 0.5)
-        dev_st = {
-            "X_ref": torch.as_tensor(X_ref), "Y_ref": torch.as_tensor(Y_ref),
-            "Z_ref": torch.as_tensor(Y_ref[:4]), "m_tilde": torch.ones(4) / 4.0,
-        }
-        out = place_queries_with_diagnostics(None, q_idx, q_d, dev_st, ood_st, 1.0, 1.0, return_diagnostics=False)
-        y_got = out["Y"][0].numpy()
-        off_sd = float(np.linalg.norm(y_got - Y_tight.mean(0))) / max(float(np.std(Y_tight)), 1e-9)
-        assert off_sd < 1.5, f"Multi-outlier blowup at n_far={n_far}: offset={off_sd:.2f} cluster SDs"
+    for landmarks in (False, True):
+        for n_far in (2, 3, 5, 6):
+            rng = np.random.default_rng(7)
+            n_tight = 15 - n_far
+            Y_tight = rng.normal(0.0, 0.003, (n_tight, 2)).astype(np.float32)
+            Y_far = np.column_stack([np.full(n_far, 100.0), np.arange(n_far, dtype=np.float32)]).astype(np.float32)
+            Y_ref = np.vstack([Y_tight, Y_far])
+            X_ref = rng.normal(0.0, 1.0, (15, 8)).astype(np.float32)
+            q_idx = torch.arange(15, dtype=torch.long).unsqueeze(0)
+            q_d = torch.ones((1, 15), dtype=torch.float32)
+            ood_st = fit_ood_state(torch.randint(0, 15, (15, 14)), torch.rand(15, 14) + 0.5)
+            dev_st = {
+                "X_ref": torch.as_tensor(X_ref), "Y_ref": torch.as_tensor(Y_ref),
+                "Z_ref": torch.as_tensor(Y_ref[:4]), "m_tilde": torch.ones(4) / 4.0,
+            }
+            out = place_queries_with_diagnostics(
+                torch.zeros((1, 8)), q_idx, q_d, dev_st, ood_st, 1.0, 1.0,
+                return_diagnostics=False, landmarks=landmarks,
+            )
+            y_got = out["Y"][0].numpy()
+            off_sd = float(np.linalg.norm(y_got - Y_tight.mean(0))) / max(float(np.std(Y_tight)), 1e-9)
+            assert off_sd < 1.5, f"Multi-outlier blowup (landmarks={landmarks}, n_far={n_far}): offset={off_sd:.2f} cluster SDs"
+
+    # N=500 isolated rare 10-cell tight cluster + 5 far outliers (must stay < 1.5 SDs on default landmarks=False!)
+    rng = np.random.default_rng(19)
+    Y_rare = rng.normal(0.0, 0.003, (10, 2)).astype(np.float32)
+    Y_main = (np.array([-100.0, 0.0], dtype=np.float32) + rng.normal(0.0, 1.0, (485, 2))).astype(np.float32)
+    Y_far5 = np.column_stack([np.full(5, 100.0), np.arange(5, dtype=np.float32)]).astype(np.float32)
+    Y_ref500 = np.vstack([Y_rare, Y_far5, Y_main])
+    X_ref500 = rng.normal(0.0, 1.0, (500, 8)).astype(np.float32)
+    q_idx500 = torch.arange(15, dtype=torch.long).unsqueeze(0)
+    q_d500 = torch.ones((1, 15), dtype=torch.float32)
+    ood_st500 = fit_ood_state(torch.randint(0, 500, (500, 14)), torch.rand(500, 14) + 0.5)
+    dev_st500 = {
+        "X_ref": torch.as_tensor(X_ref500), "Y_ref": torch.as_tensor(Y_ref500),
+        "Z_ref": torch.as_tensor(Y_ref500[:16]), "m_tilde": torch.ones(16) / 16.0,
+    }
+    for landmarks in (False, True):
+        out500 = place_queries_with_diagnostics(
+            torch.zeros((1, 8)), q_idx500, q_d500, dev_st500, ood_st500, 1.0, 1.0,
+            return_diagnostics=False, landmarks=landmarks,
+        )
+        off500 = float(np.linalg.norm(out500["Y"][0].numpy() - Y_rare.mean(0))) / max(float(np.std(Y_rare)), 1e-9)
+        assert off500 < 1.5, f"N=500 rare-10 cluster blowup (landmarks={landmarks}): offset={off500:.2f} cluster SDs"
 
 
 def test_v0180_far_links_s_bounds_guard():
