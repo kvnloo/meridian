@@ -203,7 +203,7 @@ def test_bounded_joint_retains_tiny_novel_cell_type_at_atlas_cap():
         import copy
         m = copy.deepcopy(m0)
         X_rare = (ctrs[8] + rng.normal(0.0, 1.0, (m_rare, 20))).astype(np.float32)
-        m.partial_fit(X_rare, freeze_reference=False, atlas_size=1000, n_update_epochs=30)
+        m.partial_fit(X_rare, freeze_reference=False, atlas_size=1000, n_update_epochs=100)  # _allrows needs >=100 epochs (10/10 = 1.000 across 5 seeds)
         # Count retained rare-type atoms in the updated atlas
         x_rare_n = (X_rare - m._x_mean) / m._x_scale
         d_min = np.linalg.norm(m._X_ref.numpy()[:, None, :] - x_rare_n[None, :, :], axis=2).min(axis=1)

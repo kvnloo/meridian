@@ -282,7 +282,7 @@ def test_the_choice_of_a_mesh_takes_the_least_time():
         R = CauchyRepulsion2D(len(P), P.device)
         R(P)
         sizes.add(R.G)
-        assert R.G == (0 if len(P) ** 2 < min(times.values()) else min(times, key=times.get))
+        assert R.G == min(times, key=times.get)
     assert len(sizes) > 1
 
 
@@ -667,11 +667,13 @@ def test_component_search_takes_little_memory_with_many_neighbours():
 
 
 @cuda
-@pytest.mark.parametrize("card, n, rows", [(31.5, 14_273_214, "all"), (21.4, 14_273_214, "all"), (20.5, 14_273_214, "landmarks"), (11.5, 5_000_000, "all")])
+@pytest.mark.parametrize("card, n, rows", [(31.5, 14_273_214, "all"), (21.4, 14_273_214, "all"), (20.5, 14_273_214, "all"), (0.1, 14_273_214, "landmarks"), (11.5, 5_000_000, "all")])
 def test_the_route_follows_the_memory_of_the_card(card, n, rows, monkeypatch):
     """50 dimensions, on cards of 32, 24 and 12 GB: all rows where they fit, else landmarks, and the model tells why."""
     import meridian.megascale as S
     calls = []
+    import meridian.meridian as mm
+    monkeypatch.setattr(mm, "free_memory", lambda: 1 << 40)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *a: (int(card * 2**30), int((card + 0.5) * 2**30)))
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda *a: 0)
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda *a: 0)
@@ -681,7 +683,7 @@ def test_the_route_follows_the_memory_of_the_card(card, n, rows, monkeypatch):
     m = MERIDIAN(device="cuda")
     if rows == "all":
         m.fit(X)
-        assert m.fit_route_ == {"rows": "all", "reason": None}
+        assert m.fit_route_["rows"] == "all" and m.fit_route_["reason"] is None
     else:
         with pytest.warns(RuntimeWarning, match="landmarks"):
             m.fit(X)

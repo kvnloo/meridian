@@ -134,7 +134,8 @@ class GlobalOrder:
     patch the kernel resolves is moved as a whole, its inside being left to the neighbours.
     """
 
-    def __init__(self, targets, lm_idx, B_vals, lm_mass, patch_terms, gamma: float):
+    def __init__(self, targets, lm_idx, B_vals, lm_mass, patch_terms, gamma: float, projection=None):
+        self.projection = projection
         M, dev = len(lm_mass), lm_mass.device
         self.targets, self.idx, self.B, self.terms = targets, lm_idx, B_vals, patch_terms
         self.w_row, self.w_patch = _W_GLOBAL * float(gamma), _W_PATCH * float(gamma)
@@ -148,6 +149,9 @@ class GlobalOrder:
 
     def locate_patches(self, Y, step: int = 1 << 20) -> None:
         """Centre and variance of every patch on the map."""
+        if self.projection is not None:
+            self.projection.locate(Y, self.inv_mass, self.z, self.v)
+            return
         if bary_moments_cuda(Y, self.idx, self.B, self.inv_mass, self.moments, self.z, self.v, t_var=1.0, b2=0.0):
             return
         self.moments.zero_()                                                                      # that kernel takes at most 512 patches
@@ -165,12 +169,20 @@ class GlobalOrder:
         own = self.own(count)
         self.locate_patches(Y)
         self.targets(Y, self.z, self.v, out)
-        ok = bary_reduce_cuda(out, self.idx, self.B, self.inv_mass, self.g_patch) is not None
-        ok = ok and bary_spread_cuda(self.g_patch, self.idx, self.B, out, alpha_self=own, alpha_spread=1.0 - own)
+        if self.projection is not None:
+            self.projection.average(out, self.inv_mass, self.g_patch)
+            self.projection.spread(self.g_patch, out, own, 1.0 - own)
+            ok = True
+        else:
+            ok = bary_reduce_cuda(out, self.idx, self.B, self.inv_mass, self.g_patch) is not None
+            ok = ok and bary_spread_cuda(self.g_patch, self.idx, self.B, out, alpha_self=own, alpha_spread=1.0 - own)
         out.sub_(out.mean(0, keepdim=True)).mul_(self.w_row)
         if self.terms is not None:
             ok = ok and patch_grad_2d_cuda(self.z, *self.terms, self.sums, self.g_patch)
-            ok = ok and bary_spread_cuda(self.g_patch, self.idx, self.B, out, alpha_self=1.0, alpha_spread=self.w_patch)
+            if self.projection is not None:
+                self.projection.spread(self.g_patch, out, 1.0, self.w_patch)
+            else:
+                ok = ok and bary_spread_cuda(self.g_patch, self.idx, self.B, out, alpha_self=1.0, alpha_spread=self.w_patch)
         if not ok:
             raise RuntimeError("CUDA kernel launch failed")
         return out
@@ -197,9 +209,13 @@ def optimize_all_rows(Y, graph, links, *, typical, between, lm_idx, B_vals, lm_m
     affinities between patches; targets: PatchTargets or None; warm: Y is a finished map, whose patches keep their arrangement; length: number of
     epochs of the whole run, instead of n_epochs for _STAGES stages."""
     N, dev = len(Y), Y.device
-    push = CauchyRepulsion2D(N, dev, grid_size, PatchNormaliser(lm_idx, B_vals, between))
+    projection = None
+    if dev.type == "cuda":
+        from ._patch_reduce import Projection
+        projection = Projection(lm_idx, B_vals, len(lm_mass))
+    push = CauchyRepulsion2D(N, dev, grid_size, PatchNormaliser(lm_idx, B_vals, between, projection))
     scales = CoarseScales(links, push, grid_size) if links.levels > 0 else None
-    order = GlobalOrder(targets, lm_idx, B_vals, lm_mass, patch_terms, gamma) if targets is not None and gamma > 0.0 else None
+    order = GlobalOrder(targets, lm_idx, B_vals, lm_mass, patch_terms, gamma, projection) if targets is not None and gamma > 0.0 else None
     moves = Moves(graph, links, order, seed=seed)
     Y = Y - Y.mean(0, keepdim=True)
     near, vel, gains, near_mass = torch.empty_like(Y), torch.zeros_like(Y), torch.ones_like(Y), (graph.row_mass() * N).clamp_min(1.0)

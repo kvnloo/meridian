@@ -296,11 +296,20 @@ def _batched_patch_thickness(
                     p0, p1 = int(off_c[i]), int(off_c[i + 1])
                     cov_1 = torch.zeros((1, D_x, D_x), device=dev, dtype=torch.float64)
                     mu_i = mu_unw[pu_i].unsqueeze(0)
-                    st = _cov_chunk_rows(budget_bytes, 1, mat_cov_bytes)
-                    for s0 in range(p0, p1, st):
-                        s1 = min(p1, s0 + st)
-                        xc = X.index_select(0, idx_s[s0:s1]).to(torch.float64) - mu_i
-                        cov_1.index_add_(0, torch.zeros((s1 - s0,), device=dev, dtype=torch.long), xc.unsqueeze(2) * xc.unsqueeze(1))
+                    room = budget_bytes - mat_cov_bytes
+                    slots = max(1, room // (2 * mat_cov_bytes))
+                    chunk = max(1, (room - slots * mat_cov_bytes) // (slots * D_x * 8))
+                    tag = torch.zeros(slots, device=dev, dtype=torch.long)
+                    for s0 in range(p0, p1, slots * chunk):
+                        s1 = min(p1, s0 + slots * chunk)
+                        xc = X.index_select(0, idx_s[s0:s1]).to(torch.float64).sub_(mu_i)
+                        whole = (s1 - s0) // chunk
+                        if whole:
+                            panel = xc[:whole * chunk].view(whole, chunk, D_x)
+                            cov_1.index_add_(0, tag[:whole], torch.bmm(panel.transpose(1, 2), panel))
+                        if whole * chunk < s1 - s0:
+                            tail = xc[whole * chunk:]
+                            cov_1[0].addmm_(tail.T, tail)
                     local_thick[pu_i] = _outside_plane(cov_1)[0]
                     i += 1
                     continue
@@ -816,13 +825,21 @@ def compute_developable_macro_metric(
                     continue
                 pu = int(ii[u])
                 if local_thick[pu] < 0.0:
-                    if Xp is None:
-                        Xp = X.detach().cpu().float().numpy()
                     if ord_p is None:
                         vp_idx = np.flatnonzero(valid_pt)
                         ord_p = vp_idx[np.argsort(asg[vp_idx], kind="mergesort")]
                         splits = np.concatenate([np.zeros(1, dtype=np.int64), np.cumsum(cnt_sub.astype(np.int64))])
-                    pts = Xp[ord_p[splits[pu]:splits[pu + 1]]]
+                    sl_p = ord_p[splits[pu]:splits[pu + 1]]
+                    if isinstance(X, torch.Tensor) and X.device.type == "cpu":
+                        if Xp is None:
+                            Xp = X.detach().float().numpy()
+                        pts = Xp[sl_p]
+                    else:
+                        step_g = max(1, (1 << 24) // max(1, int(X.shape[1])))
+                        pts = np.empty((len(sl_p), int(X.shape[1])), dtype=np.float32)
+                        for s_g in range(0, len(sl_p), step_g):
+                            idx_p = torch.as_tensor(sl_p[s_g:s_g + step_g], device=X.device, dtype=torch.long)
+                            pts[s_g:s_g + len(idx_p)] = X.index_select(0, idx_p).detach().cpu().float().numpy()
                     if len(pts) >= 4:
                         pc = pts.astype(np.float64, copy=False) - pts.mean(axis=0, dtype=np.float64, keepdims=True)
                         ev = np.linalg.eigvalsh(pc @ pc.T if pc.shape[0] < pc.shape[1] else pc.T @ pc)
@@ -936,14 +953,18 @@ def compute_developable_macro_metric(
             asg_sel[in_sp_valid] = ks_lut[asg[in_sp_valid]]
             miss_sp = (~in_kp) & (~valid_pt)
             if miss_sp.any():
-                if Xp is None:
-                    Xp = X.detach().cpu().float().numpy()
                 miss = np.flatnonzero(miss_sp)
                 c2_ks = (C_np[kept_subs] * C_np[kept_subs]).sum(axis=1)[None, :]
                 Ck = C_np[kept_subs]
                 for s0 in range(0, len(miss), 4096):
                     sl = miss[s0:s0 + 4096]
-                    xm = Xp[sl].astype(np.float64, copy=False)
+                    if isinstance(X, torch.Tensor) and X.device.type == "cpu":
+                        if Xp is None:
+                            Xp = X.detach().float().numpy()
+                        xm = Xp[sl].astype(np.float64, copy=False)
+                    else:
+                        sl_t = torch.as_tensor(sl, device=X.device, dtype=torch.long)
+                        xm = X.index_select(0, sl_t).detach().cpu().float().numpy().astype(np.float64, copy=False)
                     d2 = (xm * xm).sum(axis=1, keepdims=True) + c2_ks - 2.0 * (xm @ Ck.T)
                     asg_sel[sl] = np.argmin(d2, axis=1)
             C_np, D_out, anchor, alpha_patch, labels, asg = C_sel, D_sel, anc_sel, ap_sel, lab_sel, asg_sel
@@ -951,13 +972,17 @@ def compute_developable_macro_metric(
             n_comp = int(n_comp) + n_kp
         else:
             if not valid_pt.all():
-                if Xp is None:
-                    Xp = X.detach().cpu().float().numpy()
                 miss = np.flatnonzero(~valid_pt)
                 c2 = (C_np * C_np).sum(axis=1)[None, :]
                 for s0 in range(0, len(miss), 4096):
                     sl = miss[s0:s0 + 4096]
-                    xm = Xp[sl].astype(np.float64, copy=False)
+                    if isinstance(X, torch.Tensor) and X.device.type == "cpu":
+                        if Xp is None:
+                            Xp = X.detach().float().numpy()
+                        xm = Xp[sl].astype(np.float64, copy=False)
+                    else:
+                        sl_t = torch.as_tensor(sl, device=X.device, dtype=torch.long)
+                        xm = X.index_select(0, sl_t).detach().cpu().float().numpy().astype(np.float64, copy=False)
                     d2 = (xm * xm).sum(axis=1, keepdims=True) + c2 - 2.0 * (xm @ C_np.T)
                     asg[sl] = np.argmin(d2, axis=1)
 

@@ -115,7 +115,7 @@ def density_tempered_seeding(
         sub_idx = torch.randperm(N, generator=gen)[:subsample_cap].to(dev)
         X_sub = X[sub_idx]
     else:
-        X_sub = X
+        X_sub = X[:N]
     Ns = X_sub.shape[0]
     first = int(torch.randint(0, Ns, (1,), generator=gen).item())
     is_cuda = dev.type == "cuda"
@@ -750,7 +750,7 @@ def robust_quantile_bounds(Y: torch.Tensor, q: float = 0.001) -> tuple[torch.Ten
     k_lo2 = max(1, min(N, idx0 + 2))
     k_hi1 = max(1, min(N, N - idx0))
     k_hi2 = max(1, min(N, N - idx0 - 1))
-    if Y.device.type == "cuda" and k_lo2 <= 2048:
+    if Y.device.type == "cuda":
         Yt = Y.transpose(0, 1).contiguous()
         vl = torch.topk(Yt, k=k_lo2, dim=1, largest=False, sorted=True).values
         vh = torch.topk(Yt, k=k_lo2, dim=1, largest=True, sorted=True).values

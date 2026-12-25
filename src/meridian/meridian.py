@@ -169,12 +169,14 @@ def _resolve_grid_size(grid_size: int | None, n: int, is_cuda: bool) -> int:
 def _all_rows_memory(N: int, D: int, k: int, n_patch: int, grid_size: int | None = None) -> int:
     """GPU memory, in bytes, that a fit over all rows takes at its peak (accounts for G=4096 refinement & explicit grid_size)."""
     from ._far_links import level_sizes
-    from ._repulsion_cuda import finest_mesh
+    from ._repulsion_cuda import _MAX_MESH, finest_mesh
     levels, s = level_sizes(N, k)
     near, far = 40 * k, 9 * levels * s                                                          # bytes per row: the closed neighbour graph, and the far links both ways
     building = 4 * D + max(75 * k, 55 * k + far, 4 * D + 48 * k + far, near + far + 1.06 * n_patch) + 100       # the data, and the open graph, or closing it, or a copy of the data, or the order targets
     mapping = near + far + 1.1 * n_patch + 230                                                  # without the data
-    g_peak = finest_mesh(N) if grid_size is None else int(grid_size)
+    g_peak = max(finest_mesh(N), _MAX_MESH if N >= 500_000 else finest_mesh(N))
+    if grid_size is not None:
+        g_peak = max(g_peak, int(grid_size))
     return int(max(N * building + 1.05e9 + 60 * n_patch**2, N * mapping + 1.8e9 * (g_peak / 4096) ** 2 + 0.3e9))
 
 
@@ -183,6 +185,7 @@ def free_memory(
     meminfo_path: str = "/proc/meminfo",
     cgroup_v2_dir: str = "/sys/fs/cgroup",
     cgroup_v1_dir: str = "/sys/fs/cgroup/memory",
+    proc_cgroup_path: str = "/proc/self/cgroup",
 ) -> float:
     """Bytes of main memory that this process can still take; infinity where the system does not tell."""
     def number(path, key=None, scale=1.0):
@@ -198,24 +201,62 @@ def free_memory(
             return None
         except (OSError, ValueError, IndexError):
             return None
-    free = [number(meminfo_path, "MemAvailable", 1024.0)]
-    limit = number(f"{cgroup_v2_dir}/memory.max")
-    used = number(f"{cgroup_v2_dir}/memory.current")
-    if limit is not None and used is not None and math.isfinite(limit):
-        reclaim = number(f"{cgroup_v2_dir}/memory.stat", "inactive_file") or 0.0
-        free.append(max(0.0, limit - max(0.0, used - reclaim)))
-    else:
-        lim1 = number(f"{cgroup_v1_dir}/memory.limit_in_bytes")
-        use1 = number(f"{cgroup_v1_dir}/memory.usage_in_bytes")
-        if lim1 is not None and use1 is not None and lim1 < 1e18:
-            rec1 = (
-                number(f"{cgroup_v1_dir}/memory.stat", "total_inactive_file")
-                or number(f"{cgroup_v1_dir}/memory.stat", "inactive_file")
-                or 0.0
-            )
-            free.append(max(0.0, lim1 - max(0.0, use1 - rec1)))
-    return min([f for f in free if f is not None], default=math.inf)
 
+    def _ancestors(root: str, sub: str) -> list[str]:
+        parts = [p for p in sub.strip("/").split("/") if p]
+        out = []
+        while True:
+            out.append(root if not parts else f"{root}/{'/'.join(parts)}")
+            if not parts:
+                break
+            parts.pop()
+        return out
+
+    free = [number(meminfo_path, "MemAvailable", 1024.0)]
+    v2_subs, v1_subs = [""], [""]
+    try:
+        with open(proc_cgroup_path) as f:
+            for line in f:
+                bits = line.strip().split(":", 2)
+                if len(bits) != 3:
+                    continue
+                _, ctrl, path = bits
+                if ctrl == "":
+                    v2_subs.insert(0, path)
+                elif "memory" in ctrl.split(","):
+                    v1_subs.insert(0, path)
+    except OSError:
+        pass
+
+    seen_v2: set[str] = set()
+    for sub in v2_subs:
+        for d in _ancestors(cgroup_v2_dir, sub):
+            if d in seen_v2:
+                continue
+            seen_v2.add(d)
+            limit = number(f"{d}/memory.max")
+            used = number(f"{d}/memory.current")
+            if limit is not None and used is not None and math.isfinite(limit):
+                reclaim = number(f"{d}/memory.stat", "inactive_file") or 0.0
+                free.append(max(0.0, limit - max(0.0, used - reclaim)))
+
+    seen_v1: set[str] = set()
+    for sub in v1_subs:
+        for d in _ancestors(cgroup_v1_dir, sub):
+            if d in seen_v1:
+                continue
+            seen_v1.add(d)
+            lim1 = number(f"{d}/memory.limit_in_bytes")
+            use1 = number(f"{d}/memory.usage_in_bytes")
+            if lim1 is not None and use1 is not None and lim1 < 1e18:
+                rec1 = (
+                    number(f"{d}/memory.stat", "total_inactive_file")
+                    or number(f"{d}/memory.stat", "inactive_file")
+                    or 0.0
+                )
+                free.append(max(0.0, lim1 - max(0.0, use1 - rec1)))
+
+    return min([f for f in free if f is not None], default=math.inf)
 
 def _run_optimization(
     *,
@@ -964,9 +1005,12 @@ class MERIDIAN:
         from .megascale import fit_meridian_megascale
 
         N = int(X.shape[0])
+        self._fit_streamed = False
         reason = self._optimize_every_row(X)
         self.fit_route_ = {"rows": "all", "reason": reason}
         if reason is None:
+            if self._fit_streamed:
+                self.fit_route_["streamed"] = True
             return self
         if N <= self.atlas_size:
             if "need about" in reason or "memory" in reason or "crowding" in reason:
@@ -1011,24 +1055,64 @@ class MERIDIAN:
             from ._kernels_cpu import compile_ahead
             compile_ahead(free_memory())
             raw_free = free = free_memory()
-        if need > free:
-            return f"all {N:,} rows need about {need / 2**30:.1f} GB of {'GPU ' if dev.type == 'cuda' else ''}memory, {free / 2**30:.1f} GB are free"
-        if need > raw_free:
-            torch.cuda.empty_cache()
-        try:
-            self._fit_reference(X, atlas=False, all_rows=True, **options)
-            return None
-        except (torch.cuda.OutOfMemoryError, MeshCrowdingFallback, RuntimeError) as exc:
-            if isinstance(exc, MeshCrowdingFallback):
-                reason = str(exc)
-            elif isinstance(exc, torch.cuda.OutOfMemoryError) or any(
-                tok in str(exc).lower() for tok in ("cufft_alloc_failed", "out of memory", "cuda_error_out_of_memory")
-            ):
-                reason = f"out of {'GPU ' if dev.type == 'cuda' else ''}memory with all {N:,} rows ({type(exc).__name__}), {free / 2**30:.1f} GB were free"
-            else:
+        if dev.type != "cuda":
+            if need > free:
+                return f"all {N:,} rows need about {need / 2**30:.1f} GB of memory, {free / 2**30:.1f} GB are free"
+            try:
+                self._fit_reference(X, atlas=False, all_rows=True, **options)
+                return None
+            except (MeshCrowdingFallback, MemoryError, RuntimeError) as exc:
+                if isinstance(exc, MeshCrowdingFallback):
+                    return str(exc)
+                if isinstance(exc, (MemoryError, torch.cuda.OutOfMemoryError)) or "out of memory" in str(exc).lower():
+                    return f"out of main memory with all {N:,} rows ({type(exc).__name__}), {free / 2**30:.1f} GB were free"
                 raise
-        if dev.type == "cuda":
+
+        from ._stream import HostMemoryShortage, Transfer, allocation_failure, possible_reason
+        n_mac = default_n_macro(N, self.n_macro)
+        reason = f"all {N:,} rows need about {need / 2**30:.1f} GB of GPU memory, {free / 2**30:.1f} GB are free"
+        for streamed in (False, True):
+            if not streamed and need > free:
+                continue
+            if streamed or need > raw_free:
+                torch.cuda.empty_cache()
+            if streamed:
+                ok_s, s_reason = possible_reason(N, D, dev, self.grid_size, k_local=self.n_neighbors, n_macro=n_mac)
+                if not ok_s:
+                    if s_reason:
+                        reason = s_reason
+                    break
+                warnings.warn(
+                    f"GPU memory is tight for all {N:,} rows ({free / 2**30:.1f} GB free); "
+                    "streaming host-backed tables onto the GPU to keep every row.",
+                    RuntimeWarning,
+                    stacklevel=4,
+                )
+            try:
+                if streamed:
+                    Transfer.build(dev, lambda pages: self._fit_reference(
+                        X, atlas=False, all_rows=True, pages=pages, **options))
+                    self._fit_streamed = True
+                else:
+                    self._fit_reference(X, atlas=False, all_rows=True, **options)
+                    self._fit_streamed = False
+                return None
+            except (torch.cuda.OutOfMemoryError, MeshCrowdingFallback, HostMemoryShortage, OSError, RuntimeError) as exc:
+                if isinstance(exc, MeshCrowdingFallback):
+                    reason = str(exc)
+                    break
+                if isinstance(exc, HostMemoryShortage):
+                    reason = f"out of main memory while streaming all {N:,} rows ({exc})"
+                    break
+                if streamed and isinstance(exc, OSError):
+                    reason = f"out of main memory while streaming all {N:,} rows ({exc})"
+                    break
+                if allocation_failure(exc):
+                    reason = f"out of GPU memory with all {N:,} rows ({type(exc).__name__}), {free / 2**30:.1f} GB were free"
+                else:
+                    raise
             torch.cuda.empty_cache()
+        torch.cuda.empty_cache()
         return reason
 
     def _fit_empty_latent(self, n_samples: int) -> "MERIDIAN":
@@ -1063,6 +1147,7 @@ class MERIDIAN:
         all_rows: bool = False,
         start: np.ndarray | None = None,
         n_epochs: int | None = None,
+        pages=None,
     ):
         """start: with all_rows, the map to start from; X_arr then holds rows as transform() prepares them, and n_epochs is the length of the whole run."""
         from scipy import sparse
@@ -1131,66 +1216,84 @@ class MERIDIAN:
                 N, D = int(X_src.shape[0]), int(X_src.shape[1])
 
             if start is not None:
-                X_t = torch.as_tensor(X_src, device=dev, dtype=torch.float32).clone()
+                if pages is None:
+                    X_t = torch.as_tensor(X_src, device=dev, dtype=torch.float32).clone()
+                else:
+                    from ._stream import Rows
+                    X_t = Rows(pages, (N, D))
+                    step_n = max(512, (1 << 24) // max(D, 1))
+                    for a in range(0, N, step_n):
+                        b = min(a + step_n, N)
+                        X_t[a:b] = torch.as_tensor(np.ascontiguousarray(X_src[a:b]), dtype=torch.float32)
             elif is_cuda and not is_sp and not is_backed_x:
-                # Chunked on-GPU float64 centering -> 65x faster than CPU NumPy AND <=128 MB transient VRAM!
-                step_n = max(512, (1 << 24) // max(D, 1))
-                X_t = torch.empty((N, D), device=dev, dtype=torch.float32)
-                if metric == "euclidean" and x_mean_override is not None and x_scale_override is not None:
-                    x_mean = np.asarray(x_mean_override, dtype=np.float64)
-                    x_scale = float(x_scale_override)
-                    x_mean_t = torch.as_tensor(x_mean, device=dev, dtype=torch.float64)
-                    for a in range(0, N, step_n):
-                        b = min(a + step_n, N)
-                        t_blk = torch.as_tensor(np.ascontiguousarray(X_src[a:b]), device=dev)
-                        t64 = t_blk.double()
-                        if not bool(torch.isfinite(t64).all().item()):
-                            raise ValueError("Input X contains NaN or Inf values; clean or impute before calling fit().")
-                        X_t[a:b] = ((t64 - x_mean_t.unsqueeze(0)) / x_scale).float()
-                elif metric == "euclidean":
-                    col_sum = torch.zeros(D, device=dev, dtype=torch.float64)
-                    for a in range(0, N, step_n):
-                        b = min(a + step_n, N)
-                        t_blk = torch.as_tensor(np.ascontiguousarray(X_src[a:b]), device=dev)
-                        t64 = t_blk.double()
-                        if not bool(torch.isfinite(t64).all().item()):
-                            raise ValueError("Input X contains NaN or Inf values; clean or impute before calling fit().")
-                        col_sum.add_(t64.sum(dim=0))
-                    x_mean_t = col_sum / float(N)
-                    sq_sum = torch.zeros((), device=dev, dtype=torch.float64)
-                    for a in range(0, N, step_n):
-                        b = min(a + step_n, N)
-                        t_blk = torch.as_tensor(np.ascontiguousarray(X_src[a:b]), device=dev)
-                        c64 = t_blk.double() - x_mean_t.unsqueeze(0)
-                        sq_sum.add_((c64 * c64).sum())
-                        X_t[a:b] = c64.float()
-                    x_scale = math.sqrt(max(float(sq_sum.item()) / float(max(N * D, 1)), 0.0))
-                    if not math.isfinite(x_scale) or x_scale == 0.0:
-                        x_scale = 1.0
-                    if all_rows or x_scale < 1e-30 or x_scale > 1e30:                    # rounded once, as transform() rounds its queries
+                X_t = None
+                if pages is None and all_rows and metric == "euclidean" and x_mean_override is None and x_scale_override is None:
+                    from ._affine import AffineRows, pack_rows
+                    from ._screen import screen_fast
+                    if screen_fast(N, D, dev):
+                        X_t = pack_rows(X_src, dev)
+                if X_t is not None:
+                    self._x_mean, self._x_scale = X_t.shift.cpu().numpy().astype(np.float64), X_t.scale
+                else:
+                    # Chunked on-GPU float64 centering -> 65x faster than CPU NumPy AND <=128 MB transient VRAM!
+                    step_n = max(512, (1 << 24) // max(D, 1))
+                    from ._stream import Rows
+                    X_t = torch.empty((N, D), device=dev, dtype=torch.float32) if pages is None else Rows(pages, (N, D))
+                    if metric == "euclidean" and x_mean_override is not None and x_scale_override is not None:
+                        x_mean = np.asarray(x_mean_override, dtype=np.float64)
+                        x_scale = float(x_scale_override)
+                        x_mean_t = torch.as_tensor(x_mean, device=dev, dtype=torch.float64)
                         for a in range(0, N, step_n):
                             b = min(a + step_n, N)
                             t_blk = torch.as_tensor(np.ascontiguousarray(X_src[a:b]), device=dev)
-                            X_t[a:b] = ((t_blk.double() - x_mean_t.unsqueeze(0)) / x_scale).float()
+                            t64 = t_blk.double()
+                            if not bool(torch.isfinite(t64).all().item()):
+                                raise ValueError("Input X contains NaN or Inf values; clean or impute before calling fit().")
+                            X_t[a:b] = ((t64 - x_mean_t.unsqueeze(0)) / x_scale).float()
+                    elif metric == "euclidean":
+                        col_sum = torch.zeros(D, device=dev, dtype=torch.float64)
+                        for a in range(0, N, step_n):
+                            b = min(a + step_n, N)
+                            t_blk = torch.as_tensor(np.ascontiguousarray(X_src[a:b]), device=dev)
+                            t64 = t_blk.double()
+                            if not bool(torch.isfinite(t64).all().item()):
+                                raise ValueError("Input X contains NaN or Inf values; clean or impute before calling fit().")
+                            col_sum.add_(t64.sum(dim=0))
+                        x_mean_t = col_sum / float(N)
+                        sq_sum = torch.zeros((), device=dev, dtype=torch.float64)
+                        for a in range(0, N, step_n):
+                            b = min(a + step_n, N)
+                            t_blk = torch.as_tensor(np.ascontiguousarray(X_src[a:b]), device=dev)
+                            c64 = t_blk.double() - x_mean_t.unsqueeze(0)
+                            sq_sum.add_((c64 * c64).sum())
+                            X_t[a:b] = c64.float()
+                        x_scale = math.sqrt(max(float(sq_sum.item()) / float(max(N * D, 1)), 0.0))
+                        if not math.isfinite(x_scale) or x_scale == 0.0:
+                            x_scale = 1.0
+                        if all_rows or x_scale < 1e-30 or x_scale > 1e30:                    # rounded once, as transform() rounds its queries
+                            for a in range(0, N, step_n):
+                                b = min(a + step_n, N)
+                                t_blk = torch.as_tensor(np.ascontiguousarray(X_src[a:b]), device=dev)
+                                X_t[a:b] = ((t_blk.double() - x_mean_t.unsqueeze(0)) / x_scale).float()
+                        else:
+                            X_t.div_(x_scale)
+                        x_mean = x_mean_t.cpu().numpy().astype(np.float64)
                     else:
-                        X_t.div_(x_scale)
-                    x_mean = x_mean_t.cpu().numpy().astype(np.float64)
-                else:
-                    for a in range(0, N, step_n):
-                        b = min(a + step_n, N)
-                        t_blk = torch.as_tensor(np.ascontiguousarray(X_src[a:b]), device=dev)
-                        t64 = t_blk.double()
-                        if not bool(torch.isfinite(t64).all().item()):
-                            raise ValueError("Input X contains NaN or Inf values; clean or impute before calling fit().")
-                        if metric == "correlation":
-                            t64 = _center_rows(t64)
-                        norms = t64.norm(dim=1, keepdim=True)
-                        t64 = t64 / torch.where(norms > 0.0, norms, torch.ones_like(norms))
-                        X_t[a:b] = t64.float()
-                    x_mean, x_scale = None, 1.0
-                self._x_mean = x_mean
-                self._x_scale = x_scale
-                t_blk = t64 = c64 = None                                                 # the last chunk would stay on the device during the whole fit
+                        for a in range(0, N, step_n):
+                            b = min(a + step_n, N)
+                            t_blk = torch.as_tensor(np.ascontiguousarray(X_src[a:b]), device=dev)
+                            t64 = t_blk.double()
+                            if not bool(torch.isfinite(t64).all().item()):
+                                raise ValueError("Input X contains NaN or Inf values; clean or impute before calling fit().")
+                            if metric == "correlation":
+                                t64 = _center_rows(t64)
+                            norms = t64.norm(dim=1, keepdim=True)
+                            t64 = t64 / torch.where(norms > 0.0, norms, torch.ones_like(norms))
+                            X_t[a:b] = t64.float()
+                        x_mean, x_scale = None, 1.0
+                    self._x_mean = x_mean
+                    self._x_scale = x_scale
+                    t_blk = t64 = c64 = None                                                 # the last chunk would stay on the device during the whole fit
             else:
                 if metric == "euclidean" and x_mean_override is not None and x_scale_override is not None:
                     x_mean = np.asarray(x_mean_override, dtype=np.float64)
@@ -1199,7 +1302,8 @@ class MERIDIAN:
                     x_mean, x_scale = preprocess_fit_stats(X_src, metric)
                 self._x_mean = x_mean
                 self._x_scale = x_scale
-                X_t = torch.empty((N, D), device=dev, dtype=torch.float32)
+                from ._stream import Rows
+                X_t = torch.empty((N, D), device=dev, dtype=torch.float32) if pages is None else Rows(pages, (N, D))
                 step_n = max(256, (1 << 26) // max(D * 8, 1))
                 for a in range(0, N, step_n):
                     b = min(a + step_n, N)
@@ -1212,7 +1316,9 @@ class MERIDIAN:
                 from ._graph_cuda import distinct_rows
                 first, copy_of = distinct_rows(X_t)                                      # copies of a row are fitted once and share its place
                 if copy_of is not None:
-                    X_t, N = X_t[first], len(first)
+                    from ._affine import AffineRows
+                    from ._stream import Rows
+                    X_t, N = (X_t.select(first) if isinstance(X_t, (AffineRows, Rows)) else X_t[first]), len(first)
             k_eff = min(self.n_neighbors, max(1, N - 1))
             k_shell = min(4 * k_eff, max(1, N - 1))
             self._k_eff = k_eff
@@ -1226,9 +1332,14 @@ class MERIDIAN:
 
             # 1. Multi-scale k-NN graph (4k shell -> 50/50 Shannon-Gaussian + sharp fuzzy local affinities)
             need_ivf = atlas or (not is_cuda)
+            links = None
             if all_rows:
                 from ._graph_cuda import SharedNeighborGraph, probe_knn
-                row_of, knn_idx, knn_dists, row_list, found = probe_knn(X_t, k_shell, seed=self.seed)
+                if is_cuda:
+                    from ._screen import fit_graph
+                    row_of, knn_idx, knn_dists, row_list, found, links = fit_graph(X_t, k_shell, k_eff, seed=self.seed)
+                else:
+                    row_of, knn_idx, knn_dists, row_list, found = probe_knn(X_t, k_shell, seed=self.seed)
                 ivf_centroids, ivf_assign, self._n_probe_eff = found.centers.cpu(), row_list.to(torch.int32).cpu(), found.probes
                 del found
             elif not need_ivf:
@@ -1245,8 +1356,11 @@ class MERIDIAN:
                     X_t, ivf_centroids, ivf_assign, k=k_shell, n_probe=n_probe_eff, exclude_self=True
                 )
 
-            knn_idx_loc = knn_idx[:, :k_eff].contiguous()
-            knn_dists_loc = knn_dists[:, :k_eff].contiguous()
+            if pages is not None:
+                knn_idx_loc, knn_dists_loc = knn_idx.head(k_eff), knn_dists.head(k_eff)
+            else:
+                knn_idx_loc = knn_idx[:, :k_eff] if (all_rows and is_cuda) else knn_idx[:, :k_eff].contiguous()
+                knn_dists_loc = knn_dists[:, :k_eff] if (all_rows and is_cuda) else knn_dists[:, :k_eff].contiguous()
             self._ref_ht_weights = None if atlas else np.ones(N, dtype=np.float64)
             if atlas:
                 from ._atlas import fit_atlas_sinkhorn_dual, fit_atlas_sinkhorn_gamma
@@ -1261,11 +1375,11 @@ class MERIDIAN:
                     self._ood_state = fit_ood_state(knn_idx_loc, knn_dists_loc)          # now: the graph does not keep the distances
             if mass_pt_t is not None:
                 mass_pt_t = mass_pt_t * (float(N) / mass_pt_t.sum().clamp_min(1e-12))
-            if all_rows:
+            if all_rows and not is_cuda:
                 graph = SharedNeighborGraph(knn_idx, knn_dists, k_eff)
                 del knn_dists
                 graph.symmetrise()
-            else:
+            elif not all_rows:
                 edge_src, edge_dst, edge_w, sigma = calibrate_hybrid_affinities(
                     knn_idx, knn_dists, k_local=k_eff, mass_pt=mass_pt_t,
                 )
@@ -1275,6 +1389,14 @@ class MERIDIAN:
             self._w_iso = float(w_2d)
             if all_rows:
                 del knn_dists_loc
+                if is_cuda:
+                    if pages is not None:
+                        graph = SharedNeighborGraph.from_pages(knn_idx, knn_dists, k_eff, pages)
+                        pages.drop(knn_dists)
+                        del knn_dists
+                    else:
+                        graph = SharedNeighborGraph(knn_idx, knn_dists, k_eff, reuse_distances=True)
+                        del knn_dists, graph.sigma
 
             # 2. Unified density-tempered macro patches across CPU and GPU (closes backend centroid gap!)
             macro_centroids, macro_assign, _ = density_tempered_seeding(
@@ -1322,7 +1444,10 @@ class MERIDIAN:
                 if alpha_geo > 0.0:
                     straight = torch.cdist(macro_centroids.double(), macro_centroids.double()).fill_diagonal_(1.0).clamp_min(1e-30)
                     stretch = torch.nan_to_num(D_macro.double() / straight, posinf=1e6).clamp_(1.0, 1e6).fill_diagonal_(1.0)
-                links = FarLinks(X_t, row_list, k_eff, seed=self.seed, patch=macro_assign, stretch=stretch)
+                if links is None or stretch is not None:
+                    links = FarLinks(X_t, row_list, k_eff, seed=self.seed, patch=macro_assign, stretch=stretch, defer_reverse=is_cuda)
+                    if is_cuda and links.levels:
+                        links.to = links.to.cpu()
 
         self.alpha_geo_ = float(alpha_geo)
         self.geodesic_diag_ = geo_diag
@@ -1439,7 +1564,11 @@ class MERIDIAN:
             if all_rows:
                 from ._allrows import typical_group
                 from ._population import spectral_component_partition
-                between = graph.patch_weights(lm_idx[:, 0], M_macro)
+                between = graph.patch_weights(lm_idx[:, 0], M_macro, keep=is_cuda)
+                if is_cuda:
+                    del knn_idx
+                    if pages is None:
+                        graph.p = graph.p.cpu()
                 levels = spectral_component_partition(None, None, None, lm_idx, N, M_macro, k_knn=k_eff, out_dim=out_dim, patch_w=between)
                 typical = typical_group(levels, lm_idx[:, 0].long(), M_macro)
             if use_global:
@@ -1447,7 +1576,7 @@ class MERIDIAN:
                 med_d_macro_fit = med_d_macro
                 if all_rows:
                     from ._targets_cuda import PatchTargets
-                    if is_cuda:
+                    if is_cuda and pages is None:
                         self._check_target_memory(levels, lm_idx, M_macro, N, X_t)
                     pop_state = PatchTargets(
                         X_t, lm_idx, B_vals, M_macro, float(w_2d), levels,
@@ -1568,15 +1697,61 @@ class MERIDIAN:
             ramp_steps = min(50.0, max(5.0, 0.15 * max(1, n_total - n_early)))
             if all_rows:
                 from ._allrows import optimize_all_rows
-                aside = [t if t is None else t.cpu() for t in (X_t, row_of, copy_of)]    # not needed on the device until the map is done
-                del knn_idx, X_t, row_of, row_list, first, copy_of, macro_assign
-                Y = optimize_all_rows(
-                    Y, graph, links, typical=typical, between=between, lm_idx=lm_idx, B_vals=B_vals, lm_mass=lm_mass, targets=pop_state,
-                    patch_terms=(W_p, Bp_mat, inv_m_norm) if has_patch else None,
-                    gamma=float(self.gamma_macro), n_epochs=n_total, seed=int(self.seed), grid_size=self.grid_size, warm=start is not None, length=n_epochs,
-                )
-                del graph, links, pop_state
-                X_t, row_of, copy_of = (t if t is None else t.to(dev) for t in aside)
+                if is_cuda:
+                    from ._affine import AffineRows, materialize, upload_packed
+                    from ._edge_storage import compress
+                    compact = isinstance(X_t, AffineRows)
+                    if pages is not None:
+                        from ._stream import close_graph, close_links
+                        lm_idx = lm_idx.int()
+                        del row_list, first, macro_assign
+                        reference = X_t.source.host
+                        aside = None
+                        close_graph(graph, pages)
+                        close_links(links, pages)
+                        solve_fn = pages.solve(optimize_all_rows)
+                    else:
+                        ref_src_rows = (row_of if first is None else first[row_of]).to(torch.int32).cpu()
+                        saved = (X_src, ref_src_rows.numpy(), X_t.shift.cpu(), X_t.scale) if compact else X_t.cpu()
+                        aside = [saved, row_of.cpu(), None if copy_of is None else copy_of.cpu()]
+                        del saved, X_t, row_of, row_list, first, copy_of, macro_assign
+                        lm_idx = lm_idx.int()
+                        graph.p = graph.p.to(dev)
+                        graph.symmetrise()
+                        graph.p = None
+                        graph.held()
+                        compress(graph)
+                        if links.levels:
+                            links.to = links.to.to(dev)
+                            links._reverse()
+                            links.compact()
+                        solve_fn = optimize_all_rows
+                    with materialize(None if aside is None else aside[0]) as ready:
+                        Y = solve_fn(
+                            Y, graph, links, typical=typical, between=between, lm_idx=lm_idx, B_vals=B_vals, lm_mass=lm_mass, targets=pop_state,
+                            patch_terms=(W_p, Bp_mat, inv_m_norm) if has_patch else None,
+                            gamma=float(self.gamma_macro), n_epochs=n_total, seed=int(self.seed), grid_size=self.grid_size, warm=start is not None, length=n_epochs,
+                        )
+                    if pages is not None:
+                        del ready, graph, links, pop_state
+                        pages.finish(X_t.source)
+                    else:
+                        reference = ready.result() if compact else aside[0]
+                        del ready, graph, links, pop_state
+                        X_t = upload_packed(*aside[0], dev) if compact else reference.to(dev)
+                        row_of = aside[1].to(dev)
+                        copy_of = None if aside[2] is None else aside[2].to(dev)
+                        aside[0] = reference
+                else:
+                    aside = [t if t is None else t.cpu() for t in (X_t, row_of, copy_of)]
+                    del knn_idx, X_t, row_of, row_list, first, copy_of, macro_assign
+                    Y = optimize_all_rows(
+                        Y, graph, links, typical=typical, between=between, lm_idx=lm_idx, B_vals=B_vals, lm_mass=lm_mass, targets=pop_state,
+                        patch_terms=(W_p, Bp_mat, inv_m_norm) if has_patch else None,
+                        gamma=float(self.gamma_macro), n_epochs=n_total, seed=int(self.seed), grid_size=self.grid_size, warm=start is not None, length=n_epochs,
+                    )
+                    del graph, links, pop_state
+                    X_t, row_of, copy_of = (t if t is None else t.to(dev) for t in aside)
             else:
                 Y = _run_optimization(
                     Y=Y, N=N, out_dim=out_dim, dev=dev,
@@ -1619,7 +1794,7 @@ class MERIDIAN:
             self._row_ref = at.to(torch.int32).cpu()
             self._ref_ht_weights = torch.bincount(at, minlength=N).double().cpu().numpy()                 # rows of the data that it stands for
             self.embedding_ = Y[at].cpu().numpy()
-            self._X_ref, self._Y_ref = aside[0], Y.cpu()
+            self._X_ref, self._Y_ref = (reference if aside is None else aside[0]), Y.cpu()
             self._ivf_centroids, self._ivf_assign = ivf_centroids, ivf_assign
             self.__dict__["_shift_ref_cache"] = None
             self._dev_cache = None
@@ -1653,7 +1828,7 @@ class MERIDIAN:
         for _lv in levels:
             _cl = _lv["cl"]
             if _cl is None:
-                target_bytes += pad_n * int(M_macro)
+                target_bytes += pad_n * (((int(M_macro) + 3) // 4) * 4 if dev.type == "cuda" else int(M_macro))
                 continue
             _on = _cl >= 0
             if bool(_on.any()):
@@ -1662,10 +1837,17 @@ class MERIDIAN:
                 _pr = torch.where(_rc >= 0, _sz[_rc.clamp_min(0).long()], 0)
                 if pad_n > N:
                     _pr = torch.nn.functional.pad(_pr, (0, pad_n - N))
-                target_bytes += int(_pr.view(-1, 256).amax(1).long().sum().item()) * 256
-        g_peak = finest_mesh(N) if self.grid_size is None else int(self.grid_size)
-        # Note X_t is freed right after PatchTargets finishes; mesh + optimizer buffers allocate after X_t is freed
-        x_bytes = int(X_t.numel() * X_t.element_size()) if X_t is not None else 0
+                if dev.type == "cuda":
+                    words = (_pr.view(-1, 256).amax(1).long() + 3) // 4
+                    target_bytes += int(words.sum().item()) * (256 * 4)
+                else:
+                    target_bytes += int(_pr.view(-1, 256).amax(1).long().sum().item()) * 256
+        g_peak = finest_mesh(N, dev.type) if self.grid_size is None else int(self.grid_size)
+        from ._affine import AffineRows
+        if isinstance(X_t, AffineRows):
+            x_bytes = int(X_t.raw.numel() * X_t.raw.element_size())
+        else:
+            x_bytes = int(X_t.numel() * X_t.element_size()) if X_t is not None else 0
         mesh_bytes = int(1.8e9 * (g_peak / 4096) ** 2 + 0.3e9)
         opt_extra = max(target_bytes + int(0.25e9), target_bytes + mesh_bytes + 120 * N - x_bytes)
         raw_free_now = torch.cuda.mem_get_info(dev)[0]
@@ -1759,7 +1941,10 @@ class MERIDIAN:
 
     def _query_device(self, n_queries: int = 0) -> torch.device:
         """The device of transform(): the CPU if the GPU has no room for the reference, which may be every fitted row."""
-        dev = self._every_row_device() if getattr(self, "_every_row", False) else get_device(self.device_str)
+        want = get_device(self.device_str)
+        dev = self._every_row_device() if getattr(self, "_every_row", False) else want
+        if dev != want:
+            warnings.warn('The GPU needs cuda-bindings (pip install "meridian-embed[cuda]"); placing new rows on the CPU instead.', RuntimeWarning, stacklevel=4)
         if dev.type != "cuda" or not getattr(self, "_every_row", False):
             return dev
         N, D = self._X_ref.shape

@@ -1,4 +1,4 @@
-# Principal Fixed Dimensionless Constants (MERIDIAN v0.21.0)
+# Principal Fixed Dimensionless Constants (MERIDIAN v0.22.0)
 
 MERIDIAN has **zero dataset-specific tuning knobs** (every dataset runs the same default call `MERIDIAN().fit_transform(X)`). Like every practical numerical algorithm, it retains a small set of fixed dimensionless structural and numerical constants. Below is an explicit audit of the principal fixed constants in `v0.16.1` (31 swept, derived, structural, edge-case, or opt-in; 21 documented without full 0.5×/2× GPU sweeps (including `perp_init` and `eps = 1e-6`), 13 of them medium-severity).
 
@@ -219,3 +219,14 @@ The constants of the neighbour search (`_graph_cuda.py`) and of the order target
 - **Hardware / infrastructure constants (`0` mathematical output change):** CPU block-stripe scheduling (`_MIX = 7919` with coprime guard `1 if blocks % _MIX == 0 else _MIX`), fixed 64-partition reduction (`_PARTS = 64`), block-Krylov threshold (`B * n^3 >= 3e7`), and exact CUDA list-search layout-dispatch threshold (`wave` and width-scaled `page_size`).
 
 - **Additional sensitive parameters audited in v0.21.0 (`14` perturbations crossed `>= 5%` link-crossing across the sweep, all keeping `largest_piece >= 0.99`):** in addition to `_W_GLOBAL = 4.8` and `_W_PATCH = 1.5` (both retained among the **9** open non-derived statistical constants), four optimizer/move constants also crossed secondary sweep limits and are tracked honestly here: `_MOMENTUM = 0.8` (`_allrows.py`), start-scale tolerance `0.02` (`_allrows.py`), candidate places tried per move (`_moves.py`), and the share of pieces allowed to move per sweep (`_moves.py`).
+
+
+## Added in v0.22.0
+
+| File & symbol | Value | Role | Classification |
+|---|---:|---|---|
+| `_repulsion_cuda.py: _CUT` | `6.0` | Compact-support radius (in mesh spacings) of the CUDA two-grid C⁵ Cauchy split | `DERIVED / NUMERICAL` (paired with 8th-order Padé scheme; verified to `4.1e-4` vs exact double precision) |
+| `_repulsion_cuda.py: _MAX_PAIRS` | `8192` | Maximum outlier-trim scan width (`n_lim = min(N // 64, _MAX_PAIRS // 2)`) for CUDA box cost search | `INFRA / WORK_LIMIT` (bounded-work heuristic mesh choice; on extreme outlier inputs, a finer forced mesh can run faster) |
+| `_repulsion_cuda.py: _fit` emergency refinement | `32768 * N`, `2.0e10` | Direct-pair work thresholds triggering emergency mesh doubling above `G = 4096` to avoid premature landmark fallback | `KEPT_CLIFF / WORK_LIMIT` (tracks open work-limit thresholds in `KEPT_CLIFFS.md`; never alters objective) |
+| `_screen.py: screen_fast` tile budget | `1 << 17` (128 KiB) | 128-row coded int8-MMA tile budget (`128 * padded <= 128 KiB`, i.e., `D <= 1024`) routing wide in-core inputs to cuBLAS GEMM | `INFRA / HARDWARE` (Ampere/Hopper L1/SMEM tile capacity; streamed `Rows` still use screen whenever `supported()`) |
+| `ood.py: _shell_weights` taper | `1e-3`, `1e-5` | Relative outer-shell taper width (`1e-3 * d_max`) and flat-shell degeneracy guard (`1e-5 * d_max`) smoothing 1-ULP tied-shell novelty jumps | `DERIVED / NUMERICAL` (vanishes on tied outer shells and stays `1.0` on interior continuous neighbors; large discrete lattices can still shift under 1-ULP scale changes) |

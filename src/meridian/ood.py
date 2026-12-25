@@ -7,6 +7,32 @@ from .primitives import far_norm_threshold
 
 
 
+def _shell_weights(dists: torch.Tensor, valid: torch.Tensor | None = None) -> torch.Tensor:
+    """Unbiased outer-shell boundary taper: w_j = clamp((d_max - d_j) / (1e-3 * d_max), 0, 1).
+
+    Assigns exact weight 0 to arbitrary tied neighbors on the outer k-th distance shell d_max
+    (eliminating 1-ULP tie-shell novelty jumps on regular lattices and quantized data) while
+    staying strictly uniform (w_j == 1) across every interior neighbor on continuous clouds.
+    Falls back smoothly to uniform weights when all valid neighbors share the same distance.
+    """
+    if valid is None:
+        d_max = dists.max(dim=1, keepdim=True).values
+        d_min = dists.min(dim=1, keepdim=True).values
+        span = (1e-3 * d_max).clamp_min(1e-12)
+        w = ((d_max - dists) / span).clamp_(0.0, 1.0)
+        flat = (d_max - d_min) <= (1e-5 * d_max.clamp_min(1e-12))
+        w = torch.where(flat, torch.ones_like(w), w)
+        return w / w.sum(dim=1, keepdim=True).clamp_min(1e-12)
+    vf = valid.to(dists.dtype)
+    d_max = torch.where(valid, dists, torch.full_like(dists, -1.0)).max(dim=1, keepdim=True).values.clamp_min(0.0)
+    d_min = torch.where(valid, dists, torch.full_like(dists, float("inf"))).min(dim=1, keepdim=True).values
+    span = (1e-3 * d_max).clamp_min(1e-12)
+    w = ((d_max - dists) / span).clamp_(0.0, 1.0) * vf
+    flat = (d_max - d_min) <= (1e-5 * d_max.clamp_min(1e-12))
+    w = torch.where(flat, vf, w)
+    return w / w.sum(dim=1, keepdim=True).clamp_min(1e-12)
+
+
 def _robust_scale(v: torch.Tensor) -> tuple[float, float]:
     med = float(torch.median(v).item())
     mad = max(float((1.4826 * torch.median(torch.abs(v - med))).item()), 1e-6)
@@ -33,10 +59,13 @@ def fit_ood_state(
     the plain distance instead weights each by how widely it happens to vary in the reference.
     """
     with torch.no_grad():
+        w_sh = _shell_weights(ref_knn_dists, valid)
         if valid is None:
             d_ref = ref_knn_dists.mean(dim=1).clamp_min(1e-12)
             step = max(1, (1 << 25) // max(ref_knn_idx.shape[1], 1))
-            scale = torch.cat([d_ref[part.long()].mean(dim=1) for part in ref_knn_idx.split(step)])
+            scale = torch.cat(
+                [(d_ref[part.long()] * wp).sum(dim=1) for part, wp in zip(ref_knn_idx.split(step), w_sh.split(step))]
+            ).clamp_min(1e-12)
             d_near = ref_knn_dists.min(dim=1).values
         else:
             vf = valid.to(ref_knn_dists.dtype)
@@ -45,7 +74,7 @@ def fit_ood_state(
             raw_mean = (ref_knn_dists * vf).sum(dim=1) / cnt.clamp_min(1.0)
             fallback = float(torch.median(raw_mean[has]).item()) if has.any() else 1.0
             d_ref = torch.where(has, raw_mean, torch.full_like(raw_mean, fallback)).clamp_min(1e-12)
-            raw_scale = (d_ref[ref_knn_idx] * vf).sum(dim=1) / cnt.clamp_min(1.0)
+            raw_scale = (d_ref[ref_knn_idx] * w_sh).sum(dim=1)
             scale = torch.where(has, raw_scale, d_ref).clamp_min(1e-12)
             d_masked = torch.where(valid, ref_knn_dists, torch.full_like(ref_knn_dists, float("inf")))
             d_near_raw = d_masked.min(dim=1).values
@@ -82,7 +111,7 @@ def score_ood(
                 raw_dq = raw_dq.clone()
                 raw_dq[bad_ids] = q_dists[bad_ids].double().mean(dim=1).clamp_max(f_max).to(q_dists.dtype)
             d_q = raw_dq.clamp_min(1e-12)
-            scale = ood_dev_state["d_ref"][q_idx].mean(dim=1)
+            scale = (ood_dev_state["d_ref"][q_idx] * _shell_weights(q_dists)).sum(dim=1).clamp_min(1e-12)
             k_pow: int | torch.Tensor = q_idx.shape[1]
         else:
             vf = valid.to(q_dists.dtype)
@@ -98,7 +127,7 @@ def score_ood(
                 raw_dq = raw_dq.clone()
                 raw_dq[bad_ids] = (qd64.sum(dim=1) / vb.double().sum(dim=1).clamp_min(1.0)).clamp_max(f_max).to(q_dists.dtype)
             d_q = torch.where(has, raw_dq, torch.full_like(raw_dq, med_ref)).clamp_min(1e-12)
-            raw_sc = (ood_dev_state["d_ref"][q_idx] * vf).sum(dim=1) / cnt.clamp_min(1.0)
+            raw_sc = (ood_dev_state["d_ref"][q_idx] * _shell_weights(q_dists, valid)).sum(dim=1)
             scale = torch.where(has, raw_sc, torch.full_like(raw_sc, med_ref)).clamp_min(1e-12)
             k_pow = cnt.clamp_min(1.0)
         st_s, st_i = ood_dev_state["st_s"], ood_dev_state["st_i"]

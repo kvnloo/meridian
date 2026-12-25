@@ -87,11 +87,12 @@ def test_v0200_query_device_uses_streamed_chunk_bytes():
 
 
 def test_v0210_query_device_cpu_fallback_without_driver():
-    """Without cuda-bindings (_get_driver() is None), _query_device falls back cleanly to CPU."""
+    """Without cuda-bindings (_get_driver() is None), _query_device warns and falls back cleanly to CPU."""
     m = _fake_every_row_model(N=10_000, D=16)
     with mock.patch("meridian.meridian.get_device", return_value=torch.device("cuda:0")), \
          mock.patch("meridian._opt_cuda._get_driver", return_value=None):
-        assert m._query_device(n_queries=100).type == "cpu"
+        with pytest.warns(RuntimeWarning, match="cuda-bindings"):
+            assert m._query_device(n_queries=100).type == "cpu"
 
 
 @pytest.mark.parametrize("mode", ["matmul", "global"])

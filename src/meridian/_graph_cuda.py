@@ -347,6 +347,23 @@ class ListSearch:
 
 
 @torch.no_grad()
+def _fit_centers(X, seed: int) -> torch.Tensor:
+    """Same Lloyd fit for the dense and range-screened joins."""
+    N, dev = len(X), X.device
+    L = min(max(4, round(min(math.sqrt(N), N / _MIN_LIST))), 32000)
+    gen = torch.Generator(device=dev).manual_seed(int(seed) + 17)
+    C = X[torch.randperm(N, generator=gen, device=dev)[:L]].clone()
+    sample = X[torch.randint(0, N, (min(N, 128 * L),), generator=gen, device=dev)]
+    for _ in range(6):
+        lab = _nearest_center(sample, C)
+        n = torch.bincount(lab, minlength=L).to(X.dtype)
+        S = torch.zeros_like(C).index_add_(0, lab, sample)
+        C = torch.where((n > 0)[:, None], S / n.clamp_min(1.0)[:, None], X[torch.randint(0, N, (L,), generator=gen, device=dev)])
+    del sample
+    return C
+
+
+@torch.no_grad()
 def probe_knn(X: torch.Tensor, k: int, *, seed: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, ListSearch]:
     """The k nearest neighbours of every row; re-orders X in place by inverted list.
 
@@ -358,18 +375,9 @@ def probe_knn(X: torch.Tensor, k: int, *, seed: int) -> tuple[torch.Tensor, torc
     dist (N, k) float32 are ascending and refer to the new order, lists[r] is the inverted list of r, and
     search finds the neighbours of new rows in as many lists.
     """
-    N = len(X)
-    dev = X.device
-    L = min(max(4, round(min(math.sqrt(N), N / _MIN_LIST))), 32000)
-    gen = torch.Generator(device=dev).manual_seed(int(seed) + 17)
-    C = X[torch.randperm(N, generator=gen, device=dev)[:L]].clone()
-    sample = X[torch.randint(0, N, (min(N, 128 * L),), generator=gen, device=dev)]
-    for _ in range(6):                                                                  # Lloyd steps; an empty list restarts at a random row
-        lab = _nearest_center(sample, C)
-        n = torch.bincount(lab, minlength=L).to(X.dtype)
-        S = torch.zeros_like(C).index_add_(0, lab, sample)
-        C = torch.where((n > 0)[:, None], S / n.clamp_min(1.0)[:, None], X[torch.randint(0, N, (L,), generator=gen, device=dev)])
-    del sample
+    N, dev = len(X), X.device
+    C = _fit_centers(X, seed)
+    L = len(C)
     lab = _nearest_center(X, C)
     order = lab.argsort(stable=True)
     X.copy_(X[order])
@@ -420,13 +428,19 @@ class SharedNeighborGraph:
     """
 
     @torch.no_grad()
-    def __init__(self, idx: torch.Tensor, dist: torch.Tensor, k_local: int, step: int = 1 << 16):
+    def __init__(self, idx: torch.Tensor, dist: torch.Tensor, k_local: int, step: int = 1 << 16, *, reuse_distances: bool = False):
         N, k = idx.shape
         dev = idx.device
         if k > MAX_SHELL:
             raise ValueError(f"At most {MAX_SHELL} neighbours per row are supported, got {k}")
         self.N, self.k, self.idx = N, k, idx
+        self._out = self._in = (None, None)
+        self._held = None
         kl = min(int(k_local), k)
+        if dev.type == "cuda":
+            from ._calibrate_cuda import affinities
+            self.p, self.sigma = affinities(idx, dist, kl, step, reuse_distances)
+            return
         threads = max(64, 64 * math.ceil(k / 64))
         prof = torch.empty((N, k), device=dev, dtype=torch.int16)
         for a in range(0, N, step):
@@ -447,6 +461,20 @@ class SharedNeighborGraph:
             p[:, :kl].add_(sharp / sharp.sum(1, keepdim=True).clamp_min(1e-12), alpha=1.0 / 3.0)
             P[a:a + n] = _encode(p)
         self.p = P
+
+    @classmethod
+    @torch.no_grad()
+    def from_pages(cls, idx, dist, k_local, pool):
+        from ._calibrate_cuda import stream_affinities
+        graph = cls.__new__(cls)
+        graph.N, graph.k = idx.shape
+        if not 1 <= k_local <= graph.k <= MAX_SHELL:
+            raise ValueError("Invalid CUDA neighbour count")
+        graph.idx = idx
+        graph._out = graph._in = (None, None)
+        graph._held = None
+        graph.p = stream_affinities(idx, dist, k_local, pool)
+        return graph
 
     @torch.no_grad()
     def symmetrise(self) -> "SharedNeighborGraph":
@@ -484,13 +512,14 @@ class SharedNeighborGraph:
         return ptr, rev, rev_w
 
     @torch.no_grad()
-    def patch_weights(self, patch: torch.Tensor, n_patch: int, step: int = 1 << 17) -> torch.Tensor:
-        """Symmetric (n_patch, n_patch) sums of the affinities between patches. Releases the one-sided affinities."""
+    def patch_weights(self, patch: torch.Tensor, n_patch: int, step: int = 1 << 17, *, keep: bool = False) -> torch.Tensor:
+        """Symmetric (n_patch, n_patch) sums of the affinities between patches."""
         W = torch.zeros(n_patch * n_patch, device=patch.device, dtype=torch.float64)
         for a in range(0, self.N, step):
             u = patch[a:a + step, None].expand(-1, self.k)
             W.index_add_(0, (u * n_patch + patch[self.idx[a:a + step].long()]).reshape(-1), _decode(self.p[a:a + step]).reshape(-1).double())
-        self.p = None
+        if not keep:
+            self.p = None
         W = W.view(n_patch, n_patch)
         return (W + W.T) / (2.0 * self.N)
 
@@ -501,20 +530,30 @@ class SharedNeighborGraph:
         for a in range(0, self.N, step):
             ptr = self.ptr[a:a + step + 1]
             cum = torch.zeros(int(ptr[-1] - ptr[0]) + 1, device=ptr.device, dtype=torch.float64)
-            cum[1:] = _decode(self.rev_w[ptr[0]:ptr[-1]]).pow_(power).cumsum(0, dtype=torch.float64)
+            lo, hi = int(ptr[0]), int(ptr[-1])
+            cum[1:] = _decode(self.rev_w[lo:hi]).pow_(power).cumsum(0, dtype=torch.float64)
             out.append(_decode(self.w[a:a + step]).pow_(power).sum(1, dtype=torch.float64) + cum[ptr[1:] - ptr[0]] - cum[ptr[:-1] - ptr[0]])
         return torch.cat(out)
 
     def row_mass(self) -> torch.Tensor:
         """p_i = sum_j p_ij; sums to 1."""
+        if self.idx.device.type == "cuda":
+            from ._edge_storage import row_mass
+            return row_mass(self)
         return (self._sum(1) / self.N).float()
 
     def held(self, step: int = 1 << 17) -> float:
         """Rows that the affinities hold: sum_j (p_ij / max_j p_ij)^2 at the median row. A kernel of the map with their shape holds as many."""
+        if self._held is not None:
+            return self._held
         top = torch.cat([_decode(self.w[a:a + step]).amax(1) for a in range(0, self.N, step)])
-        return max(float((self._sum(2) / top.double().square().clamp_min(1e-30)).median()), 1.0)
+        self._held = max(float((self._sum(2) / top.double().square().clamp_min(1e-30)).median()), 1.0)
+        return self._held
 
     def attract(self, Y: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
         """Gradient 4 sum_j p_ij (y_i - y_j) q_ij into out."""
+        if Y.device.type == "cuda":
+            from ._edge_storage import attract
+            return attract(self, Y, out)
         self._run(b"attract", (Y, self.idx, self.w, self.ptr, self.rev, self.rev_w, out), (self.N, self.k, 4.0 / self.N), (self.N + 255) // 256, 256)
         return out

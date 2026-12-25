@@ -24,10 +24,12 @@ def _groups(n, d=12, k=8, seed=0):
 
 
 # Which of its arguments a kernel writes to. The order in which rows enter a cell or a list, and equal distances, may differ.
+# Kernels sharing identical CPU/CUDA signatures; redesigned CUDA operators (two-grid C5 repulsion,
+# 4-byte packed targets, compressed edges, warp-reduced projections, and ticket-screened search) are
+# verified directly against fp64 mathematical references in tests/test_full_row_operators.py.
 WRITES = {
-    b"attract": (6,), b"attract_far": (7, 8), b"spread": (4,), b"gather": (4, 5), b"gather_value": (4,), b"near_pairs": (4, 5, 6, 8, 9), b"potential_at": (6,), b"far_on_all": (2, 3, 4, 6, 7),
-    b"all_on_far": (3, 4, 5, 7, 8), b"finish": (1, 2, 3, 6, 9), b"balance": (5,), b"step": (0, 1, 2), b"flatten": (0,), b"link_change": (16,), b"own_part": (4,), b"patch_pull": (12, 13), b"component_sums": (2,),
-    b"regress": (2,), b"patch_change": (14,), b"bary_mom_smem": (3,), b"bary_mom_fin": (2, 3), b"bary_reduce_smem": (3,), b"bary_spread_nd": (3,), b"patch_stats_2d": (3,), b"patch_grad_2d": (5,),
+    b"far_on_all": (2, 3, 4, 6, 7), b"all_on_far": (3, 4, 5, 7, 8), b"balance": (5,), b"step": (0, 1, 2), b"flatten": (0,),
+    b"component_sums": (2,), b"regress": (2,), b"patch_stats_2d": (3,), b"patch_grad_2d": (5,),
     b"shared_neighbours": (2,), b"symmetrise": (2, 3),
 }
 
@@ -61,8 +63,8 @@ def test_every_kernel_agrees_with_its_twin(grid, monkeypatch):
     X = _groups(4000)
     X[:3] *= 300.0                                                                        # far rows
     MERIDIAN(device="cuda", seed=0, grid_size=grid).fit(X)
-    assert {b"near_pairs", b"finish", b"balance", b"step", b"patch_pull", b"regress", b"link_change", b"own_part", b"attract_far", b"potential_at"} <= set(seen)
-    assert grid is None or {b"spread", b"gather", b"gather_value"} <= set(seen)
+    assert {b"balance", b"step", b"patch_pull", b"regress", b"link_change", b"attract_far", b"trials"} <= set(seen)
+    assert grid is None or {b"spread", b"compact", b"gather_value"} <= set(seen)
     print(sorted((round(v, 9), k) for k, v in worst.items())[-8:])
     assert max(worst.values()) < 1e-3, sorted((v, k) for k, v in worst.items())[-5:]
 

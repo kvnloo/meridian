@@ -1201,11 +1201,14 @@ def _refit_every_row(model, X_new, n_update_epochs: int | None) -> bool:
     X = np.concatenate([model._X_ref[model._row_ref.long()].numpy(), np.asarray(x_new, dtype=np.float32)])
     Y = np.concatenate([model.embedding_, model.transform(X_new)])
     before = dict(model.__dict__)
+    model._fit_streamed = False
     reason = model._optimize_every_row(X, start=Y, n_epochs=n_update_epochs)
     if reason is not None:
         model.__dict__.clear()
         model.__dict__.update(before)
     model.fit_route_ = {"rows": "landmarks" if reason else "all", "reason": reason}
+    if reason is None and getattr(model, "_fit_streamed", False):
+        model.fit_route_["streamed"] = True
     return reason is None
 
 

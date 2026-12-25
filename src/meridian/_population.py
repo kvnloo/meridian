@@ -34,6 +34,23 @@ def _normalize_b_rows(B_vals: torch.Tensor) -> torch.Tensor:
     return torch.where(rs > 0.0, b / torch.where(rs > 0.0, rs, torch.ones_like(rs)), torch.zeros_like(b))
 
 
+def _moment_basis(X_t, lm_idx, B_vals, L):
+    """Normalized incidence weights and the first active point of each patch."""
+    N, dev = len(X_t), X_t.device
+    B_n = _normalize_b_rows(B_vals)
+    W = B_n * (1.0 / float(N))
+    idx_l = lm_idx.long()
+    flat = idx_l.reshape(-1)
+    q = torch.zeros((L,), device=dev, dtype=torch.float64)
+    q.index_add_(0, flat, W.reshape(-1))
+    valid = torch.where(W > 0.0, torch.arange(N, device=dev, dtype=torch.long).unsqueeze(1), N)
+    piv = torch.full((L,), N, device=dev, dtype=torch.long)
+    piv.scatter_reduce_(0, flat, valid.reshape(-1), "amin")
+    piv = torch.where(piv < N, piv, torch.zeros_like(piv))
+    z0 = X_t.index_select(0, piv).double()
+    return idx_l, W, q, z0
+
+
 @torch.no_grad()
 def compute_patch_moments_x(
     X_t: torch.Tensor,
@@ -51,17 +68,7 @@ def compute_patch_moments_x(
             torch.zeros((L,), device=dev, dtype=torch.float64),
             torch.zeros((L,), device=dev, dtype=torch.float64),
         )
-    B_n = _normalize_b_rows(B_vals)
-    W = B_n * (1.0 / float(N))
-    idx_l = lm_idx.long()
-    flat = idx_l.reshape(-1)
-    q = torch.zeros((L,), device=dev, dtype=torch.float64)
-    q.index_add_(0, flat, W.reshape(-1))
-    valid = torch.where(W > 0.0, torch.arange(N, device=dev, dtype=torch.long).unsqueeze(1), N)
-    piv = torch.full((L,), N, device=dev, dtype=torch.long)
-    piv.scatter_reduce_(0, flat, valid.reshape(-1), "amin")
-    piv = torch.where(piv < N, piv, torch.zeros_like(piv))
-    z0 = X_t.index_select(0, piv).double()
+    idx_l, W, q, z0 = _moment_basis(X_t, lm_idx, B_vals, L)
     d_sum = torch.zeros((L, D), device=dev, dtype=torch.float64)
     K = int(idx_l.shape[1])
     for a in range(0, N, chunk):

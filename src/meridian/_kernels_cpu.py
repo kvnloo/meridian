@@ -13,6 +13,7 @@ import sys
 import threading
 
 import numpy as np
+import numba as _numba
 from numba import config, get_num_threads, njit, prange, types
 import torch
 
@@ -20,6 +21,18 @@ from . import _cpu
 
 F = np.float32
 _FAST = {"nnan", "nsz", "arcp", "contract", "afn", "reassoc"}          # infinity keeps its meaning
+_NB_VER = tuple(int(p) for p in _numba.__version__.split(".")[:2] if p.isdigit())
+if _NB_VER < (0, 61):
+    # Numba < 0.61 omits registering parallel-runtime symbols (e.g. allocate_sched)
+    # when every parallel kernel is loaded warm from disk cache in a fresh process.
+    @njit(parallel=True, cache=False, nogil=True)
+    def _init_parallel_runtime():
+        acc = 0
+        for i in prange(1):
+            acc += i
+        return acc
+    _init_parallel_runtime()
+
 _ON = dict(cache=True, parallel=True, fastmath=_FAST, error_model="numpy")
 _PARTS = 64            # parts of a sum over rows
 _MIX = 7919            # a prime: block (j * _MIX) % n is the j-th to be done, so that every thread gets a mixture of light and heavy blocks
@@ -611,6 +624,24 @@ def potential_at(Q: f2, S: f2, charge: f1, end: i1, box: f1, phi: f2, out: f1, n
 
 
 @njit(**_ON)
+def add_fringe(Q: f2, F_xy: f2, F_c: f1, out: f1, n: n, nf: n):
+    has_c = len(F_c) > 0
+    for i in prange(n):
+        if not np.isfinite(out[i]):
+            continue
+        x, y, s = Q[i, 0], Q[i, 1], F(0.0)
+        if has_c:
+            for j in range(nf):
+                dx, dy = x - F_xy[j, 0], y - F_xy[j, 1]
+                s += F_c[j] / (F(1.0) + dx * dx + dy * dy)
+        else:
+            for j in range(nf):
+                dx, dy = x - F_xy[j, 0], y - F_xy[j, 1]
+                s += F(1.0) / (F(1.0) + dx * dx + dy * dy)
+        out[i] += s
+
+
+@njit(**_ON)
 def far_on_all(Y: f2, far: i1, grad: f2, pot: f1, held: f1, charge: f1, grad_c: f2, pot_c: f1, N: n, n_far: n):
     for i in prange(N):
         fx, fy, ph, q2, gx, gy, pc = F(0.0), F(0.0), F(0.0), F(0.0), F(0.0), F(0.0), F(0.0)
@@ -838,7 +869,26 @@ def own_part(A: f2, B: f2, first: i1, last: i1, out: f1, n: n, s2: x):
             for q in range(len(Aq)):
                 ux, uy, vx, vy = ax - Aq[q, 0], ay - Aq[q, 1], bx - Aq[q, 0], by - Aq[q, 1]
                 s += s2 / (s2 + ux * ux + uy * uy) - s2 / (s2 + vx * vx + vy * vy)
-            out[r] = s - F(1.0)                                                           # without the row's part at its own old place
+            out[r] = s - F(1.0)
+
+
+@njit(**_ON)
+def own_part_charged(A: f2, B: f2, first: i1, last: i1, charge: f1, out: f1, out_c: f1, n: n, s2: x):
+    blocks = (n + 63) // 64
+    for j in prange(blocks):
+        block = j * (1 if blocks % _MIX == 0 else _MIX) % blocks
+        for r in range(64 * block, min(64 * block + 64, n)):
+            ax, ay, bx, by, s, sc = A[r, 0], A[r, 1], B[r, 0], B[r, 1], F(0.0), F(0.0)
+            lo, hi = first[r], last[r]
+            Aq = A[lo:hi]
+            Cq = charge[lo:hi]
+            for q in range(len(Aq)):
+                ux, uy, vx, vy = ax - Aq[q, 0], ay - Aq[q, 1], bx - Aq[q, 0], by - Aq[q, 1]
+                diff = s2 / (s2 + ux * ux + uy * uy) - s2 / (s2 + vx * vx + vy * vy)
+                s += diff
+                sc += Cq[q] * diff
+            out[r] = s - F(1.0)
+            out_c[r] = sc - charge[r]
 
 
 # ---------------------------------------------------------------------------
