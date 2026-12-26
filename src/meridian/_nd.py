@@ -1,6 +1,7 @@
 """Native 3D particle-mesh and general d>3 manifold embedding kernels for MERIDIAN."""
 from __future__ import annotations
 
+import numpy as np
 import torch
 
 
@@ -28,8 +29,13 @@ def burer_monteiro_init_nd(
         else:
             w = torch.full((M0,), 1.0 / M0, device=dev, dtype=torch.float32)
 
-        row_mean = D2 @ w
-        total_mean = (w * row_mean).sum()
+        if dev.type == "cpu":
+            from ._cpu import det_sum, mm_bt
+            row_mean = mm_bt(D2, w.unsqueeze(0)).squeeze(1)
+            total_mean = det_sum(w * row_mean)
+        else:
+            row_mean = D2 @ w
+            total_mean = (w * row_mean).sum()
         G = -0.5 * (D2 - row_mean.unsqueeze(1) - row_mean.unsqueeze(0) + total_mean)
         G = 0.5 * (G + G.T)
         w_safe = torch.clamp(w, min=0.1 / M0)
@@ -39,14 +45,18 @@ def burer_monteiro_init_nd(
         G_w = G * (sqrt_w.unsqueeze(1) * sqrt_w.unsqueeze(0))
         G_w = 0.5 * (G_w + G_w.T)
 
-        frob = torch.norm(G_w)
+        frob = det_sum(G_w.square()).sqrt() if dev.type == "cpu" else torch.norm(G_w)
         if float(frob.item()) < 1e-12:
             gen = torch.Generator(device="cpu").manual_seed(seed)
             return torch.randn((M0, d), generator=gen, dtype=torch.float32).to(dev) * target_radius
         G_norm = G_w / frob
 
         if init == "pca":
-            evals, evecs = torch.linalg.eigh(G_norm)
+            if dev.type == "cpu":
+                from ._cpu import det_eigh
+                evals, evecs = det_eigh(G_norm)
+            else:
+                evals, evecs = torch.linalg.eigh(G_norm)
             k_take = min(d, M0)
             top_val = torch.clamp(evals[-k_take:], min=1e-9).flip(0)
             top_vec = evecs[:, -k_take:].flip(1)
@@ -86,13 +96,32 @@ def burer_monteiro_init_nd(
             Z = Z - (w_safe.unsqueeze(1) * Z).sum(dim=0, keepdim=True)
 
         z_norm = (Z * Z).sum(dim=1)
-        zd = torch.sqrt(torch.clamp(z_norm.unsqueeze(1) + z_norm.unsqueeze(0) - 2.0 * (Z @ Z.T), min=0.0))
+        if dev.type == "cpu":
+            from ._cpu import mm_bt
+            zd_dots = mm_bt(Z, Z)
+        else:
+            zd_dots = Z @ Z.T
+        zd = torch.sqrt(torch.clamp(z_norm.unsqueeze(1) + z_norm.unsqueeze(0) - 2.0 * zd_dots, min=0.0))
         med = torch.median(zd[zd > 1e-9]) if (zd > 1e-9).any() else torch.tensor(1.0, device=dev)
         Z = Z * (target_radius / torch.clamp(med, min=1e-6))
     return Z
 
 
 # ---------------------------------------------------------------------------
+def _rfftn_det(x: torch.Tensor) -> torch.Tensor:
+    if x.is_cuda:
+        return torch.fft.rfftn(x)
+    from scipy.fft import rfftn
+    return torch.from_numpy(np.ascontiguousarray(rfftn(x.numpy(), workers=1)))
+
+
+def _irfftn_det(x: torch.Tensor, s: tuple[int, ...]) -> torch.Tensor:
+    if x.is_cuda:
+        return torch.fft.irfftn(x, s=s)
+    from scipy.fft import irfftn
+    return torch.from_numpy(np.ascontiguousarray(irfftn(x.numpy(), s=s, workers=1)))
+
+
 # 2. Native 3D FFT Particle-Mesh Repulsion (Trilinear CIC + 3D rfftn/irfftn)
 # ---------------------------------------------------------------------------
 
@@ -233,7 +262,7 @@ def _fft_cauchy_repulsion_3d_impl(
                 q_ii = e0 + e1 / (1.0 + h2_fb) + e2 / (1.0 + 2.0 * h2_fb) + e3 / (1.0 + 3.0 * h2_fb)
                 m2_buf = (m_in.double().square() * q_ii).sum()
                 del grid_flat
-            rho_fft = torch.fft.rfftn(rho_pad)
+            rho_fft = _rfftn_det(rho_pad)
             del rho_pad
             okey3 = (G, str(dev))
             oc = _OFFS_CACHE_3D.get(okey3)
@@ -253,9 +282,9 @@ def _fft_cauchy_repulsion_3d_impl(
                 K = 1.0 / (1.0 + r2)
                 dK = (torch.sqrt(K) * torch.pow(h * h + r2, -1.5)) if core else (K * K)
                 del r2
-                K_fft_re = torch.fft.rfftn(K).real
+                K_fft_re = _rfftn_det(K).real
                 del K
-                Fx_k = torch.fft.rfftn(dx * dK)
+                Fx_k = _rfftn_det(dx * dK)
                 del dK
                 h2_s = h * h
                 s_cic3 = torch.ones_like(h2_s)
@@ -271,13 +300,18 @@ def _fft_cauchy_repulsion_3d_impl(
             else:
                 K_fft_re, Fx_k, s_cic3 = cached3
             pw = (rho_fft.real.square() + rho_fft.imag.square()) * K_fft_re
-            z_raw = (2.0 * pw.sum() - pw[:, :, 0].sum() - pw[:, :, G].sum()) / float(G2 * G2 * G2)
+            if dev.type == "cpu":
+                pw_np = pw.numpy()
+                z_raw_f = (2.0 * float(np.sum(pw_np, dtype=np.float64)) - float(np.sum(pw_np[:, :, 0], dtype=np.float64)) - float(np.sum(pw_np[:, :, G], dtype=np.float64))) / float(G2 * G2 * G2)
+                z_raw = torch.tensor(z_raw_f, dtype=torch.float64)
+            else:
+                z_raw = (2.0 * pw.sum() - pw[:, :, 0].sum() - pw[:, :, G].sum()) / float(G2 * G2 * G2)
             z_t = (z_raw.double() - m2_buf.reshape(()).double()).to(torch.float32).clamp_min(1e-12)
             del pw
-            Fx_grid = torch.fft.irfftn(rho_fft * Fx_k, s=(G2, G2, G2))[:G, :G, :G].contiguous()
-            Fy_grid = torch.fft.irfftn(rho_fft * Fx_k.transpose(0, 1), s=(G2, G2, G2))[:G, :G, :G].contiguous()
+            Fx_grid = _irfftn_det(rho_fft * Fx_k, s=(G2, G2, G2))[:G, :G, :G].contiguous()
+            Fy_grid = _irfftn_det(rho_fft * Fx_k.transpose(0, 1), s=(G2, G2, G2))[:G, :G, :G].contiguous()
             Fz_k = Fx_k[:G + 1].index_select(2, oc[1]).permute(2, 1, 0)
-            Fz_grid = torch.fft.irfftn(rho_fft * Fz_k, s=(G2, G2, G2))[:G, :G, :G].contiguous()
+            Fz_grid = _irfftn_det(rho_fft * Fz_k, s=(G2, G2, G2))[:G, :G, :G].contiguous()
             del Fz_k, rho_fft
             scale_t = (-4.0 * beta_rep) / z_t
             if not isinstance(scale_t, torch.Tensor):
@@ -336,7 +370,7 @@ def _fft_cauchy_repulsion_3d_impl(
         rho_pad[:G, :G, :G] = grid_flat.view(G, G, G)
         del grid_flat
 
-        rho_fft = torch.fft.rfftn(rho_pad)
+        rho_fft = _rfftn_det(rho_pad)
         del rho_pad
         okey3 = (G, str(dev))
         oc = _OFFS_CACHE_3D.get(okey3)
@@ -354,11 +388,11 @@ def _fft_cauchy_repulsion_3d_impl(
         dK = (torch.sqrt(K) * torch.pow(h * h + r2, -1.5)) if core else (K * K)
         del r2
 
-        Phi_grid = torch.fft.irfftn(rho_fft * torch.fft.rfftn(K), s=(G2, G2, G2))[:G, :G, :G].contiguous()
+        Phi_grid = _irfftn_det(rho_fft * _rfftn_det(K), s=(G2, G2, G2))[:G, :G, :G].contiguous()
         del K
-        Fx_grid = torch.fft.irfftn(rho_fft * torch.fft.rfftn(dx * dK), s=(G2, G2, G2))[:G, :G, :G].contiguous()
-        Fy_grid = torch.fft.irfftn(rho_fft * torch.fft.rfftn(dy * dK), s=(G2, G2, G2))[:G, :G, :G].contiguous()
-        Fz_grid = torch.fft.irfftn(rho_fft * torch.fft.rfftn(dz * dK), s=(G2, G2, G2))[:G, :G, :G].contiguous()
+        Fx_grid = _irfftn_det(rho_fft * _rfftn_det(dx * dK), s=(G2, G2, G2))[:G, :G, :G].contiguous()
+        Fy_grid = _irfftn_det(rho_fft * _rfftn_det(dy * dK), s=(G2, G2, G2))[:G, :G, :G].contiguous()
+        Fz_grid = _irfftn_det(rho_fft * _rfftn_det(dz * dK), s=(G2, G2, G2))[:G, :G, :G].contiguous()
         del dK, rho_fft
 
         phi_i = _trilinear_gather(Phi_grid.reshape(-1), idx, wts)

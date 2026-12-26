@@ -25,9 +25,15 @@ def _assign_to_centroids(X_t: torch.Tensor, centroids: torch.Tensor) -> torch.Te
     out = torch.empty(len(X_t), device=dev, dtype=torch.long)
     bs = 65536 if dev.type == "cuda" else 8192
     with torch.no_grad():
+        _mm = None
+        if X_t.device.type == "cpu":
+            from ._cpu import mm_bt as _mm
         for i in range(0, len(X_t), bs):
             xb = X_t[i:i + bs]
-            d2 = (xb * xb).sum(1, keepdim=True) + c_norm.unsqueeze(0) - 2.0 * (xb @ centroids.T)
+            if _mm is None:
+                d2 = (xb * xb).sum(1, keepdim=True) + c_norm.unsqueeze(0) - 2.0 * (xb @ centroids.T)
+            else:
+                d2 = (xb * xb).sum(1, keepdim=True) + c_norm.unsqueeze(0) - 2.0 * _mm(xb, centroids)
             out[i:i + bs] = d2.argmin(dim=1)
     return out
 
@@ -50,7 +56,11 @@ def _refresh_atlas_auxiliary(model, dev: torch.device) -> None:
             Z_num[:, c].scatter_add_(0, idx_flat, Y_ref[:, c:c + 1].expand(-1, k_soft).reshape(-1) * w_flat)
         Z_final = Z_num / torch.clamp(lm_mass.unsqueeze(1), min=1e-8)
         zn = (Z_final * Z_final).sum(dim=1)
-        zd = torch.sqrt(torch.clamp(zn.unsqueeze(1) + zn.unsqueeze(0) - 2.0 * (Z_final @ Z_final.T), min=0.0))
+        if Z_final.is_cuda:
+            zd = torch.sqrt(torch.clamp(zn.unsqueeze(1) + zn.unsqueeze(0) - 2.0 * (Z_final @ Z_final.T), min=0.0))
+        else:
+            from ._cpu import mm_bt
+            zd = torch.sqrt(torch.clamp(zn.unsqueeze(1) + zn.unsqueeze(0) - 2.0 * mm_bt(Z_final, Z_final), min=0.0))
         if (zd > 1e-6).any():
             model._R0 = float(torch.median(zd[zd > 1e-6]).item())
         model._Z_ref = Z_final.detach().cpu()
@@ -851,7 +861,12 @@ def _warm_relax_reference(
     else:
         with torch.no_grad():
             cn = (macro_centroids * macro_centroids).sum(dim=1)
-            D_macro = torch.sqrt(torch.clamp(cn.unsqueeze(1) + cn.unsqueeze(0) - 2.0 * (macro_centroids @ macro_centroids.T), min=0.0))
+            if is_cuda:
+                dots_m = macro_centroids @ macro_centroids.T
+            else:
+                from ._cpu import mm_bt
+                dots_m = mm_bt(macro_centroids, macro_centroids)
+            D_macro = torch.sqrt(torch.clamp(cn.unsqueeze(1) + cn.unsqueeze(0) - 2.0 * dots_m, min=0.0))
             D_macro.fill_diagonal_(0.0)
         alpha_geo = 0.0
         geo_diag = {"alpha_geo": 0.0, "components": []}
@@ -873,10 +888,13 @@ def _warm_relax_reference(
         # Zero-constant exact 1-D Cauchy KL equilibrium scale s* = argmin_{s<=1} KL(P || Q(s*Y)):
         # converts an oversized map of every row (std ~ sqrt(N_old)) handed into a capped atlas update
         # to the M-atom Cauchy stationary radius, leaving direct-start and landmark fits untouched.
+        _dsum = (lambda t: t.sum()) if dev.type == "cuda" else __import__("meridian._cpu", fromlist=["det_sum"]).det_sum
+        _dmean = (lambda t: t.mean()) if dev.type == "cuda" else __import__("meridian._cpu", fromlist=["det_mean"]).det_mean
+        _dstd = (lambda t: t.std()) if dev.type == "cuda" else __import__("meridian._cpu", fromlist=["det_std"]).det_std
         if atlas and from_every_row and N >= 8 and edge_src.numel() > 0:
             d2_e = (Y[edge_src] - Y[edge_dst]).square().sum(dim=1).double()
             w_e = edge_w.double()
-            w_e_sum = w_e.sum().clamp_min(1e-30)
+            w_e_sum = _dsum(w_e).clamp_min(1e-30)
             gen_s = torch.Generator(device="cpu").manual_seed(int(model.seed) + 31)
             n_rp = min(32768, N * 8)
             ri = torch.randint(0, N, (n_rp,), generator=gen_s).to(dev)
@@ -887,11 +905,11 @@ def _warm_relax_reference(
             def _kl_dlog(ls2: float) -> float:
                 s2 = math.exp(ls2)
                 sd_e = s2 * d2_e
-                att_g = float(((w_e * (sd_e / (1.0 + sd_e))).sum() / w_e_sum).item())
+                att_g = float((_dsum(w_e * (sd_e / (1.0 + sd_e))) / w_e_sum).item())
                 sd_r = s2 * d2_r
                 q_r = 1.0 / (1.0 + sd_r)
-                num_r = float((w_r * sd_r * q_r * q_r).sum().item())
-                den_r = float((w_r * q_r).sum().clamp_min(1e-30).item())
+                num_r = float(_dsum(w_r * sd_r * q_r * q_r).item())
+                den_r = float(_dsum(w_r * q_r).clamp_min(1e-30).item())
                 return att_g - (num_r / den_r)
             # Shrink-only stationary scale: only rescale when dKL/d(log s^2)|_{s=1} > 0
             # (oversized all-rows warm start wider than the M-atom Cauchy equilibrium radius;
@@ -912,7 +930,7 @@ def _warm_relax_reference(
                         else:
                             lo_ls = mid_ls
                     Y = Y * float(math.exp(0.25 * (lo_ls + hi_ls)))
-        if float(torch.sqrt((Y * Y).sum(dim=1).mean()).item()) < 1e-6:
+        if float(torch.sqrt(_dmean((Y * Y).sum(dim=1))).item()) < 1e-6:
             gen_cpu = torch.Generator(device="cpu").manual_seed(model.seed + 17)
             Y = torch.randn((N, out_dim), generator=gen_cpu, dtype=torch.float32).to(dev)
 
@@ -947,14 +965,14 @@ def _warm_relax_reference(
                 ranks = torch.empty_like(flat)
                 hd_w = (1.0 - w_2d) * (1.0 - alpha_pair) if alpha_pt is not None else high_dim
                 if mass_pt_t is not None:
-                    wf_row = mass_pt_t / mass_pt_t.sum().clamp_min(1e-12)
+                    wf_row = mass_pt_t / _dsum(mass_pt_t).clamp_min(1e-12)
                     wf_flat = wf_row.unsqueeze(1).expand(N, L).reshape(-1)
                     ws = wf_flat[order].double()
-                    ranks[order] = ((torch.cumsum(ws, dim=0) - 0.5 * ws) / ws.sum().clamp_min(1e-12)).to(flat.dtype)
+                    ranks[order] = ((torch.cumsum(ws, dim=0) - 0.5 * ws) / _dsum(ws).clamp_min(1e-12)).to(flat.dtype)
                     w2 = (wf_row / float(L)).unsqueeze(1)
                     def _wz(mat: torch.Tensor) -> torch.Tensor:
-                        mu_m = (w2 * mat).sum()
-                        sd_m = torch.sqrt((w2 * (mat - mu_m).square()).sum() + 1e-12)
+                        mu_m = _dsum(w2 * mat)
+                        sd_m = torch.sqrt(_dsum(w2 * (mat - mu_m).square()) + 1e-12)
                         return (mat - mu_m) / sd_m
                     B_rk = _wz(ranks.view(N, L))
                     B_raw = _wz(torch.sqrt(T_mat + 1e-6))
@@ -963,15 +981,16 @@ def _warm_relax_reference(
                     ranks[order] = torch.linspace(0.0, 1.0, flat.numel(), device=dev, dtype=torch.float32)
                     B_rk = ranks.view(N, L)
                     B_raw = torch.sqrt(T_mat + 1e-6)
-                    B_rk = (B_rk - B_rk.mean()) / B_rk.std().clamp_min(1e-6)
-                    B_raw = (B_raw - B_raw.mean()) / B_raw.std().clamp_min(1e-6)
+                    B_rk = (B_rk - _dmean(B_rk)) / _dstd(B_rk).clamp_min(1e-6)
+                    B_raw = (B_raw - _dmean(B_raw)) / _dstd(B_raw).clamp_min(1e-6)
                     B_tgt = (1.0 - hd_w) * B_raw + hd_w * B_rk
-                    B_tgt = ((B_tgt - B_tgt.mean()) / B_tgt.std().clamp_min(1e-6)).contiguous()
+                    B_tgt = ((B_tgt - _dmean(B_tgt)) / _dstd(B_tgt).clamp_min(1e-6)).contiguous()
 
 
-            m_w = lm_mass / lm_mass.sum().clamp_min(1e-12)
+            _ps = (lambda t: t.sum()) if dev.type == "cuda" else __import__("meridian._cpu", fromlist=["det_sum"]).det_sum
+            m_w = lm_mass / _ps(lm_mass).clamp_min(1e-12)
             W_p = (m_w.unsqueeze(1) * m_w.unsqueeze(0)) * (1.0 - torch.eye(M_macro, device=dev, dtype=torch.float32)) * finite_macro.to(torch.float32)
-            w_p_sum = W_p.sum()
+            w_p_sum = _ps(W_p)
             has_patch = bool((w_p_sum > 1e-12).item()) and M_macro >= 4
             if has_patch:
                 W_p = W_p / w_p_sum
@@ -980,11 +999,11 @@ def _warm_relax_reference(
                 D_p_safe = torch.where(finite_macro, D_patch_target, torch.zeros_like(D_patch_target))
                 Bp_lin = torch.sqrt(D_p_safe + 1e-6)
                 Bp_log = torch.log1p(torch.sqrt(D_p_safe / max(med_d_macro_fit, 1e-6) + 1e-6))
-                mu_l = (W_p * Bp_lin).sum(); sig_l = torch.sqrt((W_p * (Bp_lin - mu_l).square()).sum() + 1e-12)
-                mu_g = (W_p * Bp_log).sum(); sig_g = torch.sqrt((W_p * (Bp_log - mu_g).square()).sum() + 1e-12)
+                mu_l = _ps(W_p * Bp_lin); sig_l = torch.sqrt(_ps(W_p * (Bp_lin - mu_l).square()) + 1e-12)
+                mu_g = _ps(W_p * Bp_log); sig_g = torch.sqrt(_ps(W_p * (Bp_log - mu_g).square()) + 1e-12)
                 Bp_comb = (1.0 - high_dim) * ((Bp_lin - mu_l) / sig_l) + high_dim * ((Bp_log - mu_g) / sig_g)
-                mu_bp = (W_p * Bp_comb).sum()
-                sig_bp = torch.sqrt((W_p * (Bp_comb - mu_bp).square()).sum() + 1e-12)
+                mu_bp = _ps(W_p * Bp_comb)
+                sig_bp = torch.sqrt(_ps(W_p * (Bp_comb - mu_bp).square()) + 1e-12)
                 Bp_mat = (Bp_comb - mu_bp) / sig_bp
                 inv_m_norm = (1.0 / lm_mass.clamp_min(1.0)).unsqueeze(1)
                 if comp > 0.0:
@@ -1018,7 +1037,11 @@ def _warm_relax_reference(
         B_vals_zf = (B_vals * mass_pt_t.unsqueeze(1)) if mass_pt_t is not None else B_vals
         Z_final = _compute_barycenters(Y, lm_idx, B_vals_zf, lm_mass)
         zn = (Z_final * Z_final).sum(dim=1)
-        zd = torch.sqrt(torch.clamp(zn.unsqueeze(1) + zn.unsqueeze(0) - 2.0 * (Z_final @ Z_final.T), min=0.0))
+        if Z_final.is_cuda:
+            zd = torch.sqrt(torch.clamp(zn.unsqueeze(1) + zn.unsqueeze(0) - 2.0 * (Z_final @ Z_final.T), min=0.0))
+        else:
+            from ._cpu import mm_bt
+            zd = torch.sqrt(torch.clamp(zn.unsqueeze(1) + zn.unsqueeze(0) - 2.0 * mm_bt(Z_final, Z_final), min=0.0))
         R0_final = float(torch.median(zd[zd > 1e-6]).item()) if (zd > 1e-6).any() else R0
 
     model._list_links = None

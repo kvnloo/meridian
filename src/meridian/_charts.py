@@ -104,7 +104,11 @@ def _graph(x, k, w_iso=0.0, *, out_dim: int | None = None, return_w_iso: bool = 
     """Exact k-NN within each chart; weights blend sharp fuzzy (high-D) to softmax (isometric)."""
     x = x - x.mean(1, keepdim=True)
     norms = x.square().sum(-1)
-    dots = torch.bmm(x, x.transpose(1, 2))
+    if x.is_cuda:
+        dots = torch.bmm(x, x.transpose(1, 2))
+    else:
+        from ._cpu import mm_bt
+        dots = torch.stack([mm_bt(x[g], x[g]) for g in range(x.shape[0])], dim=0)
     d2, idx = squared_topk(dots, norms, norms, k, diagonal=True)
     d2 = d2.clamp_min_(0)
     d = d2.sqrt()
@@ -148,7 +152,11 @@ def _squared_distance(u, v):
 
 
 def _field(weights, q, sources):
-    return q * weights.sum(2, keepdim=True) - torch.bmm(weights, sources)
+    if weights.is_cuda:
+        return q * weights.sum(2, keepdim=True) - torch.bmm(weights, sources)
+    from ._cpu import mm_bt
+    proj = torch.stack([mm_bt(weights[g], sources[g].T.contiguous()) for g in range(weights.shape[0])], dim=0)
+    return q * weights.sum(2, keepdim=True) - proj
 
 
 def _optimize(y, idx, weights, steps, w_iso=0.0):
@@ -344,7 +352,12 @@ def _refine_group(x, y, shift, scale, k, steps, size, rotations, device, metric=
     v = y.to(device)
     v = _solve(u.view(-1, size, u.shape[1]), v.view(-1, size, out_dim), k, steps, w_iso=w_iso).reshape(-1, out_dim)
     for rotation in rotations:
-        order = _morton(v @ rotation).argsort(stable=True)
+        if v.is_cuda:
+            v_rot = v @ rotation
+        else:
+            from ._cpu import mm_bt
+            v_rot = mm_bt(v, rotation.T.contiguous())
+        order = _morton(v_rot).argsort(stable=True)
         updated = _solve(u[order].view(-1, size, u.shape[1]), v[order].view(-1, size, out_dim), k, steps, w_iso=w_iso)
         v[order] = updated.view(-1, out_dim)
     return v.cpu()
@@ -390,7 +403,12 @@ def refine_on_device(
     full = (n // size) * size
     out = v.clone()
     for rot in (None, rotations[0], rotations[1], rotations[2]):
-        keys = _morton(out if rot is None else (out @ rot))
+        if rot is None or out.is_cuda:
+            v_rot = out if rot is None else (out @ rot)
+        else:
+            from ._cpu import mm_bt
+            v_rot = mm_bt(out, rot.T.contiguous())
+        keys = _morton(v_rot)
         order = keys.argsort(stable=True)
         for start in range(0, full, limit):
             ids = order[start:min(start + limit, full)]

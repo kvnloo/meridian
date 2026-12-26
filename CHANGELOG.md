@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.22.1 — 2026-12-25
+
+### Fixed
+- **Exact CPU thread-count determinism across 2-D and 3-D (T = 1, 4, and 8):** Added thread-count-independent Numba matrix multiply (`det_mm_f32`/`det_mm_f64`), pure-Numba float64 linear algebra (`det_eigh_f64`, `det_eigvalsh_batch_f64`, `det_solve_f64`, with empty `0×0` support in `det_pinv_sym` and `LinAlgError` on singular solves), IEEE-754 exact `.sqrt().sqrt()` replacing `.pow(0.25)` (eliminating AVX-512 SLEEF tail drift), deterministic CPU scalar reductions (`det_sum`/`det_mean`/`det_std` eliminating ATen `>= 32,768` OpenMP drift across `meridian.py`, `_population.py`, `_incremental.py`, `_allrows.py`, `primitives.py`, and `ood.py`), deterministic CPU matmuls in `_charts.py` and `_incremental.py`, sequential Numba reductions, deterministic `workers=1` `scipy.fft` in `Mesh`/`Mesh3D`, and `compile_ahead()` cache parity at `T = 1` when RAM has two-process headroom. Across 15/15 tested 2-D and 3-D sets (`coil20_pca50`, `pbmc3k`, `pbmc10k`, `disc_20d_5k`, `gauss_50d_5k`, `swiss_3p5_5k`, `gauss_50d_20k`, 20k `transform()` & `distortion_kl`, `gauss_30d_100k`, 3-D `2k`/`3k`×2/`5k`, and 3-D joint `partial_fit`) plus 585k Human Lung (T=4 vs T=8), max difference drops from 0.86–2644.6 in 0.22.0 to **0.0**.
+- **Defensive 3-D Numba parallel-runtime guard:** `_cpu.py` adds `_init_parallel_runtime_cpu()` matching `_kernels_cpu.py` as a defensive guard on `numba==0.60.0` (verified 9/9 across default, omp, and workqueue; 3-D warm-cache also passed on 0.22.0 and `numba==0.61.0` passes 3/3).
+- **CUDA unchanged:** Every CUDA execution path remains identical to 0.22.0 (0-byte peak VRAM delta on 2-D flat, Swiss roll, and 20k L4 runs; all 663 L4 GPU tests pass).
+
+### Trade-offs & Notes
+- **8-core CPU runtime & isolated RSS:** On 585k Human Lung (CPU8), T=4 vs T=8 diff drops 2644.6 → **0.0**, host RSS drops 5779 → **5702 MiB** (-77 MiB), Trust@3k rises 0.9697 → **0.9711**, and wall time is 119.2 → 125.5 s (1.053×). On isolated 3-seed small CPU8 datasets, COIL-20 speeds up (1.113 → **1.086 s**) while Digits (1.137 → 1.210 s) and Swiss Roll 4k (1.273 → 1.584 s) stay within 0.07–0.31 s (isolated RSS within +0.1–4.6 MiB).
+- **Documentation cleanups:** Updated README Open-21 table to true 5-repeat means (Recall@15 0.6127, 158.8 → 152.0 s, 2335.8 → 2115.5 MiB), tightened the 14.27M H200 quality-only baseline footnote, and removed internal filename references from `docs/design-constants.md`.
+
 ## 0.22.0 — 2026-12-25
 
 ## MERIDIAN v0.22.0 — Full-Row CUDA Operators, Zero-Fallback GPU Streaming & Live CPU Crash Fix

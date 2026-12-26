@@ -151,9 +151,15 @@ def _squared_distances(X: torch.Tensor, C: torch.Tensor):
     C64 = C.double()
     c2 = C64.square().sum(1)
     step = max(1, (1 << 25) // len(C))
+    _addmm = None
+    if X.device.type == "cpu":
+        from ._cpu import addmm_bt as _addmm
     for a in range(0, len(X), step):
         x = X[a:a + step].double()
-        yield a, torch.addmm(c2, x, C64.T, alpha=-2.0).add_(x.square().sum(1, keepdim=True)).float()
+        if _addmm is None:
+            yield a, torch.addmm(c2, x, C64.T, alpha=-2.0).add_(x.square().sum(1, keepdim=True)).float()
+        else:
+            yield a, _addmm(c2, x, C64, alpha=-2.0).add_(x.square().sum(1, keepdim=True)).float()
 
 
 def _nearest_center(X: torch.Tensor, C: torch.Tensor) -> torch.Tensor:
@@ -199,9 +205,12 @@ def merge_rows(x: torch.Tensor, query: torch.Tensor, cand: torch.Tensor, first: 
         part = cand[b:b + _TILE]
         c2 = part.square().sum(1)
         step = max(1, (1 << (25 if x.is_cuda else 21)) // len(part))                    # on the CPU the products stay in the cache
+        _mm = None
+        if x.device.type == "cpu":
+            from ._cpu import mm_bt as _mm
         for a in range(0, len(x), step):
             q = query[a:a + step]
-            if not _launch_ex(_SEARCH, b"merge_nearest", (x[a:a + step] @ part.T, q, x2[a:a + step], c2, D, I), (len(q), len(part), k, first + b), len(q), 256):
+            if not _launch_ex(_SEARCH, b"merge_nearest", ((x[a:a + step] @ part.T) if _mm is None else _mm(x[a:a + step], part), q, x2[a:a + step], c2, D, I), (len(q), len(part), k, first + b), len(q), 256):
                 raise RuntimeError("CUDA kernel launch failed")
 
 
@@ -455,7 +464,7 @@ class SharedNeighborGraph:
             self._run(b"shared_neighbours", (idx, prof, S), (a, n, k), n, threads)
             self.sigma[a:a + n] = calibrate_local_affinities(d[:, :kl])[1]
             top = d.amax(1, keepdim=True)
-            d = torch.where(top > 0, d / torch.where(top > 0, top, torch.ones_like(top)), torch.zeros_like(d)) / S[:n].clamp_min(1e-6).pow(0.25)
+            d = torch.where(top > 0, d / torch.where(top > 0, top, torch.ones_like(top)), torch.zeros_like(d)) / S[:n].clamp_min(1e-6).sqrt().sqrt()
             sharp = calibrate_local_affinities(d[:, :kl])[2]
             p = _bisect_gaussian_shell(d, float(3 * kl)).mul_(2.0 / 3.0)
             p[:, :kl].add_(sharp / sharp.sum(1, keepdim=True).clamp_min(1e-12), alpha=1.0 / 3.0)

@@ -153,9 +153,10 @@ def density_tempered_seeding(
                 for _ in range(n_lloyd):
                     c_norm = (centroids * centroids).sum(dim=1)
                     a_all = torch.empty(Ns, device=dev, dtype=torch.long)
+                    from ._cpu import addmm_bt
                     for i in range(0, Ns, 4096):
                         xb = X_sub[i:i + 4096]
-                        d2 = torch.addmm(c_norm, xb, centroids.T, alpha=-2)
+                        d2 = addmm_bt(c_norm, xb, centroids, alpha=-2.0)
                         a_all[i:i + 4096] = d2.argmin(dim=1)
                     sums_cpu = torch.zeros((M0, D), dtype=torch.float64)
                     counts_cpu = torch.zeros(M0, dtype=torch.float64)
@@ -173,7 +174,8 @@ def density_tempered_seeding(
         for i in range(0, N, bs):
             xb = X[i:i + bs]
             if dev.type == "cpu":
-                md2, a = torch.addmm(c_norm, xb, centroids.T, alpha=-2).min(dim=1)
+                from ._cpu import addmm_bt
+                md2, a = addmm_bt(c_norm, xb, centroids, alpha=-2.0).min(dim=1)
                 md2.add_(xb.square().sum(dim=1))
             else:
                 d2 = (xb * xb).sum(1, keepdim=True) + c_norm.unsqueeze(0) - 2.0 * (xb @ centroids.T)
@@ -202,9 +204,15 @@ def build_soft_barycenter_weights(
     bs = 65536 if dev.type == "cuda" else 8192
 
     with torch.no_grad():
+        _mm_bt = None
+        if dev.type == "cpu":
+            from ._cpu import mm_bt as _mm_bt
         for i in range(0, N, bs):
             xb = X[i:i + bs]
-            d2 = torch.clamp((xb * xb).sum(1, keepdim=True) + c_norm.unsqueeze(0) - 2.0 * (xb @ centroids.T), min=0.0)
+            if _mm_bt is None:
+                d2 = torch.clamp((xb * xb).sum(1, keepdim=True) + c_norm.unsqueeze(0) - 2.0 * (xb @ centroids.T), min=0.0)
+            else:
+                d2 = torch.clamp((xb * xb).sum(1, keepdim=True) + c_norm.unsqueeze(0) - 2.0 * _mm_bt(xb, centroids), min=0.0)
             vals, idx = torch.topk(d2, k=k_eff, dim=1, largest=False, sorted=True)
             d = torch.sqrt(vals)
             d0 = d[:, 0:1]
@@ -280,8 +288,11 @@ def ivf_knn(
                 far_mask = ~(qnb <= far_sq)
                 if bool(far_mask.any().item()):
                     near_ids = torch.nonzero(~far_mask, as_tuple=False).squeeze(1)
+                    _addmm = _mm = None
+                    if dev.type == "cpu":
+                        from ._cpu import addmm_bt as _addmm, mm_bt as _mm
                     if near_ids.numel() > 0:
-                        d2_n = torch.addmm(x_norm, qb[near_ids], X.T, alpha=-2.0).add_(qnb[near_ids, None]).clamp_min_(0.0)
+                        d2_n = (torch.addmm(x_norm, qb[near_ids], X.T, alpha=-2.0) if _addmm is None else _addmm(x_norm, qb[near_ids], X, alpha=-2.0)).add_(qnb[near_ids, None]).clamp_min_(0.0)
                         vals_n, idx_n = torch.topk(d2_n, k=k_eff, dim=1, largest=False)
                         knn_idx[i + near_ids] = idx_n
                         knn_dists[i + near_ids] = torch.sqrt(vals_n.clamp_min_(0.0))
@@ -293,7 +304,7 @@ def ivf_knn(
                     q_len = torch.linalg.vector_norm(qf.double(), dim=1).clamp_min(1.0)
                     inv_s = (1.0 / q_len).to(X.dtype)
                     qf_s = (qf.double() / q_len[:, None]).to(X.dtype)
-                    scores = torch.mm(qf_s, X.T)
+                    scores = torch.mm(qf_s, X.T) if _mm is None else _mm(qf_s, X)
                     scores.mul_(-2.0)
                     scores.addcmul_(inv_s[:, None], x_norm.unsqueeze(0))
                     _, idx_f = torch.topk(scores, k=k_eff, dim=1, largest=False)
@@ -305,7 +316,11 @@ def ivf_knn(
                         diff = qf[a:b].double().unsqueeze(1) - X[idx_f[a:b]].double()
                         knn_dists[i + far_ids[a:b]] = torch.linalg.vector_norm(diff, dim=-1).clamp_max(f_max).to(knn_dists.dtype)
                     continue
-            d2 = torch.addmm(x_norm, qb, X.T, alpha=-2.0).add_(qnb[:, None]).clamp_min_(0.0)
+            if dev.type == "cpu":
+                from ._cpu import addmm_bt
+                d2 = addmm_bt(x_norm, qb, X, alpha=-2.0).add_(qnb[:, None]).clamp_min_(0.0)
+            else:
+                d2 = torch.addmm(x_norm, qb, X.T, alpha=-2.0).add_(qnb[:, None]).clamp_min_(0.0)
             if exclude_self and not query_mode:
                 rows = torch.arange(j - i, device=dev)
                 d2[rows, rows + i] = float("inf")
@@ -575,7 +590,7 @@ def calibrate_hybrid_affinities(
             dm_row = d_clean.max(dim=1, keepdim=True).values
             dm_safe = torch.where(dm_row > 0.0, dm_row, torch.ones_like(dm_row))
             d_norm = torch.where(dm_row > 0.0, d_clean / dm_safe, torch.zeros_like(d_clean))
-            d_eff = d_norm / S_ij.clamp_min(1e-6).pow(0.25)
+            d_eff = d_norm / S_ij.clamp_min(1e-6).sqrt().sqrt()
             del S_ij, d_clean, dm_row, dm_safe, d_norm
             if valid is not None:
                 d_eff = torch.where(valid, d_eff, torch.zeros_like(d_eff))
@@ -637,7 +652,11 @@ def calibrate_hybrid_affinities(
         edge_w = torch.cat([w_u, w_u], dim=0)
         if mass_pt is not None and edge_src.numel() > 0:
             edge_w = edge_w * torch.minimum(mass_pt[edge_src], mass_pt[edge_dst])
-        edge_w = edge_w / edge_w.sum().clamp_min(1e-12)
+        if edge_w.is_cuda:
+            edge_w = edge_w / edge_w.sum().clamp_min(1e-12)
+        else:
+            from ._cpu import det_sum
+            edge_w = edge_w / det_sum(edge_w).clamp_min(1e-12)
     return edge_src, edge_dst, edge_w, sigma_loc
 
 
@@ -663,8 +682,13 @@ def burer_monteiro_init(
         else:
             w = torch.full((M0,), 1.0 / M0, device=dev, dtype=torch.float32)
 
-        row_mean = D2 @ w
-        total_mean = (w * row_mean).sum()
+        if dev.type == "cpu":
+            from ._cpu import det_sum, mm_bt
+            row_mean = mm_bt(D2, w.unsqueeze(0)).squeeze(1)
+            total_mean = det_sum(w * row_mean)
+        else:
+            row_mean = D2 @ w
+            total_mean = (w * row_mean).sum()
         G = -0.5 * (D2 - row_mean.unsqueeze(1) - row_mean.unsqueeze(0) + total_mean)
         G = 0.5 * (G + G.T)
         w_safe = torch.clamp(w, min=0.1 / M0)
@@ -674,14 +698,18 @@ def burer_monteiro_init(
         G_w = G * (sqrt_w.unsqueeze(1) * sqrt_w.unsqueeze(0))
         G_w = 0.5 * (G_w + G_w.T)
 
-        frob = torch.norm(G_w)
+        frob = det_sum(G_w.square()).sqrt() if dev.type == "cpu" else torch.norm(G_w)
         if float(frob.item()) < 1e-12:
             gen = torch.Generator(device="cpu").manual_seed(seed)
             return torch.randn((M0, 2), generator=gen, dtype=torch.float32).to(dev) * target_radius
         G_norm = G_w / frob
 
         if init == "pca":
-            evals, evecs = torch.linalg.eigh(G_norm)
+            if dev.type == "cpu":
+                from ._cpu import det_eigh
+                evals, evecs = det_eigh(G_norm)
+            else:
+                evals, evecs = torch.linalg.eigh(G_norm)
             top2_val = torch.clamp(evals[-2:], min=1e-9).flip(0)
             top2_vec = evecs[:, -2:].flip(1)
             for c in range(2):
@@ -716,7 +744,12 @@ def burer_monteiro_init(
             Z = Z - (w_safe.unsqueeze(1) * Z).sum(dim=0, keepdim=True)
 
         z_norm = (Z * Z).sum(dim=1)
-        zd = torch.sqrt(torch.clamp(z_norm.unsqueeze(1) + z_norm.unsqueeze(0) - 2.0 * (Z @ Z.T), min=0.0))
+        if dev.type == "cpu":
+            from ._cpu import mm_bt
+            z_dots = mm_bt(Z, Z)
+        else:
+            z_dots = Z @ Z.T
+        zd = torch.sqrt(torch.clamp(z_norm.unsqueeze(1) + z_norm.unsqueeze(0) - 2.0 * z_dots, min=0.0))
         med = torch.median(zd[zd > 1e-9]) if (zd > 1e-9).any() else torch.tensor(1.0, device=dev)
         Z = Z * (target_radius / torch.clamp(med, min=1e-6))
     return Z

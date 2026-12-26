@@ -113,14 +113,18 @@ def _classical_mds2(G: np.ndarray, m: np.ndarray, dev: torch.device | None = Non
         top_v = vals[-2:].flip(0).clamp_min(0.0)
         top_u = vecs[:, -2:].flip(1)
         return ((top_u / sw.unsqueeze(1).clamp_min(1e-12)) * torch.sqrt(top_v).unsqueeze(0)).cpu().numpy()
-    D2 = G * G
-    row = D2 @ w
-    B = -0.5 * (D2 - row[:, None] - row[None, :] + float(w @ row))
-    sw = np.sqrt(w)
-    vals, vecs = np.linalg.eigh((sw[:, None] * B) * sw[None, :])
-    top = np.argsort(vals)[::-1][:2]
-    lam = np.maximum(vals[top], 0.0)
-    return (vecs[:, top] / np.maximum(sw[:, None], 1e-12)) * np.sqrt(lam)[None, :]
+    from ._cpu import det_eigh, mm_bt
+    G_t = torch.as_tensor(G, dtype=torch.float64)
+    w_t = torch.as_tensor(w, dtype=torch.float64)
+    D2 = G_t * G_t
+    row = mm_bt(D2, w_t.unsqueeze(0)).squeeze(1)
+    from ._cpu import det_sum
+    B = -0.5 * (D2 - row.unsqueeze(1) - row.unsqueeze(0) + det_sum(w_t * row))
+    sw = torch.sqrt(w_t)
+    vals, vecs = det_eigh((sw.unsqueeze(1) * B) * sw.unsqueeze(0))
+    top_v = vals[-2:].flip(0).clamp_min(0.0)
+    top_u = vecs[:, -2:].flip(1)
+    return ((top_u / sw.unsqueeze(1).clamp_min(1e-12)) * torch.sqrt(top_v).unsqueeze(0)).numpy()
 
 
 def _smacof(G: np.ndarray, W: np.ndarray, Z0: np.ndarray, steps: int = 80, dev: torch.device | None = None) -> np.ndarray:
@@ -147,24 +151,29 @@ def _smacof(G: np.ndarray, W: np.ndarray, Z0: np.ndarray, steps: int = 80, dev: 
             Z = Z_new
         return Z.cpu().numpy()
 
-    Z = Z0.astype(np.float64, copy=True)
-    deg = W.sum(1)
-    L = np.diag(deg) - W
-    L_pinv = np.linalg.pinv(L, rcond=1e-12, hermitian=True)
-    WG = W * G
-    for _ in range(steps):
-        D = _pairdist(Z)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            B_off = np.where(D > 1e-12, -WG / D, 0.0)
-        np.fill_diagonal(B_off, 0.0)
-        B = B_off + np.diag(-B_off.sum(1))
-        Z_new = L_pinv @ (B @ Z)
-        Z_new -= Z_new.mean(0, keepdims=True)
-        if np.linalg.norm(Z_new - Z) <= 1e-6 * max(np.linalg.norm(Z), 1.0):
+    from ._cpu import det_eigh, mm_bt
+    G_t = torch.as_tensor(G, dtype=torch.float64)
+    W_t = torch.as_tensor(W, dtype=torch.float64)
+    Z = torch.as_tensor(Z0, dtype=torch.float64).clone()
+    L = torch.diag(W_t.sum(1)) - W_t
+    vals, vecs = det_eigh(L)
+    tol_v = float(vals.max().item()) * 1e-12
+    inv_v = torch.where(vals > tol_v, 1.0 / vals.clamp_min(1e-30), torch.zeros_like(vals))
+    L_pinv = mm_bt(vecs * inv_v.unsqueeze(0), vecs)
+    WG = W_t * G_t
+    for st in range(steps):
+        D = torch.cdist(Z, Z, compute_mode="donot_use_mm_for_euclid_dist")
+        B_off = torch.where(D > 1e-12, -WG / D.clamp_min(1e-30), torch.zeros_like(D))
+        B_off.fill_diagonal_(0.0)
+        B_off.diagonal().copy_(-B_off.sum(1))
+        bz = mm_bt(B_off, Z.T.contiguous())
+        Z_new = mm_bt(L_pinv, bz.T.contiguous())
+        Z_new -= Z_new.mean(dim=0, keepdim=True)
+        if (st + 1) % 10 == 0 and float(torch.linalg.norm(Z_new - Z).item()) <= 1e-6 * max(float(torch.linalg.norm(Z).item()), 1.0):
             Z = Z_new
             break
         Z = Z_new
-    return Z
+    return Z.numpy()
 
 
 def _mutual_edges(nb: torch.Tensor) -> tuple[np.ndarray, np.ndarray]:
@@ -196,6 +205,9 @@ def _two_largest(A: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     trace = A.diagonal(dim1=1, dim2=2).sum(1)
     A = A / trace.clamp_min(1e-300)[:, None, None]
     if B * n**3 < 3e7:                                                                   # then all eigenvalues take less time, on the host
+        if A.device.type == "cpu":
+            from ._cpu import det_eigvalsh_batch
+            return det_eigvalsh_batch(A)[:, -2:].clamp_min(0.0), trace
         return torch.linalg.eigvalsh(A.cpu())[:, -2:].clamp_min(0.0).to(A.device), trace
 
     def unit(v):
@@ -216,7 +228,11 @@ def _two_largest(A: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if step == check or step == full:
             last, check = top, 2 * check
             H = (V.transpose(1, 2) @ AV).cpu()                                           # small: a GPU takes longer to start on them
-            top = torch.linalg.eigvalsh(0.5 * (H + H.transpose(1, 2)))[:, -2:].clamp_min(0.0)
+            if A.device.type == "cpu":
+                from ._cpu import det_eigvalsh_batch
+                top = det_eigvalsh_batch(0.5 * (H + H.transpose(1, 2)))[:, -2:].clamp_min(0.0)
+            else:
+                top = torch.linalg.eigvalsh(0.5 * (H + H.transpose(1, 2)))[:, -2:].clamp_min(0.0)
             if last is not None and float((top - last).abs().max()) < 1e-12:
                 break
     return top.to(A.device), trace

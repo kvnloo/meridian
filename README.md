@@ -1,4 +1,4 @@
-# MERIDIAN (meridian-embed 0.22.0)
+# MERIDIAN (meridian-embed 0.22.1)
 
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/meridian/blob/main/paper/MERIDIAN.pdf)
 [![PyPI](https://img.shields.io/pypi/v/meridian-embed.svg)](https://pypi.org/project/meridian-embed/)
@@ -8,7 +8,9 @@ https://github.com/user-attachments/assets/e0ce1ad6-e28f-4232-8fa7-b83f8a99a421
 
 **MERIDIAN** is a zero-tuning-knob manifold embedding library for tabular and single-cell data. It preserves local neighborhoods, unrolls curved manifolds without distorting flat clouds, and supports zero-drift out-of-sample `transform()` and streaming `partial_fit()` from small tables up to tens of millions of cells.
 
-In **0.22.0**, custom full-row CUDA operators speed up warm H100 atlases and extreme-edge runs 1.35×–3.58× and cut half-precision GPU VRAM nearly in half. Host-backed GPU streaming keeps every row past resident VRAM when host RAM has room, and the `numba==0.60.0` multi-process warm-cache CPU crash is fixed.
+In **0.22.1**, CPU `fit()`, `transform()`, `transform_with_diagnostics()`, and `partial_fit()` are bit-identical across thread counts (T = 1, 4, and 8; max diff 0.0 across 15/15 2-D and 3-D sets up to 100k rows plus 585k Lung T=4/8, vs. 0.86–2644.6 in 0.22.0), and `_cpu.py` adds a defensive `numba==0.60.0` runtime init guard. CUDA execution is unchanged from 0.22.0.
+
+In **0.22.0**, custom full-row CUDA operators sped up warm H100 atlases and extreme-edge runs 1.35×–3.58×, cut half-precision GPU VRAM up to 47%, and added host-backed GPU streaming past resident VRAM.
 
 ![MERIDIAN 0.22.0 full-atlas GPU speedup, VRAM reduction, and 17.77M zero-fallback streaming](docs/meridian-v022-speed-vram.png)
 
@@ -34,10 +36,27 @@ In **0.22.0**, custom full-row CUDA operators speed up warm H100 atlases and ext
 
 *Full-row CUDA maps across 585k lung, 1.26M immune, 1.3M mouse brain, and 14.27M 607-species atlases.*
 
+## What Changed in 0.22.1 (Exact CPU Thread Determinism & Defensive Numba Guard)
+
+- **Exact CPU thread-count determinism (T = 1, 4, and 8):** Thread-independent Numba matmul, pure-Numba float64 linear algebra, IEEE-754 `.sqrt().sqrt()`, deterministic CPU reductions, and workers=1 CPU FFT eliminate BLAS/OpenMP drift across 2-D and 3-D `fit()`, `transform()`, diagnostics, and `partial_fit()` (0.0 max diff on 15/15 sets up to 100k rows plus 585k Lung T=4/8).
+- **Defensive 3-D Numba parallel-runtime guard:** `_cpu.py` adds `_init_parallel_runtime_cpu()` matching `_kernels_cpu.py` as a defensive guard on `numba==0.60.0` (verified 9/9 across default, omp, and workqueue; 3-D warm-cache also passed on 0.22.0 and `numba==0.61.0` passes 3/3).
+- **CUDA unchanged:** All CUDA execution paths remain identical to 0.22.0 (0-byte peak VRAM delta on 2-D flat, Swiss roll, and 20k L4 runs; paired Swiss roll pairwise Spearman 0.999995, 3-D 0.9997).
+
+| CPU Benchmark (8 vCPU, Paired 0.22.0 → 0.22.1) | Max Diff (T=1/4/8) | Recall@15 | Trust@15 / @3k | Global Sp | Wall (s) | Host RSS (MiB) |
+|---|---:|---:|---:|---:|---:|---:|
+| **COIL-20 PCA-50 (3 seeds)** | 2.60 → **0.0** | 0.8218 → **0.8219** | 0.9937 → **0.9939** | 0.8378 → 0.8373 | 1.113 → **1.086** | 4222 → 4223 |
+| **Digits (3 seeds)** | — | 0.5915 → 0.5915 | 0.9888 → 0.9888 | 0.6508 → 0.6508 | 1.137 → 1.210 | 4532 → 4532 |
+| **Swiss Roll 4k (3 seeds)** | 13.24 → **0.0** (5k) | 0.8942 → **0.8943** | 0.9997 → 0.9997 | 0.3753 → 0.3754 | 1.273 → 1.584 | 3655 → 3659 |
+| **PBMC 3k / PBMC 10k / 20k / 100k** | 1.4 / 138.8 / 340.8 / 322.8 → **0.0** | — | — | — | — | — |
+| **3-D (2k / 3k / 5k / joint partial_fit)** | 29.9 / 59.2 / 6.3 / 0.86 → **0.0** | — | — | — | — | — |
+| **585k Human Lung (30-D, 1 seed)** | 2644.6 → **0.0** (T=4/8) | 0.2814 → 0.2800 | 0.9697 → **0.9711** | 0.6809 → 0.6808 | 119.2 → 125.5 | 5779 → **5702** |
+
+*All 5 CPU null classes pass with 0 false unrolls across depth, row/column shuffle, 5-seed stability, bidirectional role-swap (0.0 drift), and structureless Gaussian/disc controls at 5k, 20k, and 40k rows.*
+
 ## Highlights in 0.22.0
 
 - **1.35×–3.58× faster warm H100 atlases & extreme edge counts:** A two-grid C⁵ compact-support Cauchy repulsion solver with 8th-order Padé differentiation, 64-bit edge packing, and a roofline-aware int8-MMA / cuBLAS neighbor screen accelerate large H100 fits while matching 0.21.0 quality.
-- **Host-backed GPU streaming past resident VRAM:** When a dataset exceeds GPU VRAM but host RAM has room, MERIDIAN streams pinned host tables onto the GPU (`fit_route_["streamed"] = True` with a `RuntimeWarning`) in both `fit()` and joint `partial_fit()`. On one 24 GB L4 with 17.77M Census cells (50-D), exact float64 Recall@15 jumps **3.16×** (0.0500 → **0.1582**) and Trust@3k rises 0.9819 → **0.9942**; when host RAM is tight, MERIDIAN falls back cleanly to landmarks.
+- **Host-backed GPU streaming past resident VRAM:** When data exceeds GPU VRAM but host RAM fits, MERIDIAN streams pinned tables onto the GPU (`fit_route_["streamed"] = True`) in `fit()` and joint `partial_fit()`. On one 24 GB L4 with 17.77M Census cells, exact float64 Recall@15 jumps **3.16×** (0.0500 → **0.1582**) and Trust@3k rises 0.9819 → **0.9942**.
 - **1.88× lower GPU VRAM on float16-exact inputs & faster wide matrices:** Lossless affine half-precision row packing cuts 14.27M × 307 GPU VRAM **33.59 → 17.86 GiB** (reserved 39.12 → 26.63 GiB), while roofline dispatch speeds up wide synthetic matrices 1.36×–1.61× (10k × 36,601: 8.85 → **6.38 s**, VRAM 9.70 → **6.83 GiB**).
 - **Live `numba==0.60.0` CPU warm-cache crash fixed:** Initializing Numba's parallel runtime before loading cached 2-D CPU kernels eliminates the `SIGABRT (LLVM ERROR: Symbol not found: allocate_sched)` crash across consecutive Python processes (9/9 passing across default, OpenMP, and workqueue layers; warm reload 3.6–4.8 s).
 - **Smoother 1-ULP out-of-sample novelty stability:** Smooth outer-shell tapering removes 1-ULP tie-shell jumps on continuous data (digits max diff 0.005981 → **0.0**) and reduces them on small tied grids (0.048445 → **0.000017**); large discrete lattices can still shift under 1-ULP rescaling.
@@ -61,7 +80,9 @@ In **0.22.0**, custom full-row CUDA operators speed up warm H100 atlases and ext
 
 *Warm lung, immune, and brain rows report Trust@15. In a separate fresh-process H100 series (seed 0 includes kernel compile), immune runs 10.08 → 6.27 s (1.61×), brain 9.69 → 5.93 s (1.63×), and lung 5.17 → 5.49 s (warm seeds 1–2: 4.04 → 3.58 s, 1.13×).*
 
-*On 14.27M f16-exact (3 seeds; 0.21.0 on H200, 0.22.0 on H100) and 17.77M Census (1 run each, float64 scorer), Recall@15 searches 3,000 sampled cells against every row, while Trust@3k and Global Spearman use that shared 3,000-cell sample. On a 16 GiB host container, 0.22.0 detects tight host memory up front and falls back cleanly to landmarks in 58.8 s.*
+*On 14.27M f16-exact, the 214.0 → 71.7 s speed and 33.59 → 17.86 GiB VRAM comparison ran paired on the same H100 (3 seeds); only the 3-seed 0.21.0 quality baseline ran on an H200 (0.22.0 on H100).*
+
+*On 14.27M and 17.77M Census (1 run, float64 scorer), Recall@15 searches 3,000 sampled cells against every row; Trust@3k and Global Spearman use that 3,000-cell sample. On a 16 GiB container, 0.22.0 falls back to landmarks in 58.8 s.*
 
 ## Unified 8-Core CPU Atlases & Long-Group Integrity: 0.21.0 vs. 0.22.0
 
@@ -72,7 +93,7 @@ In **0.22.0**, custom full-row CUDA operators speed up warm H100 atlases and ext
 | **1.26M Human Immune (50-D, 8-vCPU, cosine)** | 0.1303 → 0.1299 | 0.9651 → 0.9652 | 0.9448 → 0.9448 | all-rows | 327.5 → **316.5** |
 | **1.3M Mouse Brain (50-D, 8-vCPU, Euclidean)** | 0.2164 → 0.2155 | 0.9625 → 0.9632 | 0.9287 → 0.9283 | all-rows | 445.7 → **407.5** |
 | **1.5M 607-Species (8-vCPU, Euclidean)** | 0.3654 → 0.3660 | 0.9354 → 0.9351 | 0.6651 → 0.6633 | all-rows | 371.1 → **368.2** |
-| **10 Long Shapes × 3 Seeds (L4 / CPU)** | — | — | — | **0/30 cuts** (min 0.9901 GPU; 0.9906 CPU) | — |
+| **10 Long Shapes × 3 Seeds (L4 / CPU)** | — | — | — | **0/30 cuts** (min 0.9905 GPU; 0.9906 CPU) | — |
 
 ## Direct-Path Benchmark: 0.21.0 vs. 0.22.0 (NVIDIA H100, 5 Interleaved Repeats)
 
@@ -95,8 +116,8 @@ Five interleaved repeats on the frozen 21-dataset open harness (11 real + 10 cur
 
 | Version (5 Repeats, H100) | Recall@15 | Trust@15 | Cont@15 | Global Sp | Unroll Sp (6) | Wall (s) | Peak VRAM (MiB) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| MERIDIAN 0.21.0 | 0.6128 | 0.9812 | 0.9753 | 0.7943 | 0.9968 | 161.5 | 2342.5 |
-| **MERIDIAN 0.22.0** | **0.6129** | **0.9812** | **0.9753** | 0.7942 | **0.9969** | **142.4** | **2115.5** |
+| MERIDIAN 0.21.0 | 0.6127 | 0.9813 | 0.9753 | 0.7943 | 0.9968 | 158.8 | 2335.8 |
+| **MERIDIAN 0.22.0** | **0.6127** | **0.9814** | **0.9753** | **0.7943** | **0.9969** | **152.0** | **2115.5** |
 
 All five null classes pass with **0 false unrolls**: depth nulls (0/4), row/column shuffle stability, 5-seed unroll flip share (0/20 datasets), bidirectional role-swap reference drift (0.0 across Jurkat and all five atlases), and structureless controls up to 2M rows (0 false unrolls).
 
@@ -106,9 +127,9 @@ All five null classes pass with **0 false unrolls**: depth nulls (0/4), row/colu
 
 An independent blind benchmark on 20 strictly unseen real cohorts (NVIDIA H100) evaluated **MERIDIAN 0.21.0** (not yet re-run on 0.22.0):
 
-- **Blind `fit()` accuracy & speed (20 unseen real cohorts):** MERIDIAN 0.21.0 ranked **#1 by mean on 6/9 metrics** (4/9 strict 95% #1: Recall@15 0.3579, Global Sp 0.8750, DEMaP 0.8240, Centroid Sp 0.8297; #1 mean on Trust@15 0.9580 and K-means ARI 0.3241; #2 on Continuity@15 0.9573, kNN Purity@15 0.7766, Silhouette 0.0460), with median fit time 1.58 s, mean GPU VRAM 583 MiB, and 0/20 false unrolls.
+- **Blind `fit()` accuracy & speed (20 unseen cohorts):** MERIDIAN 0.21.0 ranked **#1 by mean on 6/9 metrics** (strict #1 on Recall@15 0.3579, Global Sp 0.8750, DEMaP 0.8240, Centroid Sp 0.8297; #1 mean Trust@15 0.9580, ARI 0.3241) and #2 on 3/9, at 1.58 s median wall, 583 MiB VRAM, 0/20 collapses.
 - **Blind `transform()`:** Ran 2.31× faster than 0.19.0 (mean 36.1 ms) with 0.0000 reference drift and higher query-to-reference Recall@15 (0.3385), Global Sp (0.8615), and Centroid Sp (0.8105).
-- **Blind caveats noted on 0.21.0:** (1) The `numba==0.60.0` multi-process warm-cache CPU crash is **fixed in 0.22.0** (for the default 2-D CPU path); (2) host RSS (~5.16 GiB median on GPU due to PyTorch runtime), end-to-end multi-thread CPU bit-identity, frozen `partial_fit()` within-query recall (-1.08 pp), and 250k 50-D Gaussian `transform()` mode collisions remain open targets for upcoming releases.
+- **Blind caveats noted on 0.21.0:** The `numba==0.60.0` warm-cache CPU crash (0.22.0, plus defensive 3-D guard in 0.22.1) and CPU thread-count determinism (0.22.1) are **fixed**. Host RSS (~5.16 GiB median on GPU), frozen `partial_fit()` within-query recall (-1.08 pp), and 250k 50-D Gaussian `transform()` mode collisions remain open.
 
 ## 71-Dataset Benchmark — 0.21.0 vs. 0.22.0 (15 Methods, NVIDIA H100)
 
@@ -126,11 +147,11 @@ An independent blind benchmark on 20 strictly unseen real cohorts (NVIDIA H100) 
 
 ## Honest Trade-Offs and Limitations
 
-- **Host-backed streaming memory, runtime, and Global Spearman:** Keeping all 17.77M Census rows on one 24 GB L4 peaks at 37.1 GiB host RAM (vs. 8.6 GiB for 200k landmarks; admission budget ~2.6 GiB per million 50-D rows), takes 776.5 s (vs. 54.6 s), uses 11.7 GiB GPU VRAM (vs. 2.0 GiB), and shifts Global Spearman 0.7482 → 0.7453 while lifting exact float64 Recall@15 **3.16×** (0.0500 → 0.1582) and Trust@3k (0.9819 → 0.9942).
+- **Host-backed streaming cost:** Keeping all 17.77M Census rows on one 24 GB L4 uses 37.1 GiB host RAM (vs. 8.6 GiB), 776.5 s (vs. 54.6 s), and 11.7 GiB VRAM (vs. 2.0 GiB), shifting Global Sp 0.7482 → 0.7453 for **3.16×** higher Recall@15 (0.0500 → 0.1582).
 - **Small-dataset GPU latency & VRAM floor:** Across 71 small datasets (mostly N ≤ 70k), new CUDA operator setup raises H100 mean time 0.760 → 0.872 s (+15%, median 0.617 → 0.730 s, +18%) and mean VRAM 0.289 → 0.299 GiB. Small NVIDIA L4 fits can run up to 0.4–0.5 s slower (L4 digits VRAM 12.8 → 113.4 MiB), and the first fit in a fresh process compiles CUDA kernels once.
 - **Extreme 1,500-outlier 1M input (`far1500_1m`):** The bounded-work mesh heuristic runs slower than 0.21.0 (7.39 → 17.81 s on H100) while keeping all 1M rows finite with no landmark fallback; a finer forced mesh runs faster on that input.
 - **Host peak RAM on extreme edge counts & float32 atlases:** 64-bit edge packing raises host peak RAM on 11M × 8 (k = 50) from 6.08 → 12.27 GiB (cutting wall time 3.58× and GPU VRAM 23%), and on 14.27M float32 from 38.51 → 40.84 GiB (cutting wall time 2.12×).
-- **Stacked uncapped `partial_fit()` & CPU Immune NK variance:** On uncapped joint stacked updates, Global Spearman shifts 0.7551 → 0.7542 (s10_BA), 0.6793 → 0.6715 (s50_AB), and 0.5485 → 0.5409 (s50_BA). On 8-core CPU 1.26M Immune, 4-seed mean all-piece crossing is flat (~4.43% in 0.21.0 vs. ~4.36% in 0.22.0; on seed 0 alone, NK tear improves 0.51% → 0.34% while all-piece cross shifts 1.57% → 4.40%), and 585k Lung CPU wall shifts 150.7 → 163.7 s.
+- **Stacked `partial_fit()` & CPU Immune NK:** Uncapped stacked Global Sp shifts 0.7551 → 0.7542 (s10_BA), 0.6793 → 0.6715 (s50_AB), and 0.5485 → 0.5409 (s50_BA). On 8-core CPU 1.26M Immune, 4-seed mean crossing is flat (~4.43% vs. ~4.36%; seed-0 NK tear 0.51% → 0.34%).
 - **Open non-derived constants (9):** MERIDIAN has zero dataset-specific tuning knobs and retains **9** open non-derived statistical constants (plus hardware/work-limit thresholds) audited in `docs/design-constants.md`. Full per-metric details are in `CHANGELOG.md`.
 
 ![Three parallel shells 0.10.1 vs 0.11.0](docs/meridian-v011-three-shells.png)

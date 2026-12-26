@@ -232,7 +232,7 @@ def test_uncapped_start_sep20_novel_type_retention_and_purity():
         import copy
         m = copy.deepcopy(m0)
         X_rare = (c_novel + rng.normal(0.0, 1.0, (m_rare, 30))).astype(np.float32)
-        m.partial_fit(X_rare, freeze_reference=False, atlas_size=1000, n_update_epochs=100)  # _allrows needs >=100 epochs (default 200 gives 1.000)
+        m.partial_fit(X_rare, freeze_reference=False, atlas_size=1000, n_update_epochs=160)  # default capped-update budget (20/20 seeds give 1.000)
         x_rare_n = (X_rare - m._x_mean) / m._x_scale
         d_min = np.linalg.norm(m._X_ref.numpy()[:, None, :] - x_rare_n[None, :, :], axis=2).min(axis=1)
         n_kept = int(np.sum(d_min < 1e-4))

@@ -15,6 +15,13 @@ from __future__ import annotations
 import math
 import numpy as np
 import torch
+
+
+def _dsum(t: torch.Tensor) -> torch.Tensor:
+    if t.is_cuda:
+        return t.sum()
+    from ._cpu import det_sum
+    return det_sum(t)
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 
@@ -133,9 +140,9 @@ def _streamed_hist_stats(
         samples.append(vals[::step].double())
         wt = (p_row[a:b].unsqueeze(1) * q_lm.unsqueeze(0)) * mk.double()
         t64 = tile.double().clamp_min(0.0)
-        s_raw += float((wt * t64.sqrt()).sum().item())
-        s_raw2 += float((wt * t64).sum().item())
-        s_w += float(wt.sum().item())
+        s_raw += float(_dsum(wt * t64.sqrt()).item())
+        s_raw2 += float(_dsum(wt * t64).item())
+        s_w += float(_dsum(wt).item())
     if s_w <= 0.0 or xmax <= xmin:
         return None
     mu_r = s_raw / s_w
@@ -158,8 +165,8 @@ def _streamed_hist_stats(
         wt = (p_row[a:b].unsqueeze(1) * q_lm.unsqueeze(0))[mk]
         hist.scatter_add_(0, bi, wt)
     cdf = (torch.cumsum(hist, dim=0) - 0.5 * hist) / s_w
-    mu_m = float((hist * cdf).sum().item()) / s_w
-    sd_m = math.sqrt(max(float((hist * (cdf - mu_m).square()).sum().item()) / s_w, 0.0))
+    mu_m = float(_dsum(hist * cdf).item()) / s_w
+    sd_m = math.sqrt(max(float(_dsum(hist * (cdf - mu_m).square()).item()) / s_w, 0.0))
     return {
         "xmin": xmin, "sc": sc_val, "inv_u": inv_u, "n_bins": n_bins,
         "cdf": cdf, "mu_r": mu_r, "sd_r": sd_r, "mu_m": mu_m, "sd_m": sd_m, "s_w": s_w,
@@ -191,7 +198,7 @@ def _build_single_target(
     idx_l = lm_idx.long()
     B_n = _normalize_b_rows(B_vals)
     p64 = torch.full((N,), 1.0 / float(max(N, 1)), device=dev, dtype=torch.float64)
-    q_use = q_base / q_base.sum().clamp_min(1e-30)
+    q_use = q_base / _dsum(q_base).clamp_min(1e-30)
 
     has_geo = alpha_pt is not None and D_init is not None
     d2_pt: torch.Tensor | None = None
@@ -234,7 +241,12 @@ def _build_single_target(
             else:
                 xc = xb.float() - mu_0
                 x2 = (xc * xc).sum(dim=1, keepdim=True)
-                A = (x2 + z2_v.unsqueeze(0) - 2.0 * (xc @ z_c.T)).clamp_min(0.0).sqrt()
+                if xb.device.type == "cpu":
+                    from ._cpu import mm_bt
+                    ac = mm_bt(xc, z_c)
+                else:
+                    ac = xc @ z_c.T
+                A = (x2 + z2_v.unsqueeze(0) - 2.0 * ac).clamp_min(0.0).sqrt()
             if has_geo and d2_pt is not None and a_cond is not None and alpha_pt is not None:
                 G = torch.zeros((b - a, L), device=dev, dtype=torch.float64)
                 ib = idx_l[a:b]
@@ -262,8 +274,8 @@ def _build_single_target(
             mc_p = comp_pt == c
             mc_l = (comp_lm == c) & (q_use > 0.0)
             if bool(mc_p.any().item()) and bool(mc_l.any().item()):
-                p_n[mc_p] = p64[mc_p] / p64[mc_p].sum().clamp_min(1e-30)
-                q_n[mc_l] = q_use[mc_l] / q_use[mc_l].sum().clamp_min(1e-30)
+                p_n[mc_p] = p64[mc_p] / _dsum(p64[mc_p]).clamp_min(1e-30)
+                q_n[mc_l] = q_use[mc_l] / _dsum(q_use[mc_l]).clamp_min(1e-30)
 
     def _norm_block(c_id: int | None) -> None:
         if c_id is None:
@@ -293,7 +305,7 @@ def _build_single_target(
                     hv = ((1.0 - float(w_iso)) * (1.0 - ap)).reshape(-1)
                 else:
                     hv = 1.0 - float(w_iso)
-            wt_sum = w.sum()
+            wt_sum = _dsum(w)
             if float(wt_sum.item()) <= 0.0:
                 bl = torch.zeros_like(v)
             else:
@@ -309,8 +321,8 @@ def _build_single_target(
                 raw = v.clamp_min(0.0).sqrt()
 
                 def _zs(x: torch.Tensor) -> torch.Tensor:
-                    mu = (wn * x).sum()
-                    sd = torch.sqrt((wn * (x - mu).square()).sum().clamp_min(0.0))
+                    mu = _dsum(wn * x)
+                    sd = torch.sqrt(_dsum(wn * (x - mu).square()).clamp_min(0.0))
                     return (x - mu) / sd if float(sd.item()) > 0.0 else torch.zeros_like(x)
 
                 bl = _zs((1.0 - hv) * _zs(raw) + hv * _zs(rk))
@@ -361,8 +373,8 @@ def _build_single_target(
             hv = _tile_h(a, b)
             bl = (1.0 - hv) * zr + hv * zm
             wt = (p_n[a:b].unsqueeze(1) * q_n.unsqueeze(0)) * mk.double()
-            s_b += float((wt * bl).sum().item())
-            s_b2 += float((wt * bl.square()).sum().item())
+            s_b += float(_dsum(wt * bl).item())
+            s_b2 += float(_dsum(wt * bl.square()).item())
             if c_id is None:
                 buf_col[:, a:b] = torch.where(mk, bl, torch.zeros_like(bl)).float().T
             else:
@@ -475,11 +487,16 @@ def _build_single_target(
 
 
 @torch.no_grad()
-def _fiedler_cheeger_split(Wa: np.ndarray, da: np.ndarray) -> tuple[float, np.ndarray, np.ndarray]:
+def _fiedler_cheeger_split(Wa: np.ndarray, da: np.ndarray, *, det: bool = False) -> tuple[float, np.ndarray, np.ndarray]:
     """Return (lam2, left_idx, right_idx) of minimum-Cheeger-conductance Fiedler split."""
     inv_sd = 1.0 / np.sqrt(da)
     Lsym = np.eye(len(da), dtype=np.float64) - (inv_sd[:, None] * Wa) * inv_sd[None, :]
-    if len(da) >= 32:
+    if det:
+        from ._cpu import det_eigh
+        ev_t, evec_t = det_eigh(torch.as_tensor(Lsym, dtype=torch.float64))
+        lam2 = max(0.0, float(ev_t[1].item()))
+        v1 = evec_t[:, 1].numpy()
+    elif len(da) >= 32:
         from scipy.linalg import eigh as sp_eigh
         ev, evec = sp_eigh(Lsym, subset_by_index=[1, 1], driver="evr")
         lam2 = max(0.0, float(ev[0]))
@@ -624,7 +641,7 @@ def spectral_component_partition(
             _emit(na, depth, w_anc)
             return
         da = ds[sub_act]
-        lam2, left_i, right_i = _fiedler_cheeger_split(Wa, da)
+        lam2, left_i, right_i = _fiedler_cheeger_split(Wa, da, det=(dev.type == "cpu"))
         c_scale = float(scale_mult) / (float(k_eff) * float(len(na)))
         w_p = (lam2 * lam2) / max(lam2 * lam2 + c_scale * c_scale, 1e-30)
         if w_p >= _POOL_SKIP_WEIGHT or len(left_i) < 2 or len(right_i) < 2:
@@ -719,7 +736,12 @@ def build_population_state(
             else:
                 xc = xb.float() - mu_0
                 x2 = (xc * xc).sum(dim=1, keepdim=True)
-                A0 = (x2 + z2_v.unsqueeze(0) - 2.0 * (xc @ z_c.T)).clamp_min(0.0).sqrt()
+                if xb.device.type == "cpu":
+                    from ._cpu import mm_bt
+                    ac0 = mm_bt(xc, z_c)
+                else:
+                    ac0 = xc @ z_c.T
+                A0 = (x2 + z2_v.unsqueeze(0) - 2.0 * ac0).clamp_min(0.0).sqrt()
             d_star_shared[:, a0:b0] = A0.float().T
 
     levels: list[dict] = []
@@ -744,14 +766,14 @@ def build_population_state(
         nc_lv = int(lv["n_comp"])
         sw_sb = torch.zeros((2 * max(nc_lv, 1),), device=X_t.device, dtype=torch.float64)
         if nc_lv == 1 and lv["cp"] is None:
-            sp = float(p_n.double().sum().item())
-            sq = float(q_n.double().sum().item())
+            sp = float(_dsum(p_n.double()).item())
+            sq = float(_dsum(q_n.double()).item())
             sw_sb[0] = sp * sq
             sb_acc = 0.0
             for a0 in range(0, N, _TILE_ROWS):
                 b0 = min(a0 + _TILE_ROWS, N)
                 tb = tgt[:, a0:b0] if col_major else tgt[a0:b0, :].T
-                sb_acc += float(((q_n.double().unsqueeze(1) * tb.double()).sum(dim=0) * p_n[a0:b0].double()).sum().item())
+                sb_acc += float(_dsum((q_n.double().unsqueeze(1) * tb.double()).sum(dim=0) * p_n[a0:b0].double()).item())
             sw_sb[1] = sb_acc
         elif nc_lv > 0 and lv["cp"] is not None:
             cp_l = lv["cp"].long(); cl_l = lv["cl"].long()
@@ -845,13 +867,13 @@ def compute_pop_grad_torch(
     neg_half_inv_n = -0.5 / float(N)
 
     def _slope_mu(w: torch.Tensor, d_a: torch.Tensor, t_v: torch.Tensor) -> tuple[float, float]:
-        sw = float(w.sum().item())
+        sw = float(_dsum(w).item())
         if sw <= 0.0:
             return 0.0, 0.0
-        mu = float((w * d_a).sum().item()) / sw
-        m2 = float((w * d_a.square()).sum().item()) / sw
-        mb = float((w * t_v).sum().item()) / sw
-        mab = float((w * d_a * t_v).sum().item()) / sw
+        mu = float(_dsum(w * d_a).item()) / sw
+        m2 = float(_dsum(w * d_a.square()).item()) / sw
+        mb = float(_dsum(w * t_v).item()) / sw
+        mab = float(_dsum(w * d_a * t_v).item()) / sw
         var = max(m2 - mu * mu, 0.0)
         if var <= 1e-10 * max(m2, 1e-24):
             return mu, 0.0

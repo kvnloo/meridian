@@ -84,22 +84,31 @@ def stress_layout(D, mass, Z, n_iter: int = 200):
     only placed correctly; the two main axes of all distances would shrink their insides to points.
     """
     like, (D, mass, Z) = Z, (t.double().to("cpu" if len(Z) <= 128 else Z.device) for t in (D, mass, Z))                  # small matrices take less time on the CPU
+    is_cpu = (like.device.type == "cpu")
+    if is_cpu:
+        from ._cpu import det_pinv_sym, det_sum, mm_bt
     D = D.clamp_min(1e-6 * float(D.median()) + 1e-30)
     m = (mass / mass.sum()).clamp_min(1e-6)
     W = m[:, None] * m[None] / D.square()
     W.fill_diagonal_(0.0)
-    inverse = torch.linalg.pinv(torch.diag(W.sum(1)) - W, hermitian=True)
+    L_mat = torch.diag(W.sum(1)) - W
+    inverse = det_pinv_sym(L_mat, rcond=max(1e-12, len(L_mat) * 2.220446049250313e-16)) if is_cpu else torch.linalg.pinv(L_mat, hermitian=True)
     WD, z = W * D, Z
     noise = torch.randn(z.shape, generator=torch.Generator(device="cpu").manual_seed(0), dtype=torch.float64).to(z.device)
     z = z + 1e-3 * z.square().sum(1).mean().sqrt() * noise                                       # separates patches that coincide in Z
-    r = torch.cdist(z, z)
-    z = z * ((WD * r).sum() / (W * r.square()).sum().clamp_min(1e-300))
+    r = torch.cdist(z, z, compute_mode="donot_use_mm_for_euclid_dist") if is_cpu else torch.cdist(z, z)
+    z = z * ((det_sum(WD * r) / det_sum(W * r.square()).clamp_min(1e-300)) if is_cpu else ((WD * r).sum() / (W * r.square()).sum().clamp_min(1e-300)))
     for i in range(n_iter):
-        B = -WD / torch.cdist(z, z).clamp_min(1e-12)
+        r_cur = torch.cdist(z, z, compute_mode="donot_use_mm_for_euclid_dist") if is_cpu else torch.cdist(z, z)
+        B = -WD / r_cur.clamp_min(1e-12)
         B.fill_diagonal_(0.0)
         B.diagonal().sub_(B.sum(1))
-        new = inverse @ (B @ z)
-        done = i % 10 == 9 and float((new - z).norm() / new.norm().clamp_min(1e-300)) < 1e-3
+        if is_cpu:
+            bz = mm_bt(B, z.T.contiguous())
+            new = mm_bt(inverse, bz.T.contiguous())
+        else:
+            new = inverse @ (B @ z)
+        done = i % 10 == 9 and (float(det_sum((new - z).square()).sqrt() / det_sum(new.square()).sqrt().clamp_min(1e-300)) if is_cpu else float((new - z).norm() / new.norm().clamp_min(1e-300))) < 1e-3
         z = new
         if done:
             break
@@ -119,7 +128,7 @@ def typical_group(levels, patch, n_patch: int) -> float:
         group = lv["cl"].long()
         on, group = group >= 0, group.clamp_min(0)
         total = torch.zeros(int(lv["n_comp"]), device=dev, dtype=torch.float64)
-        weight = lv["comp_w"].double() / (total.index_add(0, group[on], rows[on]) / N).clamp_min(1e-30).pow(0.25)      # without the size factor of the global-order term
+        weight = lv["comp_w"].double() / (total.index_add(0, group[on], rows[on]) / N).clamp_min(1e-30).sqrt().sqrt()  # without the size factor of the global-order term
         w = torch.where(on, weight[group], torch.zeros_like(rest))
         size += w * total.index_add(0, group, rows * (w > 0.0))[group]
         rest -= w

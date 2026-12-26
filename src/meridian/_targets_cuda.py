@@ -177,10 +177,15 @@ class PatchTargets:
         mu = z.float().mean(0, keepdim=True)
         zc = (z.float() - mu).contiguous()
         z2 = zc.square().sum(1) + v.float()
+        _addmm = _mm = None
+        if not self.is_cuda:
+            from ._cpu import addmm_bt as _addmm, mm_bt as _mm
         if D_init is None or alpha_pt is None:
             def dist(a):
                 x = X[a:a + step] - mu
-                return torch.addmm(z2, x, zc.T, alpha=-2.0).add_(x.square().sum(1, keepdim=True)).clamp_min_(0.0).sqrt_(), 1.0 - w_iso
+                if _addmm is None:
+                    return torch.addmm(z2, x, zc.T, alpha=-2.0).add_(x.square().sum(1, keepdim=True)).clamp_min_(0.0).sqrt_(), 1.0 - w_iso
+                return _addmm(z2, x, zc, alpha=-2.0).add_(x.square().sum(1, keepdim=True)).clamp_min_(0.0).sqrt_(), 1.0 - w_iso
             return dist, q
         idx, B = lm_idx.long(), _normalize_b_rows(B_vals)
         qs = torch.where(q > 0.0, q, torch.ones_like(q))
@@ -188,12 +193,18 @@ class PatchTargets:
         for a in range(0, N, step):
             i, b = idx[a:a + step], B[a:a + step]
             P.index_add_(0, (i[:, :, None] * L + i[:, None]).reshape(-1), (b[:, :, None] * b[:, None] / N).reshape(-1))
-        d2 = (D_init.double().square() @ (P.view(L, L) / qs[:, None]).T).contiguous()
+        if _mm is None:
+            d2 = (D_init.double().square() @ (P.view(L, L) / qs[:, None]).T).contiguous()
+        else:
+            d2 = _mm(D_init.double().square(), (P.view(L, L) / qs[:, None]).contiguous()).contiguous()
         a_patch = torch.zeros(L, device=dev, dtype=torch.float64).index_add_(0, idx.reshape(-1), (B / N * alpha_pt.double()[:, None]).reshape(-1)) / qs
 
         def dist(a):
             x = X[a:a + step] - mu
-            A = torch.addmm(z2, x, zc.T, alpha=-2.0).add_(x.square().sum(1, keepdim=True)).clamp_min_(0.0).sqrt_()
+            if _addmm is None:
+                A = torch.addmm(z2, x, zc.T, alpha=-2.0).add_(x.square().sum(1, keepdim=True)).clamp_min_(0.0).sqrt_()
+            else:
+                A = _addmm(z2, x, zc, alpha=-2.0).add_(x.square().sum(1, keepdim=True)).clamp_min_(0.0).sqrt_()
             G = torch.zeros_like(A)
             for s in range(idx.shape[1]):
                 G.add_((d2[idx[a:a + step, s]] * B[a:a + step, s:s + 1]).float())

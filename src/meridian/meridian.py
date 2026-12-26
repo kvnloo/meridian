@@ -146,7 +146,11 @@ def _intrinsic_dim_w2d(
             good = (v_pos.sum(dim=1) > 0) & (rk > 1e-12)
             inv_d = log_ratios.sum(dim=1) / cnt
             if bool(good.any()):
-                parts.append((float(inv_d[good].mean().item()), int(good.sum())))
+                if inv_d.is_cuda:
+                    parts.append((float(inv_d[good].mean().item()), int(good.sum())))
+                else:
+                    from ._cpu import det_mean
+                    parts.append((float(det_mean(inv_d[good]).item()), int(good.sum())))
         if parts:
             mean_inv = parts[0][0] if len(parts) == 1 else sum(m * n for m, n in parts) / sum(n for _, n in parts)
             d_hat = max(1.0, min(200.0, 1.0 / max(mean_inv, 1e-6)))
@@ -495,13 +499,25 @@ def _run_optimization(
                     gz = gz_buf
                 else:
                     zn = (zl * zl).sum(dim=1)
-                    rz_d = torch.sqrt((zn.unsqueeze(1) + zn.unsqueeze(0) - 2.0 * (zl @ zl.T)).clamp_min_(0.0) + 1e-6)
+                    if zl.device.type == "cpu":
+                        from ._cpu import mm_bt
+                        zdot = mm_bt(zl, zl)
+                    else:
+                        zdot = zl @ zl.T
+                    rz_d = torch.sqrt((zn.unsqueeze(1) + zn.unsqueeze(0) - 2.0 * zdot).clamp_min_(0.0) + 1e-6)
                     az = torch.sqrt(rz_d + 1e-2)
-                    az_c = az - (W_p * az).sum()
-                    sz = torch.sqrt((W_p * az_c.square()).sum() + 1e-12)
-                    rc = (W_p * az_c * Bp_mat).sum() / sz
+                    if zl.is_cuda:
+                        az_c = az - (W_p * az).sum()
+                        sz = torch.sqrt((W_p * az_c.square()).sum() + 1e-12)
+                        rc = (W_p * az_c * Bp_mat).sum() / sz
+                    else:
+                        from ._cpu import det_sum
+                        az_c = az - det_sum(W_p * az)
+                        sz = torch.sqrt(det_sum(W_p * az_c.square()) + 1e-12)
+                        rc = det_sum(W_p * az_c * Bp_mat) / sz
                     wz = (-W_p * (Bp_mat - rc * (az_c / sz))) / (az * (rz_d + 1e-2))
-                    gz = (wz.sum(dim=1, keepdim=True) * zl - (wz @ zl)) * inv_m_norm
+                    wzl = mm_bt(wz, zl.T.contiguous()) if zl.device.type == "cpu" else (wz @ zl)
+                    gz = (wz.sum(dim=1, keepdim=True) * zl - wzl) * inv_m_norm
                 bary_spread_cuda(gz, lm_idx, B_vals, g, alpha_self=1.0, alpha_spread=w_patch_eff)
         jacobs_step_cuda(Y, vel, gains, g.contiguous(), lr, 0.8)
         if w_frac is not None:
@@ -819,13 +835,25 @@ def _run_optimization(
                     gZ_pt = gz_buf
                 else:
                     zn = (Z_live * Z_live).sum(dim=1)
-                    Rz = torch.sqrt((zn.unsqueeze(1) + zn.unsqueeze(0) - 2.0 * (Z_live @ Z_live.T)).clamp_min_(0.0) + 1e-6)
+                    if Z_live.device.type == "cpu":
+                        from ._cpu import mm_bt
+                        zldot = mm_bt(Z_live, Z_live)
+                    else:
+                        zldot = Z_live @ Z_live.T
+                    Rz = torch.sqrt((zn.unsqueeze(1) + zn.unsqueeze(0) - 2.0 * zldot).clamp_min_(0.0) + 1e-6)
                     Az = torch.sqrt(Rz + 1e-2)
-                    Az_c = Az - (W_p * Az).sum()
-                    sig_z = torch.sqrt((W_p * Az_c.square()).sum() + 1e-12)
-                    rz = (W_p * Az_c * Bp_mat).sum() / sig_z
+                    if Z_live.is_cuda:
+                        Az_c = Az - (W_p * Az).sum()
+                        sig_z = torch.sqrt((W_p * Az_c.square()).sum() + 1e-12)
+                        rz = (W_p * Az_c * Bp_mat).sum() / sig_z
+                    else:
+                        from ._cpu import det_sum
+                        Az_c = Az - det_sum(W_p * Az)
+                        sig_z = torch.sqrt(det_sum(W_p * Az_c.square()) + 1e-12)
+                        rz = det_sum(W_p * Az_c * Bp_mat) / sig_z
                     wz = (-W_p * (Bp_mat - rz * (Az_c / sig_z))) / (Az * (Rz + 1e-2))
-                    gZ = wz.sum(dim=1, keepdim=True) * Z_live - (wz @ Z_live)
+                    wzl_l = mm_bt(wz, Z_live.T.contiguous()) if Z_live.device.type == "cpu" else (wz @ Z_live)
+                    gZ = wz.sum(dim=1, keepdim=True) * Z_live - wzl_l
                     gZ_pt = gZ * inv_m_norm
                 if is_cuda and bary_spread_cuda(gZ_pt, lm_idx, B_vals, grad, alpha_self=1.0, alpha_spread=w_patch_eff * ramp):
                     pass
@@ -1265,7 +1293,11 @@ class MERIDIAN:
                             b = min(a + step_n, N)
                             t_blk = torch.as_tensor(np.ascontiguousarray(X_src[a:b]), device=dev)
                             c64 = t_blk.double() - x_mean_t.unsqueeze(0)
-                            sq_sum.add_((c64 * c64).sum())
+                            if c64.is_cuda:
+                                sq_sum.add_((c64 * c64).sum())
+                            else:
+                                from ._cpu import det_sum
+                                sq_sum.add_(det_sum(c64 * c64))
                             X_t[a:b] = c64.float()
                         x_scale = math.sqrt(max(float(sq_sum.item()) / float(max(N * D, 1)), 0.0))
                         if not math.isfinite(x_scale) or x_scale == 0.0:
@@ -1433,7 +1465,7 @@ class MERIDIAN:
                 with torch.no_grad():
                     cn = (macro_centroids * macro_centroids).sum(dim=1)
                     D_macro = torch.sqrt(
-                        torch.clamp(cn.unsqueeze(1) + cn.unsqueeze(0) - 2.0 * (macro_centroids @ macro_centroids.T), min=0.0)
+                        torch.clamp(cn.unsqueeze(1) + cn.unsqueeze(0) - 2.0 * (macro_centroids @ macro_centroids.T if macro_centroids.is_cuda else __import__("meridian._cpu", fromlist=["mm_bt"]).mm_bt(macro_centroids, macro_centroids)), min=0.0)
                     )
                     D_macro.fill_diagonal_(0.0)
                 alpha_geo = 0.0
@@ -1543,7 +1575,11 @@ class MERIDIAN:
             else:
                 Y = (B_vals.unsqueeze(2) * Z0[lm_idx]).sum(dim=1)
                 Y = Y - Y.mean(dim=0, keepdim=True)
-                y_std = Y.std().clamp_min(1e-6)
+                if Y.is_cuda:
+                    y_std = Y.std().clamp_min(1e-6)
+                else:
+                    from ._cpu import det_std
+                    y_std = det_std(Y).clamp_min(1e-6)
                 Y = Y * (R0_init / y_std)
                 gen_cpu = torch.Generator(device="cpu").manual_seed(self.seed + 17)
                 Y = Y + torch.randn((N, out_dim), generator=gen_cpu, dtype=torch.float32).to(dev) * (0.01 * R0_init)
@@ -1631,15 +1667,18 @@ class MERIDIAN:
                         order = torch.argsort(flat)
                         ranks = torch.empty_like(flat)
                         hd_w = (1.0 - w_2d) * (1.0 - alpha_pair) if (alpha_pt is not None and X_t is not None) else ((1.0 - w_2d) * (1.0 - alpha_pt.unsqueeze(1)) if alpha_pt is not None else high_dim)
+                        _dsum = (lambda t: t.sum()) if is_cuda else __import__("meridian._cpu", fromlist=["det_sum"]).det_sum
+                        _dmean = (lambda t: t.mean()) if is_cuda else __import__("meridian._cpu", fromlist=["det_mean"]).det_mean
+                        _dstd = (lambda t: t.std()) if is_cuda else __import__("meridian._cpu", fromlist=["det_std"]).det_std
                         if mass_pt_t is not None:
-                            wf_row = mass_pt_t / mass_pt_t.sum().clamp_min(1e-12)
+                            wf_row = mass_pt_t / _dsum(mass_pt_t).clamp_min(1e-12)
                             wf_flat = wf_row.unsqueeze(1).expand(N, L).reshape(-1)
                             ws = wf_flat[order].double()
-                            ranks[order] = ((torch.cumsum(ws, dim=0) - 0.5 * ws) / ws.sum().clamp_min(1e-12)).to(flat.dtype)
+                            ranks[order] = ((torch.cumsum(ws, dim=0) - 0.5 * ws) / _dsum(ws).clamp_min(1e-12)).to(flat.dtype)
                             w2 = (wf_row / float(L)).unsqueeze(1)
                             def _wz(mat: torch.Tensor) -> torch.Tensor:
-                                mu_m = (w2 * mat).sum()
-                                sd_m = torch.sqrt((w2 * (mat - mu_m).square()).sum() + 1e-12)
+                                mu_m = _dsum(w2 * mat)
+                                sd_m = torch.sqrt(_dsum(w2 * (mat - mu_m).square()) + 1e-12)
                                 return (mat - mu_m) / sd_m
                             B_rk = _wz(ranks.view(N, L))
                             B_raw = _wz(torch.sqrt(T_mat + 1e-6))
@@ -1648,10 +1687,10 @@ class MERIDIAN:
                             ranks[order] = torch.linspace(0.0, 1.0, flat.numel(), device=dev, dtype=torch.float32)
                             B_rk = ranks.view(N, L)
                             B_raw = torch.sqrt(T_mat + 1e-6)
-                            B_rk = (B_rk - B_rk.mean()) / B_rk.std().clamp_min(1e-6)
-                            B_raw = (B_raw - B_raw.mean()) / B_raw.std().clamp_min(1e-6)
+                            B_rk = (B_rk - _dmean(B_rk)) / _dstd(B_rk).clamp_min(1e-6)
+                            B_raw = (B_raw - _dmean(B_raw)) / _dstd(B_raw).clamp_min(1e-6)
                             B_tgt = (1.0 - hd_w) * B_raw + hd_w * B_rk
-                            B_tgt = ((B_tgt - B_tgt.mean()) / B_tgt.std().clamp_min(1e-6)).contiguous()
+                            B_tgt = ((B_tgt - _dmean(B_tgt)) / _dstd(B_tgt).clamp_min(1e-6)).contiguous()
                     else:
                         # Disconnected precomputed graph: rank & standardize strictly over reachable finite pairs
                         B_mask = fin_T
@@ -1670,20 +1709,21 @@ class MERIDIAN:
                             B_tgt.reshape(-1)[idx_f] = comb_f
                         B_tgt = B_tgt.contiguous()
 
-                m_w = lm_mass / lm_mass.sum().clamp_min(1e-12)
+                _ps = (lambda t: t.sum()) if is_cuda else __import__("meridian._cpu", fromlist=["det_sum"]).det_sum
+                m_w = lm_mass / _ps(lm_mass).clamp_min(1e-12)
                 W_p = (m_w.unsqueeze(1) * m_w.unsqueeze(0)) * (1.0 - torch.eye(M_macro, device=dev, dtype=torch.float32)) * finite_macro.to(torch.float32)
-                w_p_sum = W_p.sum()
+                w_p_sum = _ps(W_p)
                 has_patch = bool((w_p_sum > 1e-12).item()) and M_macro >= 4
                 if has_patch:
                     W_p = W_p / w_p_sum
                     D_p_safe = torch.where(finite_macro, D_macro_fit, torch.zeros_like(D_macro_fit))
                     Bp_lin = torch.sqrt(D_p_safe + 1e-6)
                     Bp_log = torch.log1p(torch.sqrt(D_p_safe / max(med_d_macro_fit, 1e-6) + 1e-6))
-                    mu_l = (W_p * Bp_lin).sum(); sig_l = torch.sqrt((W_p * (Bp_lin - mu_l).square()).sum() + 1e-12)
-                    mu_g = (W_p * Bp_log).sum(); sig_g = torch.sqrt((W_p * (Bp_log - mu_g).square()).sum() + 1e-12)
+                    mu_l = _ps(W_p * Bp_lin); sig_l = torch.sqrt(_ps(W_p * (Bp_lin - mu_l).square()) + 1e-12)
+                    mu_g = _ps(W_p * Bp_log); sig_g = torch.sqrt(_ps(W_p * (Bp_log - mu_g).square()) + 1e-12)
                     Bp_comb = (1.0 - high_dim) * ((Bp_lin - mu_l) / sig_l) + high_dim * ((Bp_log - mu_g) / sig_g)
-                    mu_bp = (W_p * Bp_comb).sum()
-                    sig_bp = torch.sqrt((W_p * (Bp_comb - mu_bp).square()).sum() + 1e-12)
+                    mu_bp = _ps(W_p * Bp_comb)
+                    sig_bp = torch.sqrt(_ps(W_p * (Bp_comb - mu_bp).square()) + 1e-12)
                     Bp_mat = (Bp_comb - mu_bp) / sig_bp
                     inv_m_norm = (1.0 / lm_mass.clamp_min(1.0)).unsqueeze(1)
                     if comp > 0.0:

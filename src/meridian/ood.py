@@ -221,17 +221,24 @@ def _distortion(x, y, state, input_scale, map_scale):
             out = torch.empty((len(a), len(b)), device=a.device, dtype=a.dtype)
             near_ids = torch.nonzero(~far_rows, as_tuple=False).squeeze(1)
             far_ids = torch.nonzero(far_rows, as_tuple=False).squeeze(1)
+            _addmm = _mm = None
+            if not a.is_cuda:
+                from ._cpu import addmm_bt as _addmm, mm_bt as _mm
             if near_ids.numel() > 0:
                 an = a[near_ids]
-                d2_n = torch.addmm(b.square().sum(1), an, b.T, alpha=-2)
+                d2_n = torch.addmm(b.square().sum(1), an, b.T, alpha=-2) if _addmm is None else _addmm(b.square().sum(1), an, b, alpha=-2.0)
                 d2_n.add_(an.square().sum(1, keepdim=True)).clamp_min_(0)
                 out[near_ids] = (1.0 + d2_n / max(s * s, 1.e-12)).reciprocal_()
             af64 = a[far_ids].double() / s
             b64 = b.double() / s
-            d2_f = (af64.square().sum(1, keepdim=True) + b64.square().sum(1) - 2.0 * (af64 @ b64.T)).clamp_min_(0.0)
+            d2_f = (af64.square().sum(1, keepdim=True) + b64.square().sum(1) - 2.0 * ((af64 @ b64.T) if _mm is None else _mm(af64, b64))).clamp_min_(0.0)
             out[far_ids] = (1.0 + d2_f).reciprocal_().to(a.dtype)
             return out
-        d2 = torch.addmm(b.square().sum(1), a, b.T, alpha=-2)
+        if a.is_cuda:
+            d2 = torch.addmm(b.square().sum(1), a, b.T, alpha=-2)
+        else:
+            from ._cpu import addmm_bt
+            d2 = addmm_bt(b.square().sum(1), a, b, alpha=-2.0)
         d2.add_(a_sq.unsqueeze(1)).clamp_min_(0)
         return (1.0 + d2 / max(s * s, 1.e-12)).reciprocal_()
 
@@ -241,7 +248,11 @@ def _distortion(x, y, state, input_scale, map_scale):
     loss = p * torch.log((p + eps) / (q + eps)) + (1-p) * torch.log(
         (1 - p + eps) / (1 - q + eps))
     mass = state["m_tilde"]
-    return loss @ (mass / mass.sum().clamp_min(1.e-12))
+    if loss.is_cuda:
+        return loss @ (mass / mass.sum().clamp_min(1.e-12))
+    from ._cpu import det_sum, mm_bt
+    w = (mass / det_sum(mass).clamp_min(1.e-12)).unsqueeze(0)
+    return mm_bt(loss, w).squeeze(1)
 
 
 def map_radius2(Y: torch.Tensor, k: int) -> torch.Tensor:
@@ -508,14 +519,22 @@ def _distortion_from_dist(d_in, y, state, input_scale, map_scale):
     """Mass-weighted Bernoulli KL when input landmark distances are supplied directly."""
     p = (1.0 + (d_in / max(input_scale, 1.e-6)).square()).reciprocal_()
     b = state["Z_ref"]
-    d2 = torch.addmm(b.square().sum(1), y, b.T, alpha=-2)
+    if y.is_cuda:
+        d2 = torch.addmm(b.square().sum(1), y, b.T, alpha=-2)
+    else:
+        from ._cpu import addmm_bt
+        d2 = addmm_bt(b.square().sum(1), y, b, alpha=-2.0)
     d2.add_(y.square().sum(1, keepdim=True)).clamp_min_(0)
     q = (1.0 + d2 / max(map_scale * map_scale, 1.e-12)).reciprocal_()
     eps = torch.finfo(p.dtype).eps
     loss = p * torch.log((p + eps) / (q + eps)) + (1 - p) * torch.log(
         (1 - p + eps) / (1 - q + eps))
     mass = state["m_tilde"]
-    return loss @ (mass / mass.sum().clamp_min(1.e-12))
+    if loss.is_cuda:
+        return loss @ (mass / mass.sum().clamp_min(1.e-12))
+    from ._cpu import det_sum, mm_bt
+    w = (mass / det_sum(mass).clamp_min(1.e-12)).unsqueeze(0)
+    return mm_bt(loss, w).squeeze(1)
 
 
 @torch.no_grad()

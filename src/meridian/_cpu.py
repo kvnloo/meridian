@@ -5,8 +5,11 @@ for a symmetric graph: both directed edges are already in the input. Numba
 caches machine code on the first call, as in umap-learn.
 """
 from __future__ import annotations
+import contextlib
 import threading
 
+import numba as _numba
+import math
 import numpy as np
 from numba import get_num_threads, njit, prange, set_num_threads
 from scipy.sparse import csr_matrix
@@ -14,8 +17,125 @@ import torch
 
 from .primitives import far_norm_threshold
 
+_NB_VER = tuple(int(p) for p in _numba.__version__.split(".")[:2] if p.isdigit())
+if _NB_VER < (0, 61):
+    @njit(parallel=True, cache=False, nogil=True)
+    def _init_parallel_runtime_cpu():
+        acc = 0
+        for i in prange(1):
+            acc += i
+        return acc
+    _init_parallel_runtime_cpu()
+else:
+    def _init_parallel_runtime_cpu() -> int:
+        return 0
+
 _NUMBA_LOCK = threading.Lock()
 _F32_MAX = np.float64(np.finfo(np.float32).max)
+
+
+def det_eigh(A: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Thread-count-independent symmetric eigendecomposition on CPU (zero torch.set_num_threads)."""
+    if A.is_cuda:
+        return torch.linalg.eigh(A)
+    from ._kernels_cpu import det_eigh_f64
+    w, v = det_eigh_f64(np.ascontiguousarray(A.double().numpy()))
+    return torch.from_numpy(w).to(A.dtype), torch.from_numpy(v).to(A.dtype)
+
+
+def det_eigvalsh_batch(A: torch.Tensor) -> torch.Tensor:
+    """Thread-count-independent parallel symmetric eigenvalues on CPU for (B, n, n)."""
+    if A.is_cuda:
+        return torch.linalg.eigvalsh(A)
+    from ._kernels_cpu import det_eigvalsh_batch_f64
+    arr = np.ascontiguousarray(A.double().numpy())
+    out = np.empty((arr.shape[0], arr.shape[1]), dtype=np.float64)
+    _compute(det_eigvalsh_batch_f64, arr, out)
+    return torch.from_numpy(out).to(A.dtype)
+
+
+def det_sum(t: torch.Tensor) -> torch.Tensor:
+    """Thread-count-independent scalar sum on CPU (avoids ATen >=32,768 OpenMP reduction drift)."""
+    if t.is_cuda:
+        return t.sum()
+    return torch.tensor(float(np.sum(t.detach().numpy(), dtype=np.float64)), dtype=t.dtype)
+
+
+def det_mean(t: torch.Tensor) -> torch.Tensor:
+    """Thread-count-independent scalar mean on CPU."""
+    if t.is_cuda or t.numel() == 0:
+        return t.mean()
+    return torch.tensor(float(np.sum(t.detach().numpy(), dtype=np.float64)) / float(t.numel()), dtype=t.dtype)
+
+
+def det_std(t: torch.Tensor) -> torch.Tensor:
+    """Thread-count-independent unbiased scalar std on CPU (matches torch.Tensor.std())."""
+    if t.is_cuda or t.numel() < 2:
+        return t.std()
+    arr = t.detach().numpy().astype(np.float64, copy=False)
+    n = arr.size
+    mu = float(np.sum(arr, dtype=np.float64)) / float(n)
+    diff = arr - mu
+    var = float(np.sum(diff * diff, dtype=np.float64)) / float(n - 1)
+    return torch.tensor(math.sqrt(max(var, 0.0)), dtype=t.dtype)
+
+
+def det_pinv_sym(A: torch.Tensor, rcond: float = 1e-12) -> torch.Tensor:
+    """Thread-count-independent symmetric pseudoinverse on CPU via det_eigh + mm_bt."""
+    if A.is_cuda:
+        return torch.linalg.pinv(A, rcond=rcond, hermitian=True)
+    if A.numel() == 0:
+        return A.clone()
+    w, v = det_eigh(A.double())
+    tol = float(w.abs().max().item()) * float(rcond)
+    keep = w.abs() > tol
+    safe_w = torch.where(keep, w, torch.ones_like(w))
+    inv_w = torch.where(keep, 1.0 / safe_w, torch.zeros_like(w))
+    return mm_bt(v * inv_w.unsqueeze(0), v).to(A.dtype)
+
+
+def det_solve(A: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
+    """Thread-count-independent dense linear solve A @ X = B on CPU."""
+    if A.is_cuda:
+        return torch.linalg.solve(A, B)
+    from ._kernels_cpu import det_solve_f64
+    vec = (B.ndim == 1)
+    B2 = B.unsqueeze(1) if vec else B
+    X, singular = det_solve_f64(np.ascontiguousarray(A.double().numpy()), np.ascontiguousarray(B2.double().numpy()))
+    if singular:
+        raise torch.linalg.LinAlgError("Singular matrix")
+    out = torch.from_numpy(X).to(A.dtype)
+    return out.squeeze(1) if vec else out
+
+
+def mm_bt(A: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
+    """Thread-count-independent A @ B.T on CPU (exact bit-for-bit across T=1/4/8); standard GEMM on CUDA."""
+    if A.is_cuda:
+        return A @ B.T
+    from ._kernels_cpu import det_mm_f32, det_mm_f64
+    a_c = A.contiguous()
+    bt_c = B.T.contiguous()
+    out = torch.empty((a_c.shape[0], bt_c.shape[1]), dtype=a_c.dtype, device=a_c.device)
+    if a_c.shape[0] == 0 or bt_c.shape[1] == 0:
+        return out
+    if a_c.dtype == torch.float32:
+        _compute(det_mm_f32, a_c.numpy(), bt_c.numpy(), out.numpy())
+    elif a_c.dtype == torch.float64:
+        _compute(det_mm_f64, a_c.numpy(), bt_c.numpy(), out.numpy())
+    else:
+        torch.mm(a_c, bt_c, out=out)
+    return out
+
+
+def addmm_bt(bias: torch.Tensor, A: torch.Tensor, B: torch.Tensor, alpha: float = 1.0) -> torch.Tensor:
+    """Thread-count-independent bias + alpha * (A @ B.T) on CPU; torch.addmm on CUDA."""
+    if A.is_cuda:
+        return torch.addmm(bias, A, B.T, alpha=alpha)
+    out = mm_bt(A, B)
+    if alpha != 1.0:
+        out.mul_(alpha)
+    out.add_(bias)
+    return out
 
 
 def _compute(kernel, *args):
@@ -230,7 +350,7 @@ def ivf_knn(x, centers, assignment, q, k, n_probe, exclude_self):
             if bool(far_mask.any().item()):
                 near_ids = torch.nonzero(~far_mask, as_tuple=False).squeeze(1)
                 if near_ids.numel() > 0:
-                    d2_n = torch.addmm(norms, qb[near_ids], centers.T, alpha=-2)
+                    d2_n = addmm_bt(norms, qb[near_ids], centers, alpha=-2.0)
                     probes[start + near_ids] = d2_n.topk(n_probe, largest=False, sorted=False).indices
                 far_ids = torch.nonzero(far_mask, as_tuple=False).squeeze(1)
                 qf = qb[far_ids]
@@ -238,13 +358,13 @@ def ivf_knn(x, centers, assignment, q, k, n_probe, exclude_self):
                 q_len = torch.linalg.vector_norm(qf.double(), dim=1).clamp_min(1.0)
                 inv_s = (1.0 / q_len).to(qf.dtype)
                 qf_s = (qf.double() / q_len[:, None]).to(qf.dtype)
-                sf = torch.mm(qf_s, centers.T)
+                sf = mm_bt(qf_s, centers)
                 sf.mul_(-2.0)
                 sf.addcmul_(inv_s[:, None], norms.unsqueeze(0))
                 probes[start + far_ids] = sf.topk(n_probe, largest=False, sorted=False).indices
                 continue
         # The query norm is common to every center and cancels in the ranking.
-        d2 = torch.addmm(norms, qb, centers.T, alpha=-2)
+        d2 = addmm_bt(norms, qb, centers, alpha=-2.0)
         probes[sl] = d2.topk(n_probe, largest=False, sorted=False).indices
     idx, dist = _compute(_scan_lists, by_list, order,
                          offsets, np.ascontiguousarray(q.numpy()), probes.numpy(), k, exclude_self, far_thresh)
@@ -612,7 +732,7 @@ class Mesh:
             force = fft.dst(force, type=1, axis=0, workers=workers, overwrite_x=True)
             if box_cache is not None:
                 box_cache["_cpu_ker"] = (ckey, potential, force)
-        density = torch.fft.rfft2(self.grid).numpy()
+        density = np.ascontiguousarray(fft.rfft2(self.grid.numpy(), workers=1))
         spectra, energy = _compute(_multiply_fields, density, potential, force)
         y_np, orig_np, inv_h_f, m_np = self.points
         top = float(g) - 1.0001
@@ -633,7 +753,7 @@ class Mesh:
         px = 2.0 * fx64 * (1.0 - fx64); py = 2.0 * fy64 * (1.0 - fy64)
         q_ii = (1.0 - px) * (1.0 - py) + (px * (1.0 - py) + (1.0 - px) * py) / (1.0 + h2_f) + (px * py) / (1.0 + 2.0 * h2_f)
         z_self = float(np.sum(m2_64 * q_ii))
-        total = max(float(energy.sum() / self.grid.numel()) - z_self, 1e-12)
+        total = max(float(np.sum(np.asarray(energy), dtype=np.float64)) / float(self.grid.numel()) - z_self, 1e-12)
         fields = fft.ifft(spectra, axis=1, workers=workers, overwrite_x=True)[:, :g]
         fx, fy = fft.irfft(fields, axis=2, workers=workers, overwrite_x=True)[:, :, :g]
         force = _compute(_field_at_points, *self.points, fx, fy, self.drop_outside)
@@ -880,8 +1000,7 @@ class Mesh3D:
         pad_t, dens_t, spec_np, f_xyz = _mesh3d_buffers(g)
         pad_t.zero_()
         pad_t[:g, :g, :g].copy_(torch.from_numpy(self.grid))
-        torch.fft.rfftn(pad_t, out=dens_t)
-        dens_np = dens_t.numpy()
+        dens_np = np.ascontiguousarray(fft.rfftn(pad_t.numpy(), workers=1))
 
         y_np, orig_np, inv_h_f, m_np = self.points
         top = float(g) - 1.0001
@@ -905,7 +1024,7 @@ class Mesh3D:
         for ax in (0, 1, 2):
             energy = _compute(_multiply_axis_and_energy_3d, dens_np, potential, force, ax, spec_np)
             if ax == 0:
-                total = max(float(energy.sum() / float(g2 * g2 * g2)) - z_self3, 1e-12)
+                total = max(float(np.sum(np.asarray(energy), dtype=np.float64)) / float(g2 * g2 * g2) - z_self3, 1e-12)
             a = fft.ifft(spec_np, axis=0, workers=workers, overwrite_x=True)[:g]
             b = fft.ifft(a, axis=1, workers=workers, overwrite_x=True)[:, :g]
             f_xyz[ax] = fft.irfft(b, n=g2, axis=2, workers=workers, overwrite_x=True)[:, :, :g]
@@ -1102,7 +1221,7 @@ def _chart_cpu_2d(y, idx, wts, steps_arr, w_iso_arr):
             y[g, i, 1] = zy[i] * h + cy
 
 
-@njit(cache=True, parallel=True, fastmath=True)
+@njit(cache=True, parallel=True, fastmath={'contract'})
 def _chart_cpu_3d(y, idx, wts, steps_arr, w_iso_arr):
     """Compiled 3D local chart optimizer with per-chart local intrinsic dim nu_g = 1 + w_iso_arr[g]."""
     G, N, k = idx.shape
@@ -1426,7 +1545,7 @@ def jacobs_step_cpu(y, vel, gains, grad, lr: float, mom: float):
     _compute(_jacobs_step_cpu, y.numpy(), vel.numpy(), gains.numpy(), grad.numpy(), float(lr), float(mom))
 
 
-@njit(cache=True, parallel=True, fastmath=True)
+@njit(cache=True, parallel=True, fastmath={'contract'})
 def _lmc_grad_bal_cpu(y, y_lm, b_tgt, w_row, has_w):
     n, d = y.shape
     L = y_lm.shape[0]
@@ -1446,11 +1565,14 @@ def _lmc_grad_bal_cpu(y, y_lm, b_tgt, w_row, has_w):
             a = np.sqrt(r + 1e-2)
             a_s += a; a2_s += a * a; ab_s += a * float(b_tgt[i, m])
         sa[i] = a_s * wi; sa2[i] = a2_s * wi; sab[i] = ab_s * wi
-    mu_a = float(sa.sum()) * inv_nl
-    var_a = max(float(sa2.sum()) * inv_nl - mu_a * mu_a, 1e-12)
+    s_a = 0.0; s_a2 = 0.0; s_ab = 0.0
+    for i in range(n):
+        s_a += sa[i]; s_a2 += sa2[i]; s_ab += sab[i]
+    mu_a = s_a * inv_nl
+    var_a = max(s_a2 * inv_nl - mu_a * mu_a, 1e-12)
     sig_a = np.sqrt(var_a)
     inv_sig = 1.0 / sig_a
-    r_corr = (float(sab.sum()) * inv_nl) * inv_sig
+    r_corr = (s_ab * inv_nl) * inv_sig
     r_inv_sig = np.float32(r_corr * inv_sig)
     mu32 = np.float32(mu_a)
     inv_nl32 = np.float32(inv_nl)
@@ -1479,7 +1601,7 @@ def lmc_grad_bal_cpu(y, y_lm, b_tgt, w_row=None):
     return torch.from_numpy(_compute(_lmc_grad_bal_cpu, y.numpy(), y_lm.numpy(), b_tgt.numpy(), w_arr, has_w))
 
 
-@njit(cache=True, parallel=True, fastmath=True)
+@njit(cache=True, parallel=True, fastmath={'contract'})
 def _lmc_pop_grad_2d_cpu(y, z, tv_ex, q_lm, b_tgt, p_row, cp, c_off, c_cols, n_comp, has_comp, b2):
     n = y.shape[0]
     L = z.shape[0]
@@ -1530,9 +1652,11 @@ def _lmc_pop_grad_2d_cpu(y, z, tv_ex, q_lm, b_tgt, p_row, cp, c_off, c_cols, n_c
         sb[i] = float(tb) * pi; sdb[i] = float(tdb) * pi
     mu = np.zeros(n_comp, dtype=np.float64); slope = np.zeros(n_comp, dtype=np.float64)
     if not has_comp:
-        w0 = sw.sum()
+        w0 = 0.0; d1 = 0.0; d2 = 0.0; b1 = 0.0; ab1 = 0.0
+        for i in range(n):
+            w0 += sw[i]; d1 += sd[i]; d2 += sd2[i]; b1 += sb[i]; ab1 += sdb[i]
         if w0 > 0.0:
-            m1 = sd.sum() / w0; m2 = sd2.sum() / w0; mb = sb.sum() / w0; mab = sdb.sum() / w0
+            m1 = d1 / w0; m2 = d2 / w0; mb = b1 / w0; mab = ab1 / w0
             var = max(m2 - m1 * m1, 0.0)
             mu[0] = m1
             if var > 1e-10 * max(m2, 1e-24):
@@ -1601,7 +1725,7 @@ def _lmc_pop_grad_2d_cpu(y, z, tv_ex, q_lm, b_tgt, p_row, cp, c_off, c_cols, n_c
     return out
 
 
-@njit(cache=True, parallel=True, fastmath=True)
+@njit(cache=True, parallel=True, fastmath={'contract'})
 def _lmc_pop_grad_cpu(y, z, tv_ex, q_lm, b_tgt, p_row, cp, c_off, c_cols, n_comp, has_comp, b2):
     n, d = y.shape
     L = z.shape[0]
@@ -1752,7 +1876,7 @@ def snn_cosine_cpu(knn_idx_t, p_mat_t, valid_t=None):
     return torch.from_numpy(S_np).to(dtype=p_mat_t.dtype)
 
 
-@njit(cache=True, parallel=True, fastmath=True)
+@njit(cache=True, parallel=True, fastmath={'contract'})
 def _exact_cauchy_repulsion_2d_nb(y, h2, use_core):
     """Zero-allocation parallel exact 2-D pairwise Cauchy repulsion force and partition sum."""
     n = y.shape[0]
@@ -1778,7 +1902,10 @@ def _exact_cauchy_repulsion_2d_nb(y, h2, use_core):
         out[i, 0] = np.float32(fx)
         out[i, 1] = np.float32(fy)
         z_rows[i] = zi
-    return out, float(z_rows.sum())
+    z_tot = 0.0
+    for i in range(n):
+        z_tot += z_rows[i]
+    return out, z_tot
 
 
 def exact_cauchy_repulsion_2d_cpu(y_t: torch.Tensor, h2: float, core: bool) -> tuple[torch.Tensor, float]:

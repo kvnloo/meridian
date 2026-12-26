@@ -6,6 +6,7 @@ depend on the number of threads: a sum that several threads add to is split into
 """
 import contextlib
 import functools
+import math
 import os
 import queue
 import subprocess
@@ -40,7 +41,7 @@ _MIX = 7919            # a prime: block (j * _MIX) % n is the j-th to be done, s
 # The types that the kernels declare for their arguments: x is a float, n an integer, the others are arrays with one or two dimensions. An
 # argument that is missing comes as an empty array, so that every kernel is compiled once.
 x, n = types.float32, types.int64
-f1, f2, d1, d2, n1, n2 = x[::1], x[:, ::1], types.float64[::1], types.float64[:, ::1], n[::1], n[:, ::1]
+f1, f2, d1, d2, d3, n1, n2 = x[::1], x[:, ::1], types.float64[::1], types.float64[:, ::1], types.float64[:, :, ::1], n[::1], n[:, ::1]
 i1, i2, h1, h2, u1, b1, b2 = (types.int32[::1], types.int32[:, ::1], types.int16[::1], types.int16[:, ::1], types.uint8[::1],
                               types.boolean[::1], types.boolean[:, ::1])
 
@@ -141,7 +142,7 @@ def compile_ahead(memory: float) -> None:
         kernel, kinds = kernels[names[0]]
         kernel.compile(kinds)
         workers = int(min(get_num_threads(), torch.get_num_threads(), _WORKERS, memory / _ROOM))
-        if kernel.stats.cache_hits or workers < 2 or not kernel.stats.cache_path:                                       # it was on disk, and so, most likely, are the others
+        if kernel.stats.cache_hits or memory < 2 * _ROOM or workers < 1 or not kernel.stats.cache_path:                 # it was on disk, or RAM is below two-process headroom
             return
         busy = os.path.join(kernel.stats.cache_path, "meridian.compiling")
         try:
@@ -1100,3 +1101,319 @@ def patch_grad_2d(Z: f2, W: f2, B: f2, inv_m: f2, sums: d1, out: f2, M: n):
             gx += w * dx
             gy += w * dy
         out[i, 0], out[i, 1] = gx * inv_m[i, 0], gy * inv_m[i, 0]
+
+
+# ---------------------------------------------------------------------------
+# Deterministic thread-independent CPU matrix multiply (A @ B.T)
+# ---------------------------------------------------------------------------
+
+@njit(cache=True, parallel=True, fastmath={"contract"}, error_model="numpy")
+def det_mm_f32(A: f2, BT: f2, out: f2):
+    """Exact thread-count-independent float32 A @ BT (BT contiguous D x M) with 4x32 SIMD FMA."""
+    N, D = A.shape
+    M = BT.shape[1]
+    n_blocks = (N + 31) // 32
+    for blk in prange(n_blocks):
+        i0 = blk * 32
+        i1 = min(i0 + 32, N)
+        acc0 = np.empty(32, dtype=np.float32)
+        acc1 = np.empty(32, dtype=np.float32)
+        acc2 = np.empty(32, dtype=np.float32)
+        acc3 = np.empty(32, dtype=np.float32)
+        j0 = 0
+        while j0 + 32 <= M:
+            i = i0
+            while i + 4 <= i1:
+                for c in range(32):
+                    acc0[c] = F(0.0); acc1[c] = F(0.0); acc2[c] = F(0.0); acc3[c] = F(0.0)
+                for k in range(D):
+                    a0, a1, a2, a3 = A[i, k], A[i + 1, k], A[i + 2, k], A[i + 3, k]
+                    for c in range(32):
+                        b = BT[k, j0 + c]
+                        acc0[c] += a0 * b
+                        acc1[c] += a1 * b
+                        acc2[c] += a2 * b
+                        acc3[c] += a3 * b
+                for c in range(32):
+                    out[i, j0 + c] = acc0[c]
+                    out[i + 1, j0 + c] = acc1[c]
+                    out[i + 2, j0 + c] = acc2[c]
+                    out[i + 3, j0 + c] = acc3[c]
+                i += 4
+            while i < i1:
+                for c in range(32):
+                    acc0[c] = F(0.0)
+                for k in range(D):
+                    a0 = A[i, k]
+                    for c in range(32):
+                        acc0[c] += a0 * BT[k, j0 + c]
+                for c in range(32):
+                    out[i, j0 + c] = acc0[c]
+                i += 1
+            j0 += 32
+        if j0 < M:
+            for i in range(i0, i1):
+                for j in range(j0, M):
+                    s = F(0.0)
+                    for k in range(D):
+                        s += A[i, k] * BT[k, j]
+                    out[i, j] = s
+
+
+@njit(cache=True, parallel=True, fastmath={"contract"}, error_model="numpy")
+def det_mm_f64(A: d2, BT: d2, out: d2):
+    """Exact thread-count-independent float64 A @ BT (BT contiguous D x M) with 4x16 SIMD FMA."""
+    N, D = A.shape
+    M = BT.shape[1]
+    n_blocks = (N + 31) // 32
+    for blk in prange(n_blocks):
+        i0 = blk * 32
+        i1 = min(i0 + 32, N)
+        acc0 = np.empty(16, dtype=np.float64)
+        acc1 = np.empty(16, dtype=np.float64)
+        acc2 = np.empty(16, dtype=np.float64)
+        acc3 = np.empty(16, dtype=np.float64)
+        j0 = 0
+        while j0 + 16 <= M:
+            i = i0
+            while i + 4 <= i1:
+                for c in range(16):
+                    acc0[c] = 0.0; acc1[c] = 0.0; acc2[c] = 0.0; acc3[c] = 0.0
+                for k in range(D):
+                    a0, a1, a2, a3 = A[i, k], A[i + 1, k], A[i + 2, k], A[i + 3, k]
+                    for c in range(16):
+                        b = BT[k, j0 + c]
+                        acc0[c] += a0 * b
+                        acc1[c] += a1 * b
+                        acc2[c] += a2 * b
+                        acc3[c] += a3 * b
+                for c in range(16):
+                    out[i, j0 + c] = acc0[c]
+                    out[i + 1, j0 + c] = acc1[c]
+                    out[i + 2, j0 + c] = acc2[c]
+                    out[i + 3, j0 + c] = acc3[c]
+                i += 4
+            while i < i1:
+                for c in range(16):
+                    acc0[c] = 0.0
+                for k in range(D):
+                    a0 = A[i, k]
+                    for c in range(16):
+                        acc0[c] += a0 * BT[k, j0 + c]
+                for c in range(16):
+                    out[i, j0 + c] = acc0[c]
+                i += 1
+            j0 += 16
+        if j0 < M:
+            for i in range(i0, i1):
+                for j in range(j0, M):
+                    s = 0.0
+                    for k in range(D):
+                        s += A[i, k] * BT[k, j]
+                    out[i, j] = s
+
+
+@njit(cache=True, fastmath=False, error_model="numpy")
+def det_solve_f64(A_in: d2, B_in: d2):
+    """Exact thread-count-independent float64 dense solve A @ X = B (Gaussian elimination, partial pivoting)."""
+    n = A_in.shape[0]
+    m = B_in.shape[1]
+    A = A_in.copy()
+    X = B_in.copy()
+    for k in range(n):
+        piv = k
+        best = abs(A[k, k])
+        for i in range(k + 1, n):
+            v = abs(A[i, k])
+            if v > best:
+                best = v
+                piv = i
+        if piv != k:
+            for j in range(k, n):
+                tmp = A[k, j]; A[k, j] = A[piv, j]; A[piv, j] = tmp
+            for j in range(m):
+                tmp = X[k, j]; X[k, j] = X[piv, j]; X[piv, j] = tmp
+        diag = A[k, k]
+        if diag == 0.0:
+            return np.zeros((n, m), dtype=np.float64), True
+        inv_d = 1.0 / diag
+        for i in range(k + 1, n):
+            f = A[i, k] * inv_d
+            A[i, k] = 0.0
+            for j in range(k + 1, n):
+                A[i, j] -= f * A[k, j]
+            for j in range(m):
+                X[i, j] -= f * X[k, j]
+    for i in range(n - 1, -1, -1):
+        diag = A[i, i]
+        if diag == 0.0:
+            return np.zeros((n, m), dtype=np.float64), True
+        inv_d = 1.0 / diag
+        for j in range(m):
+            s = X[i, j]
+            for k in range(i + 1, n):
+                s -= A[i, k] * X[k, j]
+            X[i, j] = s * inv_d
+    return X, False
+
+
+@njit(cache=True, fastmath=False, error_model="numpy")
+def _tred2_tql2(A_in: d2, compute_vecs: types.boolean):
+    """Exact thread-count-independent symmetric eigendecomposition (Householder tred2 + implicit QL tql2)."""
+    n = A_in.shape[0]
+    z = np.empty((n, n), dtype=np.float64)
+    for i in range(n):
+        for j in range(n):
+            z[i, j] = 0.5 * (A_in[i, j] + A_in[j, i])
+    d = np.zeros(n, dtype=np.float64)
+    e = np.zeros(n, dtype=np.float64)
+    if n == 0:
+        return d, z
+    if n == 1:
+        d[0] = z[0, 0]
+        z[0, 0] = 1.0
+        return d, z
+
+    # Householder reduction to tridiagonal form (EISPACK tred2)
+    for i in range(n - 1, 0, -1):
+        l = i - 1
+        h = 0.0
+        scale = 0.0
+        if l > 0:
+            for k in range(l + 1):
+                scale += abs(z[i, k])
+            if scale == 0.0:
+                e[i] = z[i, l]
+            else:
+                inv_s = 1.0 / scale
+                for k in range(l + 1):
+                    z[i, k] *= inv_s
+                    h += z[i, k] * z[i, k]
+                f = z[i, l]
+                g = -math.sqrt(h) if f >= 0.0 else math.sqrt(h)
+                e[i] = scale * g
+                h -= f * g
+                z[i, l] = f - g
+                f = 0.0
+                for j in range(l + 1):
+                    if compute_vecs:
+                        z[j, i] = z[i, j] / h
+                    g = 0.0
+                    for k in range(j + 1):
+                        g += z[j, k] * z[i, k]
+                    for k in range(j + 1, l + 1):
+                        g += z[k, j] * z[i, k]
+                    e[j] = g / h
+                    f += e[j] * z[i, j]
+                hh = f / (h + h)
+                for j in range(l + 1):
+                    f = z[i, j]
+                    g = e[j] - hh * f
+                    e[j] = g
+                    for k in range(j + 1):
+                        z[j, k] -= (f * e[k] + g * z[i, k])
+        else:
+            e[i] = z[i, l]
+        d[i] = h
+
+    d[0] = 0.0
+    e[0] = 0.0
+    if compute_vecs:
+        for i in range(n):
+            l = i - 1
+            if d[i] != 0.0:
+                for j in range(l + 1):
+                    g = 0.0
+                    for k in range(l + 1):
+                        g += z[i, k] * z[k, j]
+                    for k in range(l + 1):
+                        z[k, j] -= g * z[k, i]
+            d[i] = z[i, i]
+            z[i, i] = 1.0
+            for j in range(l + 1):
+                z[j, i] = 0.0
+                z[i, j] = 0.0
+    else:
+        for i in range(n):
+            d[i] = z[i, i]
+
+    # Implicit QL algorithm with Wilkinson shift (EISPACK tql2)
+    for i in range(1, n):
+        e[i - 1] = e[i]
+    e[n - 1] = 0.0
+
+    for l in range(n):
+        iters = 0
+        while True:
+            m = l
+            while m < n - 1:
+                dd = abs(d[m]) + abs(d[m + 1])
+                if abs(e[m]) <= 2.220446049250313e-16 * dd:
+                    break
+                m += 1
+            if m == l or iters >= 60:
+                break
+            iters += 1
+            g = (d[l + 1] - d[l]) / (2.0 * e[l])
+            r = math.hypot(g, 1.0)
+            g = d[m] - d[l] + e[l] / (g + (r if g >= 0.0 else -r))
+            s = 1.0
+            c = 1.0
+            p = 0.0
+            for i in range(m - 1, l - 1, -1):
+                f = s * e[i]
+                b = c * e[i]
+                r = math.hypot(f, g)
+                e[i + 1] = r
+                if r == 0.0:
+                    d[i + 1] -= p
+                    e[m] = 0.0
+                    break
+                s = f / r
+                c = g / r
+                g = d[i + 1] - p
+                r = (d[i] - g) * s + 2.0 * c * b
+                p = s * r
+                d[i + 1] = g + p
+                g = c * r - b
+                if compute_vecs:
+                    for k in range(n):
+                        f = z[k, i + 1]
+                        z[k, i + 1] = s * z[k, i] + c * f
+                        z[k, i] = c * z[k, i] - s * f
+            if r == 0.0 and i >= l:
+                continue
+            d[l] -= p
+            e[l] = g
+            e[m] = 0.0
+
+    # Sort ascending by eigenvalue
+    for i in range(n - 1):
+        k = i
+        p = d[i]
+        for j in range(i + 1, n):
+            if d[j] < p:
+                k = j
+                p = d[j]
+        if k != i:
+            d[k] = d[i]
+            d[i] = p
+            if compute_vecs:
+                for j in range(n):
+                    p = z[j, i]; z[j, i] = z[j, k]; z[j, k] = p
+    return d, z
+
+
+@njit(cache=True, fastmath=False, error_model="numpy")
+def det_eigh_f64(A_in: d2):
+    return _tred2_tql2(A_in, True)
+
+
+@njit(cache=True, parallel=True, fastmath=False, error_model="numpy")
+def det_eigvalsh_batch_f64(A_batch: d3, out: d2):
+    """Parallel thread-count-independent symmetric eigenvalues over a batch (B, n, n)."""
+    B = A_batch.shape[0]
+    for b in prange(B):
+        d, _ = _tred2_tql2(A_batch[b], False)
+        for j in range(d.shape[0]):
+            out[b, j] = d[j]

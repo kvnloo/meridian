@@ -599,7 +599,12 @@ class PatchNormaliser:
         self.mass = self._per_patch(torch.ones(len(B), device=dev), n).clamp_min(1e-6)
         eye, m = torch.eye(n, device=dev, dtype=torch.float64), torch.diag(self.mass)
         S = between.double() + 1e-12 * eye
-        self.mix = torch.linalg.solve(m + (len(B) / n) * (eye - S / S.sum(1, keepdim=True)), m)
+        lhs = m + (len(B) / n) * (eye - S / S.sum(1, keepdim=True))
+        if dev.type == "cpu":
+            from ._cpu import det_solve
+            self.mix = det_solve(lhs, m)
+        else:
+            self.mix = torch.linalg.solve(lhs, m)
 
     def _per_patch(self, x, n, step: int = 1 << 20):
         if self.projection is not None:
@@ -611,8 +616,14 @@ class PatchNormaliser:
 
     def __call__(self, pot: torch.Tensor, step: int = 1 << 20) -> torch.Tensor:
         m = self.mass
-        mean = self.mix @ (self._per_patch(pot, len(m)) / m)
-        a = ((m / mean.clamp_min(1e-300)) @ self.mix / m).float()
+        p_vec = self._per_patch(pot, len(m)) / m
+        if pot.device.type == "cpu":
+            from ._cpu import mm_bt
+            mean = mm_bt(self.mix, p_vec.unsqueeze(0)).squeeze(1)
+            a = (mm_bt((m / mean.clamp_min(1e-300)).unsqueeze(0), self.mix.T.contiguous()).squeeze(0) / m).float()
+        else:
+            mean = self.mix @ p_vec
+            a = ((m / mean.clamp_min(1e-300)) @ self.mix / m).float()
         if self.projection is not None:
             out = torch.empty_like(pot)
             self.projection.spread(a, out, 0.0, 1.0)

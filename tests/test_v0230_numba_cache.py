@@ -61,3 +61,29 @@ def test_free_memory_reads_nested_cgroup_subpath_cpu(tmp_path):
         proc_cgroup_path=str(proc_cg),
     )
     assert abs(avail - 12 * 2**30) < 1024
+
+
+def test_cpu_init_parallel_runtime_guard_and_3d_warm_cache(tmp_path):
+    """Defensive _init_parallel_runtime_cpu() guard is idempotent and 3-D warm-cache runs cleanly across consecutive processes."""
+    from pathlib import Path
+    from meridian._cpu import _init_parallel_runtime_cpu
+    _init_parallel_runtime_cpu()
+    _init_parallel_runtime_cpu()
+
+    cache_dir = tmp_path / "nb_cache_3d"
+    cache_dir.mkdir()
+    src_root = str(Path(__file__).resolve().parents[1] / "src")
+    worker = (
+        f"import sys, numpy as np; sys.path.insert(0, {src_root!r}); "
+        "from meridian import MERIDIAN; "
+        "X = np.random.default_rng(0).standard_normal((200, 16)).astype(np.float32); "
+        "Y = MERIDIAN(device='cpu', n_components=3, seed=0, n_epochs=30).fit_transform(X); "
+        "assert Y.shape == (200, 3) and np.isfinite(Y).all()"
+    )
+    for step in range(2):
+        env = os.environ.copy()
+        env["NUMBA_CACHE_DIR"] = str(cache_dir)
+        env["NUMBA_NUM_THREADS"] = "2"
+        env["OMP_NUM_THREADS"] = "2"
+        p = subprocess.run([sys.executable, "-c", worker], env=env, capture_output=True, text=True, timeout=180)
+        assert p.returncode == 0, f"3-D warm-cache step {step} failed rc={p.returncode}: {p.stderr[-600:]}"
