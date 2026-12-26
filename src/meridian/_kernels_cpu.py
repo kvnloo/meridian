@@ -1,8 +1,9 @@
 """CPU twins of the CUDA kernels behind fits over every row.
 
 Such a fit runs the same code on both devices: `_opt_cuda._launch_ex` takes the CUDA kernel for tensors on a GPU, and for tensors on
-the CPU the function of the same name in this file. The arguments are the same and, up to rounding, so are the results. They do not
-depend on the number of threads: a sum that several threads add to is split into a fixed number of parts.
+the CPU the function of the same name in this file. The arguments are the same and, up to rounding, so are the results. The results of
+these functions do not depend on the number of threads: a sum that several threads add to is split into a fixed number of parts. What
+PyTorch and its linear algebra compute between two of them can differ in the last bits, and with it the map.
 """
 import contextlib
 import functools
@@ -35,13 +36,13 @@ if _NB_VER < (0, 61):
     _init_parallel_runtime()
 
 _ON = dict(cache=True, parallel=True, fastmath=_FAST, error_model="numpy")
-_PARTS = 64            # parts of a sum over rows
-_MIX = 7919            # a prime: block (j * _MIX) % n is the j-th to be done, so that every thread gets a mixture of light and heavy blocks
+_PARTS = 64            # parts of a sum over rows, at most
+_MIX = 7919            # a prime: block (j * _MIX) % n is the j-th to be done, so that every thread gets a mixture of light and heavy blocks; if it divides n, they are done in turn
 
 # The types that the kernels declare for their arguments: x is a float, n an integer, the others are arrays with one or two dimensions. An
 # argument that is missing comes as an empty array, so that every kernel is compiled once.
 x, n = types.float32, types.int64
-f1, f2, d1, d2, d3, n1, n2 = x[::1], x[:, ::1], types.float64[::1], types.float64[:, ::1], types.float64[:, :, ::1], n[::1], n[:, ::1]
+f1, f2, f3, d1, d2, d3, n1, n2 = x[::1], x[:, ::1], x[:, :, ::1], types.float64[::1], types.float64[:, ::1], types.float64[:, :, ::1], n[::1], n[:, ::1]
 i1, i2, h1, h2, u1, b1, b2 = (types.int32[::1], types.int32[:, ::1], types.int16[::1], types.int16[:, ::1], types.uint8[::1],
                               types.boolean[::1], types.boolean[:, ::1])
 
@@ -80,8 +81,7 @@ _tried = False
 
 def _needed() -> dict:
     """The kernels of a fit, those of `_cpu` that it calls included, and the types of their arguments."""
-    f3, n3, d = x[:, :, ::1], n[:, :, ::1], types.float64
-    others = {"_chart_cpu_2d": (f3, n3, f3, i1, f1), "_mesh_limits": (f2, d), "_update_nearest": (f2, f2, f1), "_accept_centers": (f2, f1, n1, d1, d)}
+    others = {"_update_nearest": (f2, f2, f1), "_accept_centers": (f2, f1, n1, d1, types.float64)}
     found = {name: (kernel, _declared(kernel)) for name, kernel in globals().items() if name[0] != "_" and hasattr(kernel, "py_func")}
     return found | {name: (getattr(_cpu, name), kinds) for name, kinds in others.items()}
 
@@ -375,13 +375,20 @@ def _dspline(f):
     return F(-0.5) * (F(1.0) - F(2.0) * f + f2), F(-2.0) * f + F(1.5) * f2, F(0.5) * (F(1.0) + F(2.0) * f - F(3.0) * f2), F(0.5) * f2
 
 
+@njit(inline="always")
+def _parts(N):
+    """The parts of a sum over N rows. Each has its own array of results, so that few rows are not worth many of them; their number does not depend on the threads."""
+    return min(_PARTS, 1 + N // 128)
+
+
 @njit(**_ON)
 def _strips(Y, is_far, x0, ih, G, N):
     """The rows inside the mesh by strips of at least four mesh lines with about equally many rows. A row reaches no further than
     the next strip, so that every other strip can be filled at the same time."""
-    line, count = np.empty(N, np.int16), np.zeros((_PARTS, G), np.int64)
-    for p in prange(_PARTS):
-        for i in range(N * p // _PARTS, N * (p + 1) // _PARTS):
+    parts = _parts(N)
+    line, count = np.empty(N, np.int16), np.zeros((parts, G), np.int64)
+    for p in prange(parts):
+        for i in range(N * p // parts, N * (p + 1) // parts):
             c = -1 if is_far[i] else int((Y[i, 0] - x0) * ih)
             line[i] = c
             if c >= 0:
@@ -391,25 +398,25 @@ def _strips(Y, is_far, x0, ih, G, N):
     for c in range(G):
         strip[c] = n
         wide += 1
-        for p in range(_PARTS):
+        for p in range(parts):
             have += count[p, c]
         if wide >= 4 and have * _PARTS >= total and c < G - 1:
             n, wide, have = n + 1, 0, 0
     n += 1
-    at, begin, done = np.zeros((_PARTS, n), np.int64), np.zeros(n + 1, np.int64), 0
-    for p in range(_PARTS):
+    at, begin, done = np.zeros((parts, n), np.int64), np.zeros(n + 1, np.int64), 0
+    for p in range(parts):
         for c in range(G):
             at[p, strip[c]] += count[p, c]
     for t in range(n):
         begin[t] = done
-        for p in range(_PARTS):
+        for p in range(parts):
             here = at[p, t]
             at[p, t] = done
             done += here
     begin[n] = done
     order = np.empty(done, np.int64)
-    for p in prange(_PARTS):
-        for i in range(N * p // _PARTS, N * (p + 1) // _PARTS):
+    for p in prange(parts):
+        for i in range(N * p // parts, N * (p + 1) // parts):
             c = line[i]
             if c >= 0:
                 t = strip[c]
@@ -961,15 +968,16 @@ def patch_pull(Y: f2, Z: f2, var: f1, q: f1, code: u1, base: n1, comp_row: i1, f
 
 @njit(**_ON)
 def component_sums(sums: f2, comp_row: i1, total: d2, N: n, nc: n):
-    part = np.zeros((_PARTS, nc, 4))
-    for p in prange(_PARTS):
+    parts = _parts(N)
+    part = np.zeros((parts, nc, 4))
+    for p in prange(parts):
         s = part[p]
-        for i in range(N * p // _PARTS, N * (p + 1) // _PARTS):
+        for i in range(N * p // parts, N * (p + 1) // parts):
             c = comp_row[i]
             if c >= 0:
                 for t in range(4):
                     s[c, t] += float(sums[i, t])
-    for p in range(_PARTS):
+    for p in range(parts):
         total += part[p]
 
 
@@ -1007,10 +1015,11 @@ def patch_change(A: f2, B: f2, row: i1, Z: f2, var: f1, q: f1, code: u1, base: n
 @njit(**_ON)
 def _patch_sums(Y, idx, B, N, M, K, D):
     """Per patch: sums of w y, of w |y|^2 and of w over its rows."""
-    part = np.zeros((_PARTS, M, D + 2))
-    for p in prange(_PARTS):
+    parts = _parts(N)
+    part = np.zeros((parts, M, D + 2))
+    for p in prange(parts):
         s = part[p]
-        for i in range(N * p // _PARTS, N * (p + 1) // _PARTS):
+        for i in range(N * p // parts, N * (p + 1) // parts):
             y2 = 0.0
             for d in range(D):
                 y2 += float(Y[i, d]) * float(Y[i, d])
@@ -1021,7 +1030,7 @@ def _patch_sums(Y, idx, B, N, M, K, D):
                 s[l, D] += w * y2
                 s[l, D + 1] += w
     total = np.zeros((M, D + 2))
-    for p in range(_PARTS):
+    for p in range(parts):
         total += part[p]
     return total
 
@@ -1417,3 +1426,432 @@ def det_eigvalsh_batch_f64(A_batch: d3, out: d2):
         d, _ = _tred2_tql2(A_batch[b], False)
         for j in range(d.shape[0]):
             out[b, j] = d[j]
+
+
+@njit(**_ON)
+def nearest_in_tree(Q: f2, S: f2, code: n1, order: n1, low: f1, ranks: i1, after: n1, out: i2, M: n, N: n, dim: n, k: n, m: n, width: n, depth: n, leaf: n, span: x, slack: x):
+    parts, blocks, own = 1 << dim, (M + 63) // 64, len(Q) == 0
+    if own:
+        Q = S
+    for j in prange(blocks):
+        block = j * _MIX % blocks if blocks % _MIX else j
+        best, gap = np.empty(k, F), np.empty(150, F)
+        ids, lo, hi, level, cell = np.empty(k, np.int64), np.empty(150, np.int64), np.empty(150, np.int64), np.empty(150, np.int64), np.empty((150, 3), np.int64)
+        start, away, corner = np.empty(9, np.int64), np.empty(8, F), np.empty(3, np.int64)
+        for i in range(64 * block, min(64 * block + 64, M)):
+            best[:], ids[:] = np.inf, N
+            lo[0], hi[0], level[0], gap[0], top = 0, N, 0, F(0.0), 1
+            cell[0] = 0
+            while top > 0:
+                top -= 1
+                if gap[top] > best[k - 1]:
+                    continue
+                a, b, l = lo[top], hi[top], level[top]
+                if b - a <= leaf or l == depth:
+                    for p in range(a, b):
+                        if own and p == i:
+                            continue
+                        d = F(0.0)
+                        for c in range(dim):
+                            e = Q[i, c] - S[p, c]
+                            d += e * e
+                        if d > best[k - 1] or (d == best[k - 1] and p > ids[k - 1]):
+                            continue
+                        s = k - 1
+                        while s > 0 and (best[s - 1] > d or (best[s - 1] == d and ids[s - 1] > p)):
+                            best[s], ids[s] = best[s - 1], ids[s - 1]
+                            s -= 1
+                        best[s], ids[s] = d, p
+                    continue
+                shift = dim * (depth - l - 1)
+                first = (code[a] >> (shift + dim)) << dim
+                h = F(np.ldexp(span, -(l + 1)))
+                for c in range(dim):
+                    corner[c] = 2 * cell[top, c]
+                start[0], start[parts] = a, b
+                for z in range(1, parts):
+                    u, v, key = start[z - 1], b, (first + z) << shift
+                    while u < v:
+                        mid = u + (v - u) // 2
+                        if code[mid] < key:
+                            u = mid + 1
+                        else:
+                            v = mid
+                    start[z] = u
+                for z in range(parts):
+                    away[z] = F(0.0)
+                    for c in range(dim):
+                        y = low[c] + h * F(corner[c] + ((z >> c) & 1))
+                        e = max(max(y - Q[i, c], Q[i, c] - y - h) - slack, F(0.0))
+                        away[z] += e * e
+                for _ in range(parts):
+                    z = 0
+                    for o in range(1, parts):
+                        if away[o] > away[z]:
+                            z = o
+                    if start[z + 1] > start[z] and away[z] <= best[k - 1]:
+                        lo[top], hi[top], level[top], gap[top] = start[z], start[z + 1], l + 1, away[z]
+                        for c in range(dim):
+                            cell[top, c] = corner[c] + ((z >> c) & 1)
+                        top += 1
+                    away[z] = F(-1.0)
+            for s in range(m):
+                out[order[i] if own else i, s] = order[ids[ranks[s]]]
+
+
+@njit(**_ON)
+def rank_forces(Y: f2, T: i2, W: i2, ladder: i2, share: f1, rank: i1, weight: f1, g: f2, radius: f1, lack: f1, N: n, first: n, m: n, w: n, near: n, sizes: n, middle: n, entropy: x):
+    parts = min(16, _parts(N))                                                           # every part adds to a map of its own
+    part = np.zeros((parts, N, 2), F)
+    for a in prange(parts):
+        add = part[a]
+        s, back, d, dx, dy, pull, p, t, inverse, held, id_ = np.empty(w, F), np.empty(w, F), np.empty(m, F), np.empty(m, F), np.empty(m, F), np.empty(m, F), np.empty(m, F), np.empty(m, F), np.empty(sizes, F), np.empty(sizes, F), np.empty(w, np.int64)
+        for i in range(N * a // parts, N * (a + 1) // parts):
+            x0, y0 = Y[first + i, 0], Y[first + i, 1]                                    # the rows before `first` stay where they are
+            for q in range(w):
+                j = W[i, q]
+                ex, ey = x0 - Y[j, 0], y0 - Y[j, 1]
+                e2, c = max(ex * ex + ey * ey, F(1e-30)), q
+                if q < near:
+                    while c > 0 and s[c - 1] > e2:
+                        s[c], id_[c] = s[c - 1], id_[c - 1]
+                        c -= 1
+                s[c], id_[c], back[q] = e2, j, F(0.0)
+            for z in range(sizes):
+                mean = F(0.0)
+                for q in range(ladder[z, 1], ladder[z, 2]):
+                    mean += np.log(s[q])
+                mean /= F(ladder[z, 2] - ladder[z, 1])
+                inverse[z], held[z] = np.exp(-mean), F(0.0)
+                if z == middle:
+                    radius[i] = np.exp(F(0.5) * mean)
+            for q in range(m):
+                j = T[i, q]
+                dx[q], dy[q] = x0 - Y[j, 0], y0 - Y[j, 1]
+                d[q], pull[q] = max(dx[q] * dx[q] + dy[q] * dy[q], F(1e-30)), F(0.0)
+            for z in range(sizes):
+                size, inv, c = ladder[z, 0], inverse[z], 0
+                while c < m and rank[c] <= size:
+                    c += 1
+                for q in range(c):
+                    u = d[q] * inv
+                    p[q], t[q] = share[z] * weight[q], F(4.0) / (u + F(2.0) + F(1.0) / u)
+                e = size
+                while e > 0:
+                    if e & 1:
+                        for q in range(c):
+                            p[q] *= t[q]
+                    for q in range(c):
+                        t[q] *= t[q]
+                    e >>= 1
+                total = F(0.0)
+                for q in range(c):
+                    pull[q] += p[q]
+                    total += p[q]
+                if z == middle and len(lack):                                            # the place has less room than it had: the edge of this disc is pushed out as well
+                    mean = lack[first + i]
+                    for q in range(size):
+                        mean += lack[id_[q]]
+                    total += max(mean, F(0.0)) / F(1 + size)
+                if size == 1:
+                    total += entropy
+                b = total / F(ladder[z, 2] - ladder[z, 1])
+                for q in range(ladder[z, 1], ladder[z, 2]):
+                    back[q] += b
+            fx, fy = F(0.0), F(0.0)
+            for q in range(m):
+                j, f = T[i, q], pull[q] / d[q]
+                fx += f * dx[q]
+                fy += f * dy[q]
+                if j >= first:
+                    add[j - first, 0] -= f * dx[q]
+                    add[j - first, 1] -= f * dy[q]
+            for q in range(w):
+                j, f = id_[q], back[q] / s[q]
+                ex, ey = f * (x0 - Y[j, 0]), f * (y0 - Y[j, 1])
+                fx -= ex
+                fy -= ey
+                if j >= first:
+                    add[j - first, 0] += ex
+                    add[j - first, 1] += ey
+            add[i, 0] += fx
+            add[i, 1] += fy
+    blocks = (N + 4095) // 4096
+    for block in prange(blocks):
+        for a in range(parts):
+            for i in range(4096 * block, min(4096 * block + 4096, N)):
+                g[i, 0] += part[a, i, 0]
+                g[i, 1] += part[a, i, 1]
+
+
+@njit(**_ON)
+def rank_step(Y: f2, g: f2, radius: f1, N: n, typical: x, rate: x):
+    for i in prange(N):
+        unit = min(radius[i], typical)
+        a, b = g[i, 0] * unit, g[i, 1] * unit
+        step = rate * unit / (F(1.0) + np.sqrt(a * a + b * b))
+        Y[i, 0] -= step * a
+        Y[i, 1] -= step * b
+        g[i, 0] = g[i, 1] = F(0.0)
+
+
+@njit(inline="always")
+def _gap2(A, i, B, j, dim):
+    s = F(0.0)
+    for c in range(dim):
+        e = A[i, c] - B[j, c]
+        s += e * e
+    return s
+
+
+@njit(inline="always")
+def _apart(y, P, a, r2, dim):
+    s = 0.0
+    for c in range(dim):
+        e = y[c] - P[a, c]
+        s += e * e
+    return max(s / r2[a], 1e-30)
+
+
+@njit(inline="always")
+def _kept(y, P, w, r2, half, m, dim):
+    """Twice the number of the m neighbours P that a row at y can expect to keep."""
+    s = 0.0
+    for a in range(m):
+        s += w[a] * math.erfc(half * math.log(_apart(y, P, a, r2, dim)))
+    return s
+
+
+@njit(**_ON)
+def climb(Y: f2, radius2: f1, spacing: f1, listed: f1, idx: n2, d: f2, out: f2, origin: f2, copy: f1, near: f1, M: n, N: n, k: n, dim: n, steps: n, plain: n, width: x):
+    blocks, half = (M + 63) // 64, 0.5 * math.sqrt(width)
+    for turn in prange(blocks):
+        block = turn * _MIX % blocks if blocks % _MIX else turn
+        P, y, z = np.empty((k, dim), F), np.empty(dim), np.empty(dim)
+        w, r2, apart, value = np.empty(k, F), np.empty(k, F), np.empty(k, F), np.empty(k)
+        for i in range(64 * block, min(64 * block + 64, M)):
+            m = 0
+            for a in range(k):
+                m += np.isfinite(d[i, a])
+            blind = m == 0
+            first, usual, m, fitted = 0, F(0.0), 0, False
+            for a in range(k):
+                j = idx[i, a]
+                e = d[i, a]
+                if not blind and not np.isfinite(e):
+                    continue
+                for c in range(dim):
+                    P[m, c] = Y[j, c]
+                r2[m], apart[m], w[m] = radius2[j], (F(k) / (F(k) + listed[j])) ** F(0.85), e
+                old = j < N
+                if m == 0 or e < w[first] or (e == w[first] and (old if old != fitted else P[m, 0] < P[first, 0])):
+                    first, usual, fitted = m, spacing[j], old
+                m += 1
+            least = w[first]
+            near[i] = least
+            if blind:
+                copy[i] = F(0.0)
+            elif least > F(0.0):
+                copy[i] = np.exp(-F(k) * (least / usual) * (least / usual)) if usual > F(0.0) else F(0.0)
+            else:
+                copy[i] = F(1.0)
+            for c in range(dim):
+                origin[i, c] = P[first, c]
+            for a in range(m):
+                q = F(1.0) if blind else least / w[a] if least > F(0.0) else F(w[a] == F(0.0))
+                w[a] = apart[a] * q * q
+            if m > 1:
+                for a in range(m):
+                    q = 0
+                    for b in range(m):
+                        if b != a:
+                            apart[q] = _gap2(P, a, P, b, dim)
+                            q += 1
+                    median = np.sort(apart[:m - 1])[(m - 2) // 2]
+                    if median > F(1.17549435e-38):
+                        r2[a] = min(r2[a], median)
+            best, part = -1.0, 1.0
+            for a in range(m):
+                for c in range(dim):
+                    y[c] = P[a, c]
+                value[a] = _kept(y, P, w, r2, half, m, dim)
+                best = max(best, value[a])
+            at = -1
+            for a in range(m):
+                if value[a] >= (1.0 - 1e-5) * best and (at < 0 or P[a, 0] < P[at, 0]):
+                    at = a
+            for c in range(dim):
+                y[c] = P[at, c]
+            now = value[at]
+            for _ in range(steps):
+                total, edge = 0.0, 0.0
+                z[:] = 0.0
+                for a in range(m):
+                    u = _apart(y, P, a, r2, dim)
+                    l = half * math.log(u)
+                    e = w[a] * math.exp(-l * l)
+                    g = e / (u * r2[a])
+                    edge += e
+                    total += g
+                    for c in range(dim):
+                        z[c] += g * (P[a, c] - y[c])
+                if not edge > 1e-7 * now:
+                    break
+                for c in range(dim):
+                    z[c] = y[c] + part * z[c] / total
+                then = _kept(z, P, w, r2, half, m, dim)
+                if then > now:
+                    now = then
+                    for c in range(dim):
+                        y[c] = z[c]
+                else:
+                    part *= 0.5
+            for _ in range(plain):
+                total = 0.0
+                z[:] = 0.0
+                for a in range(m):
+                    q = 1.0 / (1.0 + _apart(y, P, a, r2, dim))
+                    g = w[a] * q * q / r2[a]
+                    total += g
+                    for c in range(dim):
+                        z[c] += g * (P[a, c] - y[c])
+                if total > 0.0 and np.isfinite(total):
+                    for c in range(dim):
+                        y[c] += z[c] / total
+            for c in range(dim):
+                out[i, c] = y[c] + copy[i] * (origin[i, c] - y[c]) if plain else y[c]
+
+
+@njit(inline="always")
+def _factor(A, ridge, k):
+    """Cholesky factor of A + ridge in the lower triangle of A. No pivot is smaller than the ridge, but for rounding."""
+    for a in range(k):
+        for e in range(a + 1):
+            s = A[a, e] + (ridge if a == e else F(0.0))
+            for q in range(e):
+                s -= A[a, q] * A[e, q]
+            A[a, e] = np.sqrt(max(s, ridge)) if a == e else s / A[e, e]
+
+
+@njit(inline="always")
+def _solve(A, S, k, m):
+    for a in range(k):
+        for c in range(m):
+            s = S[a, c]
+            for q in range(a):
+                s -= A[a, q] * S[q, c]
+            S[a, c] = s / A[a, a]
+    for a in range(k - 1, -1, -1):
+        for c in range(m):
+            s = S[a, c]
+            for q in range(a + 1, k):
+                s -= A[q, a] * S[q, c]
+            S[a, c] = s / A[a, a]
+
+
+@njit(**_ON)
+def row_distances(x: f2, X: f2, ids: n2, out: d2, pairs: n, N: n, k: n, D: n, at: n, to: n, down: n, across: n):
+    for i in prange(pairs // k):
+        for a in range(k):
+            j, total = ids[i, a], 0.0
+            v = X[j] if j < N else x[j - N]
+            for c in range(D):
+                t = np.float64(x[i, c]) - np.float64(v[c])
+                total += t * t
+            out[i, a] = total
+
+
+@njit(**_ON)
+def row_products(x: f2, X: f2, ids: n2, weight: f2, reach: f1, out: f3, M: n, N: n, k: n, first: n, D: n, at: n, to: n, down: n, across: n):
+    wide, blocks = 256, (M + 15) // 16
+    for block in prange(blocks):
+        u = np.empty((k + 1, wide), F)
+        for i in range(16 * block, min(16 * block + 16, M)):
+            twice = F(2.0) / reach[i]
+            out[i] = F(0.0)
+            for b in range(0, D, wide):
+                m = min(wide, D - b)
+                u[k] = F(0.0)
+                for a in range(k):
+                    j, w = ids[i, a], weight[i, a]
+                    v = X[j] if j < N else x[j - N]
+                    for c in range(m):
+                        u[a, c] = (F(0.5) * v[b + c] - F(0.5) * x[first + i, b + c]) * twice
+                        u[k, c] -= w * u[a, c]
+                for a in range(k):
+                    h = np.sqrt(weight[i, a])
+                    for c in range(m):
+                        u[a, c] = h * (u[a, c] + u[k, c])
+                    for e in range(a + 2):
+                        q, s = k if e > a else e, F(0.0)
+                        for c in range(m):
+                            s += u[a, c] * u[q, c]
+                        out[i, a, q] += s
+            for a in range(k):
+                for e in range(a):
+                    out[i, e, a] = out[i, a, e]
+
+
+@njit(**_ON)
+def chart(products: f3, weight: f2, reach: f1, near: f1, Y: f2, ids: n2, origin: f2, copy: f1, out: f2, gram: f3, M: n, k: n, dim: n):
+    blocks = (M + 63) // 64
+    for turn in prange(blocks):
+        block = turn * _MIX % blocks if blocks % _MIX else turn
+        G, H, V, S = np.empty((k, k), F), np.empty((k, k), F), np.empty((k, dim), F), np.empty((k, dim), F)
+        h, w, mean = np.empty(k, F), np.empty((k, 1), F), np.empty(dim, F)
+        for i in range(64 * block, min(64 * block + 64, M)):
+            trace, squares, spread = F(0.0), F(0.0), F(0.0)
+            for a in range(k):
+                squares += weight[i, a] * weight[i, a]
+                h[a] = np.sqrt(weight[i, a])
+                trace += products[i, a, a]
+                for e in range(a + 1):
+                    G[a, e] = products[i, a, e]
+            for c in range(dim):
+                mean[c] = F(0.0)
+                for a in range(k):
+                    mean[c] += h[a] * h[a] * Y[ids[i, a], c]
+                for a in range(k):
+                    V[a, c] = h[a] * (Y[ids[i, a], c] - mean[c])
+                    S[a, c] = V[a, c]
+            for a in range(k):
+                w[a, 0] = F(0.0)
+                for c in range(dim):
+                    w[a, 0] += (out[i, c] - mean[c]) * V[a, c]
+                for e in range(a + 1):
+                    s = F(0.0)
+                    for c in range(dim):
+                        s += V[a, c] * V[e, c]
+                    H[a, e] = s
+                spread += H[a, a]
+            if F(1e-4) * spread > F(1.17549435e-38):
+                _factor(H, F(1e-4) * spread, k)
+                _solve(H, w, k, 1)
+            else:
+                w[:] = F(0.0)
+            ridge, own, away = trace * squares, F(1.0) - copy[i], near[i] / reach[i]
+            flat = not ridge > F(1.17549435e-38) or not np.isfinite(ridge)
+            share = F(0.0) if flat else F(1.0) / (F(1.0) + away * away * squares / trace)
+            if flat:
+                for c in range(dim):
+                    out[i, c] = copy[i] * origin[i, c] + own * out[i, c]
+                if len(gram) > 0:
+                    for c in range(dim):
+                        for e in range(dim):
+                            gram[i, c, e] = F(0.0)
+                continue
+            _factor(G, ridge, k)
+            _solve(G, S, k, dim)
+            for c in range(dim):
+                step = F(0.0)
+                for a in range(k):
+                    step += S[a, c] * (products[i, a, k] + ridge * w[a, 0])
+                out[i, c] = copy[i] * origin[i, c] + own * (out[i, c] + share * (mean[c] - out[i, c] + step))
+            if len(gram) > 0:
+                f = own * share / reach[i]
+                for c in range(dim):
+                    for e in range(dim):
+                        s = F(0.0)
+                        for a in range(k):
+                            s += S[a, c] * (V[a, e] - ridge * S[a, e])
+                        gram[i, c, e] = f * f * s

@@ -10,6 +10,7 @@ import math
 
 import torch
 
+from ._apart import nearest_first
 from ._opt_cuda import _launch_ex
 from ._list_search import _SCAN, _strict_fp32_matmul, exhaustive_ids, scan_lists
 from .primitives import _bisect_gaussian_shell, calibrate_local_affinities, far_norm_threshold
@@ -308,14 +309,7 @@ class ListSearch:
         if len(short):  # selected lists hold fewer than k rows; compare with all rows
             ends = self.ends.new_tensor([0, len(self.X)])
             ids[short] = scan_lists(self.X, Q[short], tab.new_zeros((len(short), 1)), ends, k, _SEARCH, x2_cache=self._x2_cache) if Q.is_cuda else self._among_all(Q[short], k)[0]
-        # Public distances use the same final norm and reference-id tie rule as before.
-        ids = ids.sort(dim=1).values
-        d = Q.new_empty((len(Q), k))
-        step = max(1, (1 << 27) // (k * Q.shape[1]))
-        for a in range(0, len(Q), step):
-            d[a:a + step] = (Q[a:a + step, None] - self.X[ids[a:a + step]]).norm(dim=2)
-        d, at = d.sort(dim=1, stable=True)
-        return ids.gather(1, at), d
+        return nearest_first(Q, self.X, ids.sort(dim=1).values, k)                       # equally near ones by their ids
 
     def _scan_on_cpu(self, Q: torch.Tensor, tab: torch.Tensor, k: int) -> torch.Tensor:
         """What scan_lists returns on a GPU: the k nearest rows in the lists of tab by double distances, equal ones by id; -1 where there are fewer.

@@ -369,21 +369,11 @@ def test_extreme_ood_k1_ift_and_calibrate_local_affinities_scale_invariance():
     assert torch.isfinite(nov_v_m).all() and torch.isfinite(sup_v_m).all()
     assert torch.equal(nov_v_m[:1], nov_v_n) and torch.equal(sup_v_m[:1], sup_v_n)
 
-    # Near-duplicate & extreme-scale row isolation in _sensitivity (plus coincident-pair finiteness)
-    from meridian.ood import _sensitivity
-    places_s = torch.tensor([[[0.0, 0.0], [1.0, 0.0]]], dtype=torch.float32)
-    r2_s = torch.tensor([[1.0, 1.0]], dtype=torch.float32)
-    w_s = torch.tensor([[1.0, 1.0]], dtype=torch.float32)
-    feats_s = torch.tensor([[[0.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]]], dtype=torch.float32)
-    y_s = torch.tensor([[0.1, 0.0]], dtype=torch.float32)
-    g_tiny = _sensitivity(y_s, places_s, r2_s, w_s, torch.tensor([[1e-9, 0.0, 0.0, 0.0]]), feats_s, torch.tensor([[1e-9, 1.0]]))
-    assert torch.isfinite(g_tiny).all()
-    # Two near-coincident rows at d=1e-25 sitting at distinct places must stay finite in float32 (no Inf/NaN eigvalsh!)
-    g_coinc = _sensitivity(y_s, places_s, r2_s, w_s, torch.tensor([[1e-25, 0.0, 0.0, 0.0]]), feats_s, torch.tensor([[1e-25, 1e-25]]))
-    assert torch.isfinite(g_coinc).all() and torch.isfinite(torch.linalg.eigvalsh(g_coinc)).all()
-    # Per-row isolation with x_mix = [1e-9, 1e35]
-    x_mix = torch.tensor([[1e-9, 0.0, 0.0, 0.0], [1e35, 0.0, 0.0, 0.0]], dtype=torch.float32)
-    d_mix = torch.tensor([[1e-9, 1.0], [1e35, 1e35]], dtype=torch.float32)
-    g_mix = _sensitivity(y_s.expand(2, -1), places_s.expand(2, -1, -1), r2_s.expand(2, -1), w_s.expand(2, -1), x_mix, feats_s.expand(2, -1, -1), d_mix)
-    assert torch.isfinite(g_mix).all()
-    assert torch.equal(g_mix[:1], g_tiny)
+    # The slope of a place stays finite at near copies and at huge rows, and one row does not change another
+    from meridian._place import FinishedMap
+    done = FinishedMap(torch.tensor([[0.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]]), torch.tensor([[0.0, 0.0], [1.0, 0.0]]), torch.ones(2), torch.ones(2), 2)
+    slope = lambda x, d: done.place(torch.tensor(x), torch.tensor([[0, 1]] * len(x)), torch.tensor(d), 5, gram=True)[1]
+    near, coincident = slope([[1e-9, 0.0, 0.0, 0.0]], [[1e-9, 1.0]]), slope([[1e-25, 0.0, 0.0, 0.0]], [[1e-25, 1e-25]])
+    assert torch.isfinite(near).all() and torch.isfinite(torch.linalg.eigvalsh(coincident)).all()
+    both = slope([[1e-9, 0.0, 0.0, 0.0], [1e35, 0.0, 0.0, 0.0]], [[1e-9, 1.0], [1e35, 1e35]])
+    assert torch.isfinite(both).all() and torch.equal(both[:1], near)

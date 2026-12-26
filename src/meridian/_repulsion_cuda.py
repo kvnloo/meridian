@@ -29,7 +29,7 @@ _SIZES = {
     "cpu": tuple(sorted(f * 2**a for a in range(4, 13) for f in (1, 3, 5) if 64 <= f * 2**a <= _MAX_MESH)),
 }
 _POINT = {"cuda": 2.0, "cpu": 0.5}
-_START = {"cuda": 3e7, "cpu": 3e4}
+_START = {"cuda": 3e7, "cpu": 5e5}
 
 _SRC = r"""
 // Subtract a common float32 origin first. This keeps a narrow cloud at

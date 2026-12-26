@@ -21,6 +21,7 @@ def test_v0180_ood_multi_outlier_median_scale():
             Y_far = np.column_stack([np.full(n_far, 100.0), np.arange(n_far, dtype=np.float32)]).astype(np.float32)
             Y_ref = np.vstack([Y_tight, Y_far])
             X_ref = rng.normal(0.0, 1.0, (15, 8)).astype(np.float32)
+            X_ref /= np.linalg.norm(X_ref, axis=1, keepdims=True)                         # all at the distance 1 of the query
             q_idx = torch.arange(15, dtype=torch.long).unsqueeze(0)
             q_d = torch.ones((1, 15), dtype=torch.float32)
             ood_st = fit_ood_state(torch.randint(0, 15, (15, 14)), torch.rand(15, 14) + 0.5)
@@ -43,6 +44,7 @@ def test_v0180_ood_multi_outlier_median_scale():
     Y_far5 = np.column_stack([np.full(5, 100.0), np.arange(5, dtype=np.float32)]).astype(np.float32)
     Y_ref500 = np.vstack([Y_rare, Y_far5, Y_main])
     X_ref500 = rng.normal(0.0, 1.0, (500, 8)).astype(np.float32)
+    X_ref500 /= np.linalg.norm(X_ref500, axis=1, keepdims=True)
     q_idx500 = torch.arange(15, dtype=torch.long).unsqueeze(0)
     q_d500 = torch.ones((1, 15), dtype=torch.float32)
     ood_st500 = fit_ood_state(torch.randint(0, 500, (500, 14)), torch.rand(500, 14) + 0.5)

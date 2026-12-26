@@ -40,14 +40,16 @@ def test_partial_fit_frozen_zero_ref_drift_and_finite():
 
 
 def test_partial_fit_frozen_cuda_large_batch_uses_fft2d_not_rff(monkeypatch):
+    """Beyond the rows whose pairs are summed one by one, the push of the new rows on each other comes from the mesh, every third epoch anew."""
     if not torch.cuda.is_available():
         pytest.skip("CUDA unavailable")
-    import meridian._incremental as inc_mod
     import meridian._nd as nd_mod
+    import meridian._relax as relax_mod
+    import meridian.primitives as mesh_mod
 
     fft_calls = [0]
     rff_calls = [0]
-    orig_fft = inc_mod.fft_cauchy_repulsion_2d
+    orig_fft = mesh_mod.fft_cauchy_repulsion_2d
     orig_rff = nd_mod.rff_cauchy_repulsion_nd
 
     def spy_fft(*args, **kwargs):
@@ -58,7 +60,8 @@ def test_partial_fit_frozen_cuda_large_batch_uses_fft2d_not_rff(monkeypatch):
         rff_calls[0] += 1
         return orig_rff(*args, **kwargs)
 
-    monkeypatch.setattr(inc_mod, "fft_cauchy_repulsion_2d", spy_fft)
+    monkeypatch.setattr(mesh_mod, "fft_cauchy_repulsion_2d", spy_fft)
+    monkeypatch.setattr(relax_mod, "_EXACT", 1024)
     monkeypatch.setattr(nd_mod, "rff_cauchy_repulsion_nd", spy_rff)
 
     rng = np.random.default_rng(19)
@@ -68,7 +71,7 @@ def test_partial_fit_frozen_cuda_large_batch_uses_fft2d_not_rff(monkeypatch):
     Y0 = m.embedding_.copy()
     m.partial_fit(X1, freeze_reference=True, n_update_epochs=6)
     assert np.array_equal(m.embedding_[: len(X0)], Y0)
-    assert fft_calls[0] == 6, f"Expected 6 fft_cauchy_repulsion_2d calls on CUDA M=1200, got {fft_calls[0]}"
+    assert fft_calls[0] == 3, f"Expected 3 fft_cauchy_repulsion_2d calls on CUDA for M=1200 and 6 epochs, got {fft_calls[0]}"
     assert rff_calls[0] == 0, f"Unexpected rff_cauchy_repulsion_nd calls on 2D CUDA: {rff_calls[0]}"
 
 

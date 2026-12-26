@@ -21,6 +21,7 @@ import warnings
 import numpy as np
 import torch
 
+from ._apart import nearest_first
 from ._macro import macro_target, pair_scale
 from ._metrics import (
     _center_rows,
@@ -36,7 +37,7 @@ from ._metrics import (
     validate_metric,
 )
 from .geodesic import compute_developable_macro_metric
-from .ood import fit_ood_state, fit_open_space, map_radius2, place_queries_with_diagnostics
+from .ood import fit_ood_state, fit_open_space, place_queries_with_diagnostics
 from .primitives import (
     build_soft_barycenter_weights,
     burer_monteiro_init,
@@ -773,11 +774,12 @@ def _run_optimization(
                 R_l = torch.sqrt((diff_l * diff_l).sum(dim=-1) + 1e-6)
                 A_l = torch.sqrt(R_l + 1e-2)
                 mf = B_mask.to(torch.float32)
-                cnt_m = mf.sum().clamp_min(1.0)
-                mu_a = (A_l * mf).sum() / cnt_m
+                _ms = (lambda t: t.sum()) if is_cuda else __import__("meridian._cpu", fromlist=["det_sum"]).det_sum
+                cnt_m = _ms(mf).clamp_min(1.0)
+                mu_a = _ms(A_l * mf) / cnt_m
                 A_c = (A_l - mu_a) * mf
-                sig_a = torch.sqrt((A_c * A_c).sum() / cnt_m + 1e-12)
-                r_c = ((A_c * B_tgt).sum() / cnt_m) / sig_a
+                sig_a = torch.sqrt(_ms(A_c * A_c) / cnt_m + 1e-12)
+                r_c = (_ms(A_c * B_tgt) / cnt_m) / sig_a
                 w_l = (-(B_tgt - r_c * (A_c / sig_a)) * mf / cnt_m) / (2.0 * A_l * (R_l + 1e-2))
                 g_pt = (w_l.unsqueeze(-1) * diff_l).sum(dim=1)
             elif is_cuda and g_pt_buf is not None and (lmc_grad_bal_cuda(Y.contiguous(), Y_lm, B_tgt_T, sums3, g_pt_buf, w_row=mass_pt, b_col=True) if B_tgt_T is not None else lmc_grad_bal_cuda(Y.contiguous(), Y_lm, B_tgt, sums3, g_pt_buf, w_row=mass_pt)):
@@ -1076,7 +1078,7 @@ class MERIDIAN:
         if dev.type == "cuda":
             from ._allrows import kernel_sources
             from ._cuda import compile_ahead
-            compile_ahead(torch.cuda.current_device() if dev.index is None else dev.index, kernel_sources())
+            compile_ahead(torch.cuda.current_device() if dev.index is None else dev.index, kernel_sources(N, self.n_neighbors))
             raw_free = torch.cuda.mem_get_info(dev)[0]
             free = raw_free + torch.cuda.memory_reserved(dev) - torch.cuda.memory_allocated(dev)
         else:
@@ -1442,6 +1444,7 @@ class MERIDIAN:
             # 3. Single-pass developable-sheet Gauss metric (with exact algebraic short-circuit)
             d_z0 = None
             alpha_pt = None
+            charts = ()
             if self.use_geodesic and out_dim == 2:
                 # The smallest fragment of a patch that counts is 4 rows; of more than 200,000 rows, the same share.
                 fragments = dict(min_fragment=max(4, math.ceil(N / 50_000)), on_device=True) if all_rows else {}
@@ -1451,6 +1454,7 @@ class MERIDIAN:
                 sp_c = geo_diag.pop("_split_centroids", None)
                 sp_a = geo_diag.pop("_split_assign", None)
                 d_z0 = geo_diag.pop("_D_z0", None)
+                charts = geo_diag.pop("_charts", ())
                 if alpha_geo > 0.0:
                     if sp_c is not None and sp_a is not None:
                         macro_centroids = sp_c
@@ -1505,7 +1509,7 @@ class MERIDIAN:
             # When geodesic.py replaced ambient distances with non-Euclidean geodesic distances
             # (alpha_geo > 0), classical MDS on D^2 can fold a sheet in the presence of far blobs;
             # 40 mass-weighted SMACOF steps on D_scaffold (small macro graph, ~2 ms) yield a metric-faithful start.
-            if alpha_geo > 0.0 and self.init == "pca" and D_scaffold.shape[0] >= 4:
+            if alpha_geo > 0.0 and not all_rows and self.init == "pca" and D_scaffold.shape[0] >= 4:
                 with torch.no_grad():
                     M_s = D_scaffold.shape[0]
                     ws = lm_mass / lm_mass.sum().clamp_min(1e-12)
@@ -1568,7 +1572,7 @@ class MERIDIAN:
 
         if all_rows and start is None:
             from ._allrows import stress_layout
-            Z0 = stress_layout(D_scaffold, lm_mass, Z0)
+            Z0 = stress_layout(D_scaffold, lm_mass, Z0, charts if comp == 0.0 else ())
         with torch.no_grad():
             if start is not None:
                 Y = torch.as_tensor(start, device=dev, dtype=torch.float32)[row_of if first is None else first[row_of]]
@@ -1598,7 +1602,7 @@ class MERIDIAN:
 
             pop_state = None
             if all_rows:
-                from ._allrows import typical_group
+                from ._allrows import linked_reach, typical_group
                 from ._population import spectral_component_partition
                 between = graph.patch_weights(lm_idx[:, 0], M_macro, keep=is_cuda)
                 if is_cuda:
@@ -1606,7 +1610,11 @@ class MERIDIAN:
                     if pages is None:
                         graph.p = graph.p.cpu()
                 levels = spectral_component_partition(None, None, None, lm_idx, N, M_macro, k_knn=k_eff, out_dim=out_dim, patch_w=between)
-                typical = typical_group(levels, lm_idx[:, 0].long(), M_macro)
+                # A group is torn under a kernel wider than itself: the first kernel stays one level of links, a factor 4, below the typical one. The patches of a
+                # finished map keep their arrangement.
+                patch = lm_idx[:, 0].long()
+                widest = min(N / M_macro if start is not None else linked_reach(between, patch, Z0), 0.25 * typical_group(levels, patch, M_macro))
+                del patch
             if use_global:
                 D_macro_fit = D_macro
                 med_d_macro_fit = med_d_macro
@@ -1701,11 +1709,13 @@ class MERIDIAN:
                             ord_f = torch.argsort(vals_f)
                             rk_f = torch.empty_like(vals_f)
                             rk_f[ord_f] = torch.linspace(0.0, 1.0, vals_f.numel(), device=dev, dtype=torch.float32)
-                            rk_f = (rk_f - rk_f.mean()) / rk_f.std().clamp_min(1e-6)
+                            _dm = (lambda t: t.mean()) if is_cuda else __import__("meridian._cpu", fromlist=["det_mean"]).det_mean
+                            _ds = (lambda t: t.std()) if is_cuda else __import__("meridian._cpu", fromlist=["det_std"]).det_std
+                            rk_f = (rk_f - _dm(rk_f)) / _ds(rk_f).clamp_min(1e-6)
                             raw_f = torch.sqrt(vals_f + 1e-6)
-                            raw_f = (raw_f - raw_f.mean()) / raw_f.std().clamp_min(1e-6)
+                            raw_f = (raw_f - _dm(raw_f)) / _ds(raw_f).clamp_min(1e-6)
                             comb_f = (1.0 - high_dim) * raw_f + high_dim * rk_f
-                            comb_f = (comb_f - comb_f.mean()) / comb_f.std().clamp_min(1e-6)
+                            comb_f = (comb_f - _dm(comb_f)) / _ds(comb_f).clamp_min(1e-6)
                             B_tgt.reshape(-1)[idx_f] = comb_f
                         B_tgt = B_tgt.contiguous()
 
@@ -1737,61 +1747,62 @@ class MERIDIAN:
             ramp_steps = min(50.0, max(5.0, 0.15 * max(1, n_total - n_early)))
             if all_rows:
                 from ._allrows import optimize_all_rows
-                if is_cuda:
-                    from ._affine import AffineRows, materialize, upload_packed
+                from ._ranks import ascend, kept_ranks
+                known = graph.k
+                ranks = kept_ranks(k_eff, known)[0]
+                how = dict(
+                    widest=widest, between=between, lm_idx=lm_idx.int() if is_cuda else lm_idx, B_vals=B_vals, lm_mass=lm_mass, targets=pop_state,
+                    patch_terms=(W_p, Bp_mat, inv_m_norm) if has_patch else None,
+                    gamma=float(self.gamma_macro), n_epochs=n_total, seed=int(self.seed), grid_size=self.grid_size, length=n_epochs,
+                )
+                lm_idx = how["lm_idx"]
+                if pages is not None:
+                    from ._stream import close_graph, close_links
+                    del row_list, first, macro_assign, pop_state
+                    reference = X_t.source.host
+                    aside = None
+                    close_graph(graph, pages)
+                    close_links(links, pages)
+                    Y = pages.solve(optimize_all_rows)(Y, graph, links, **how)
+                    near = graph.idx
+                    del how, graph, links
+                    Y = ascend(Y, near, k_eff, known, n_total if n_epochs is None else n_epochs, pages)
+                    del near
+                    pages.finish(X_t.source)
+                elif is_cuda:
+                    from ._affine import AffineRows, materialize
                     from ._edge_storage import compress
                     compact = isinstance(X_t, AffineRows)
-                    if pages is not None:
-                        from ._stream import close_graph, close_links
-                        lm_idx = lm_idx.int()
-                        del row_list, first, macro_assign
-                        reference = X_t.source.host
-                        aside = None
-                        close_graph(graph, pages)
-                        close_links(links, pages)
-                        solve_fn = pages.solve(optimize_all_rows)
-                    else:
-                        ref_src_rows = (row_of if first is None else first[row_of]).to(torch.int32).cpu()
-                        saved = (X_src, ref_src_rows.numpy(), X_t.shift.cpu(), X_t.scale) if compact else X_t.cpu()
-                        aside = [saved, row_of.cpu(), None if copy_of is None else copy_of.cpu()]
-                        del saved, X_t, row_of, row_list, first, copy_of, macro_assign
-                        lm_idx = lm_idx.int()
-                        graph.p = graph.p.to(dev)
-                        graph.symmetrise()
-                        graph.p = None
-                        graph.held()
-                        compress(graph)
-                        if links.levels:
-                            links.to = links.to.to(dev)
-                            links._reverse()
-                            links.compact()
-                        solve_fn = optimize_all_rows
-                    with materialize(None if aside is None else aside[0]) as ready:
-                        Y = solve_fn(
-                            Y, graph, links, typical=typical, between=between, lm_idx=lm_idx, B_vals=B_vals, lm_mass=lm_mass, targets=pop_state,
-                            patch_terms=(W_p, Bp_mat, inv_m_norm) if has_patch else None,
-                            gamma=float(self.gamma_macro), n_epochs=n_total, seed=int(self.seed), grid_size=self.grid_size, warm=start is not None, length=n_epochs,
-                        )
-                    if pages is not None:
-                        del ready, graph, links, pop_state
-                        pages.finish(X_t.source)
-                    else:
-                        reference = ready.result() if compact else aside[0]
-                        del ready, graph, links, pop_state
-                        X_t = upload_packed(*aside[0], dev) if compact else reference.to(dev)
-                        row_of = aside[1].to(dev)
-                        copy_of = None if aside[2] is None else aside[2].to(dev)
-                        aside[0] = reference
+                    ref_src_rows = (row_of if first is None else first[row_of]).to(torch.int32).cpu()
+                    saved = (X_src, ref_src_rows.numpy(), X_t.shift.cpu(), X_t.scale) if compact else X_t.cpu()
+                    aside = [saved, row_of.cpu(), None if copy_of is None else copy_of.cpu()]                    # not needed on the device until the map is done
+                    del saved, X_t, row_of, row_list, first, copy_of, macro_assign, pop_state
+                    near = graph.idx[:, ranks].cpu()                                     # before the graph is packed
+                    graph.p = graph.p.to(dev)
+                    graph.symmetrise()
+                    graph.p = None
+                    graph.held()
+                    compress(graph)
+                    if links.levels:
+                        links.to = links.to.to(dev)
+                        links._reverse()
+                        links.compact()
+                    with materialize(aside[0]) as ready:
+                        Y = optimize_all_rows(Y, graph, links, **how)
+                        del how, graph, links
+                        Y = ascend(Y, near.to(dev), k_eff, known, n_total if n_epochs is None else n_epochs)
+                        if compact:
+                            aside[0] = ready.result()
+                    del ready, near
+                    row_of, copy_of = (t if t is None else t.to(dev) for t in aside[1:])
                 else:
-                    aside = [t if t is None else t.cpu() for t in (X_t, row_of, copy_of)]
-                    del knn_idx, X_t, row_of, row_list, first, copy_of, macro_assign
-                    Y = optimize_all_rows(
-                        Y, graph, links, typical=typical, between=between, lm_idx=lm_idx, B_vals=B_vals, lm_mass=lm_mass, targets=pop_state,
-                        patch_terms=(W_p, Bp_mat, inv_m_norm) if has_patch else None,
-                        gamma=float(self.gamma_macro), n_epochs=n_total, seed=int(self.seed), grid_size=self.grid_size, warm=start is not None, length=n_epochs,
-                    )
-                    del graph, links, pop_state
-                    X_t, row_of, copy_of = (t if t is None else t.to(dev) for t in aside)
+                    aside = [X_t, row_of, copy_of]
+                    near = knn_idx[:, ranks]
+                    del knn_idx, X_t, row_list, first, macro_assign, pop_state
+                    Y = optimize_all_rows(Y, graph, links, **how)
+                    del how, graph, links
+                    Y = ascend(Y, near, k_eff, known, n_total if n_epochs is None else n_epochs)
+                    del near
             else:
                 Y = _run_optimization(
                     Y=Y, N=N, out_dim=out_dim, dev=dev,
@@ -1808,14 +1819,18 @@ class MERIDIAN:
                 )
 
             # 7. Unified per-chart local intrinsic-dimension overlapping Morton chart polish
-            if not atlas and N >= 4 and X_t is not None:
+            if not atlas and not all_rows and N >= 4 and X_t is not None:
                 from ._charts import refine_on_device
                 Y = refine_on_device(X_t, Y, k_eff, steps=None, w_iso=None)
 
             B_vals_zf = (B_vals * mass_pt_t.unsqueeze(1)) if mass_pt_t is not None else B_vals
             Z_final = _compute_barycenters(Y, lm_idx, B_vals_zf, lm_mass)
             zn = (Z_final * Z_final).sum(dim=1)
-            zd = torch.sqrt(torch.clamp(zn.unsqueeze(1) + zn.unsqueeze(0) - 2.0 * (Z_final @ Z_final.T), min=0.0))
+            if Z_final.is_cuda:
+                zd = torch.sqrt(torch.clamp(zn.unsqueeze(1) + zn.unsqueeze(0) - 2.0 * (Z_final @ Z_final.T), min=0.0))
+            else:
+                from ._cpu import mm_bt
+                zd = torch.sqrt(torch.clamp(zn.unsqueeze(1) + zn.unsqueeze(0) - 2.0 * mm_bt(Z_final, Z_final), min=0.0))
             R0_final = float(torch.median(zd[zd > 1e-6]).item()) if (zd > 1e-6).any() else R0_init
 
         self._med_d_macro = med_d_macro
@@ -2009,9 +2024,12 @@ class MERIDIAN:
         if self._dev_cache is not None and self._dev_cache["dev"] == dev:
             return self._dev_cache
         self._ensure_ivf(dev)
-        if not hasattr(self, "_ood_state") or "null" not in self._ood_state:
-            self._rebuild_query_state(dev)
         is_pre = getattr(self, "metric", "euclidean") == "precomputed"
+        old = getattr(self, "_ood_state", {})
+        if "null" in old and "listed" not in old and self._X_ref is None:                # of a version that did not count it, and there are no features to count it from
+            self._ood_state = {**old, "listed": torch.ones_like(old["d_ref"])}
+        elif "null" not in old or ("listed" not in old and not getattr(self, "_is_atlas", False)):
+            self._rebuild_query_state(dev)
         sr = self._shift_ref.to(dev) if is_pre else self.__dict__.get("_shift_ref_cache")
         if sr is not None and sr.device != dev:
             sr = sr.to(dev)
@@ -2038,7 +2056,8 @@ class MERIDIAN:
             "ood_state": {k: (v.to(dev) if isinstance(v, torch.Tensor) else v) for k, v in self._ood_state.items()},
         }
         if not getattr(self, "_is_atlas", False):
-            st["r2_ref"] = map_radius2(st["Y_ref"], int(getattr(self, "_k_eff", min(self.n_neighbors, len(st["Y_ref"])))))
+            from ._place import FinishedMap
+            st["map"] = FinishedMap(st["X_ref"], st["Y_ref"], st["ood_state"]["d_ref"], st["ood_state"]["listed"], int(getattr(self, "_k_eff", min(self.n_neighbors, len(st["Y_ref"])))))
         if getattr(self, "_every_row", False):
             from ._graph_cuda import ListSearch
             st["row_search"] = ListSearch(st["X_ref"], st["ivf_a"], st["ivf_c"], self._n_probe_eff)
@@ -2141,11 +2160,12 @@ class MERIDIAN:
             search, at_once, place_chunk = st.get("row_search"), chunk_size, chunk_size
             if search is None:
                 def search(Q, k):
-                    return ivf_knn(st["X_ref"], st["ivf_c"], st["ivf_a"], k=k, n_probe=n_probe_eff, exclude_self=False, Q=Q)
+                    ids, _ = ivf_knn(st["X_ref"], st["ivf_c"], st["ivf_a"], k=k, n_probe=n_probe_eff, exclude_self=False, Q=Q)
+                    return nearest_first(Q, st["X_ref"], ids, k)
             else:
                 at_once = 1 << 18                                                        # one pass over the lists serves many queries
                 if not return_diagnostics:
-                    place_chunk = max(64, (1 << 26) // max(D * k, 2 * k * k))
+                    place_chunk = max(64, (1 << 26) // (2 * k * k))
             # Stream large/wide non-atlas query batches in memory-bounded chunks (never densify all at once!)
             q_chunk = min(M, max(64, min(at_once, (1 << 25) // max(D, 1))))
 

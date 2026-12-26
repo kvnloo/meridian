@@ -10,15 +10,15 @@ import pytest
 import torch
 
 from meridian import MERIDIAN
-from meridian.ood import map_radius2
+from meridian._map_tree import MapTree
 
 
 def test_v0200_map_radius2_and_online_512d():
-    """map_radius2 uses log-space lgamma so n_components >= 342 (e.g. 512) never raises OverflowError."""
+    """MapTree.radius2 uses log-space lgamma so n_components >= 342 (e.g. 512) never raises OverflowError."""
     rng = np.random.default_rng(0)
     for dim in (342, 512):
         Y = torch.from_numpy(rng.normal(size=(64, dim)).astype(np.float32))
-        r2 = map_radius2(Y, 15)
+        r2 = MapTree(Y).radius2(15)
         assert r2.shape == (64,)
         assert torch.isfinite(r2).all() and (r2 > 0).all()
 

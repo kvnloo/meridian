@@ -5,15 +5,15 @@ patch, so that groups need not all take the same room (see `PatchNormaliser`); t
 coarser scales (see `CoarseScales`); and the global-order terms, which correlate the distances between rows and patches.
 
 Schedule: the kernel at row i holds sum_j q_ij^2 rows, q = 1 / (1 + r^2); unlike sum_j q_ij this has no far-field part.
-The map starts small, under a kernel that holds as many rows as the first few patches, and grows until the kernel holds as
-many as the affinities do, so that every scale is arranged once, while the kernel is as wide as that scale. The count follows
-a geometric path at the median row, so that a group which no growth can thin out does not drive it. All the while
+The map starts small, under a kernel wide enough to put right what the start layout got wrong (see `linked_reach`), and grows
+until the kernel holds half a neighbourhood, so that every scale is arranged once, while the kernel is as wide as that scale.
+The count follows a geometric path at the median row, so that a group which no growth can thin out does not drive it. All the while
 - the neighbours pull with their full weight. What they leave of the push is shared equally by the global-order force
   and by links as long as the kernel (see `FarLinks`), because neighbours are all short and cannot answer a wide kernel;
 - the global-order force places single rows as far as the kernel does not resolve the patches, and whole patches once it
   does (see `GlobalOrder`);
 - pieces of the map jump along their links to places where the objective is lower (see `Moves`).
-At the end the kernel stays as wide as the affinities until the map has settled.
+At the end the kernel stays as it is until the map has settled. The neighbours themselves are put in order afterwards (see `_ranks`).
 
 The kernels are written in CUDA; on the CPU their twins in `_kernels_cpu` run instead.
 """
@@ -30,7 +30,6 @@ from ._scales import CoarseScales
 
 _W_GLOBAL = 4.8        # weight of the row-to-patch term
 _W_PATCH = 1.5         # weight of the patch-to-patch term
-_FIRST = 8.0           # patches under the kernel at the start
 _STAGES = 14           # n_epochs is the length of that many stages; in one of them the count falls by a factor 4
 _UPDATES = 5           # updates per stage, at least, of what changes slowly: the forces of the coarse scales and the normalisers of the push; twice as many of the global-order force
 _MOMENTUM = 0.8        # of a step, what goes on in the next one
@@ -66,22 +65,28 @@ extern "C" __global__ void step(float* __restrict__ Y, float* __restrict__ vel, 
 """
 
 
-def kernel_sources() -> list[tuple[str, bool]]:
-    """Source and fast_math of the CUDA kernels behind a fit over every row."""
-    from . import _charts_cuda, _far_links, _graph_cuda, _moves, _opt_cuda, _repulsion_cuda, _targets_cuda
+def kernel_sources(N: int, k: int) -> list[tuple[str, bool]]:
+    """Source and fast_math of the CUDA kernels behind a fit over N rows with k neighbours, and behind the places of new rows on its map."""
+    from . import _far_links, _graph_cuda, _map_tree, _moves, _opt_cuda, _place, _ranks, _repulsion_cuda, _targets_cuda
     from ._cuda import _SELECT
 
-    fast = [_repulsion_cuda._SRC, _charts_cuda._SOURCE, _graph_cuda._SRC, _far_links._SRC, _targets_cuda._SRC, _SRC,
+    sizes, columns, _ = _ranks.ladder(N, k, min(4 * k, N - 1))
+    fast = [_repulsion_cuda._SRC, _graph_cuda._SRC, _far_links._SRC, _targets_cuda._SRC, _SRC,
             _opt_cuda._BARY_MOM_SRC, _opt_cuda._BARY_REDUCE_SRC, _opt_cuda._BARY_SPREAD_SRC, _opt_cuda._PATCH_GRAD_2D_SRC]
-    return [(s, True) for s in fast] + [(s, False) for s in (_graph_cuda._SEARCH, _far_links._SRC, _moves._SRC, _SELECT)]
+    exact = [_graph_cuda._SEARCH, _far_links._SRC, _moves._SRC, _SELECT] + ([_ranks.source(sizes, columns), _map_tree.source(2)] if sizes else [])
+    return [(s, True) for s in fast] + [(s, False) for s in exact + _place.kernel_sources(N, min(k, N - 1))]
 
 
 @torch.no_grad()
-def stress_layout(D, mass, Z, n_iter: int = 200):
+def stress_layout(D, mass, Z, charts=(), n_iter: int = 200):
     """Start layout of the patches: minimise sum_ij m_i m_j (1 - |z_i - z_j| / D_ij)^2 by majorisation, from Z.
 
     Every distance counts by its relative error, so separate groups are laid out correctly inside and not
     only placed correctly; the two main axes of all distances would shrink their insides to points.
+
+    charts: (patches, places) of sheets that lie flat already. The main axes of a map with several sheets show each
+    of them from the edge, and a line unfolds to either side, here to this and there to that: the sheet would be twisted,
+    which nothing in the plane can undo. So every sheet enters as a whole, turned to where its patches lie.
     """
     like, (D, mass, Z) = Z, (t.double().to("cpu" if len(Z) <= 128 else Z.device) for t in (D, mass, Z))                  # small matrices take less time on the CPU
     is_cpu = (like.device.type == "cpu")
@@ -98,6 +103,12 @@ def stress_layout(D, mass, Z, n_iter: int = 200):
     z = z + 1e-3 * z.square().sum(1).mean().sqrt() * noise                                       # separates patches that coincide in Z
     r = torch.cdist(z, z, compute_mode="donot_use_mm_for_euclid_dist") if is_cpu else torch.cdist(z, z)
     z = z * ((det_sum(WD * r) / det_sum(W * r.square()).clamp_min(1e-300)) if is_cpu else ((WD * r).sum() / (W * r.square()).sum().clamp_min(1e-300)))
+    for of, chart in charts:
+        of, chart = torch.as_tensor(of, device=z.device).long(), torch.as_tensor(chart, device=z.device).double()
+        w = m[of, None] / (det_sum(m[of]) if is_cpu else m[of].sum())
+        here, chart = (w * z[of]).sum(0), chart - (w * chart).sum(0)
+        U, _, V = torch.linalg.svd((w * chart).T @ (z[of] - here))
+        z[of] = here + chart @ (U @ V)
     for i in range(n_iter):
         r_cur = torch.cdist(z, z, compute_mode="donot_use_mm_for_euclid_dist") if is_cpu else torch.cdist(z, z)
         B = -WD / r_cur.clamp_min(1e-12)
@@ -133,6 +144,21 @@ def typical_group(levels, patch, n_patch: int) -> float:
         size += w * total.index_add(0, group, rows * (w > 0.0))[group]
         rest -= w
     return float((size + rest.clamp_min(0.0) * N).float()[patch].median())
+
+
+def linked_reach(between, patch, Z) -> float:
+    """Rows that lie as near to a patch, on the start layout Z of the patches, as one that it is linked with: geometric mean over the links.
+
+    This is how far a kernel must reach to bring together what belongs together. Where the data fit into the plane, linked patches lie side by side and
+    hardly any other is as near; where they do not, the start layout is wrong over long distances, and only a wide kernel can put it right.
+    """
+    Z = Z.double()
+    distance = torch.cdist(Z, Z)
+    order = distance.argsort(1)
+    within = torch.empty_like(distance).scatter_(1, order, torch.bincount(patch, minlength=len(Z)).double()[order].cumsum(1))
+    links = between.double().clone().fill_diagonal_(0.0)
+    total = float(links.sum())
+    return math.exp(float((links * within.clamp_min(1.0).log()).sum()) / total) if total > 0.0 else float(len(patch))
 
 
 class GlobalOrder:
@@ -212,11 +238,10 @@ def _run(name, tensors, scalars, n):
 
 
 @torch.no_grad()
-def optimize_all_rows(Y, graph, links, *, typical, between, lm_idx, B_vals, lm_mass, targets, patch_terms, gamma, n_epochs, seed, grid_size=None,
-                      warm=False, length=None):
-    """Return the optimised (N, 2) map. Y: start map; graph: SharedNeighborGraph; links: FarLinks; typical: see typical_group; between: sums of the
-    affinities between patches; targets: PatchTargets or None; warm: Y is a finished map, whose patches keep their arrangement; length: number of
-    epochs of the whole run, instead of n_epochs for _STAGES stages."""
+def optimize_all_rows(Y, graph, links, *, widest, between, lm_idx, B_vals, lm_mass, targets, patch_terms, gamma, n_epochs, seed, grid_size=None, length=None):
+    """Return the optimised (N, 2) map. Y: start map; graph: SharedNeighborGraph; links: FarLinks; widest: rows that the first kernel holds; between:
+    sums of the affinities between patches; targets: PatchTargets or None; length: number of epochs of the whole run, instead of n_epochs for _STAGES
+    stages."""
     N, dev = len(Y), Y.device
     projection = None
     if dev.type == "cuda":
@@ -234,9 +259,6 @@ def optimize_all_rows(Y, graph, links, *, typical, between, lm_idx, B_vals, lm_m
     lr = max(N / 12.0, 1.0)
     stable = N / (2.0 * lr)                                                              # largest stable step over lr, at attraction 1
 
-    # The start layout places patches, and the kernel starts wide enough to rearrange the next ones. But a group is torn under a kernel wider than
-    # itself, so the kernel stays a factor 4, one level of links, below the typical group.
-    widest = min((1.0 if warm else _FIRST) * N / len(lm_mass), 0.25 * typical)
     for _ in range(12):
         push(Y, count=True)
         count = max(float(_typical(push.held)), 1e-12)
@@ -244,11 +266,11 @@ def optimize_all_rows(Y, graph, links, *, typical, between, lm_idx, B_vals, lm_m
         if abs(shrink) < 0.02:
             break
         Y = Y * math.exp(min(max(shrink, -1.0), 1.0))
-    end = math.log(graph.held())
+    end = math.log(max(0.5 * links.k, 1.0))
     begin = max(math.log(count), end)
     stages = (begin - end) / math.log(4.0)
     stage = n_epochs / _STAGES if length is None else length / (stages + 1.0)
-    n_unfold, n_settle = max(1, round(stage * stages)), max(1, round(stage))
+    n_unfold, n_settle = max(1, round(stage * stages)), max(1, round(0.5 * stage))
     # A force that stays the same while the momentum forgets where it came from carries the map past its target: sheets tear. However long a stage
     # is, the global-order force is therefore renewed within the memory of the momentum, and the weaker ones within twice that.
     memory = 1.0 / (1.0 - _MOMENTUM)

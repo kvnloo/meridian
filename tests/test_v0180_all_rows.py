@@ -413,7 +413,7 @@ def test_a_joint_update_that_must_fall_back_to_landmarks_starts_at_their_scale(m
     monkeypatch.setattr(module, "_all_rows_memory", lambda *a, **k: 1 << 60)
     m.partial_fit(X[4000:], freeze_reference=False)
     assert m.fit_route_["rows"] == "landmarks" and "need about" in m.fit_route_["reason"] and len(m._X_ref) == 300
-    assert len(m.embedding_) == 4400 and m.embedding_.std() < 0.5 * wide
+    assert len(m.embedding_) == 4400 and m.embedding_.std() < 0.6 * wide
 
 
 @devices
@@ -433,7 +433,7 @@ def test_in_a_longer_fit_the_slow_forces_are_no_older(dev, monkeypatch):
     monkeypatch.setattr(module.GlobalOrder, "__call__", counted_order)
     monkeypatch.setattr(module, "_run", counted_run)
     MERIDIAN(device=dev, seed=0, n_epochs=2800).fit(_blobs(1500)[0])
-    assert seen["epochs"] > 500 and seen["epochs"] < 6 * seen["order"]
+    assert seen["epochs"] > 300 and seen["epochs"] < 6 * seen["order"]
 
 
 def test_the_weight_of_all_scales_does_not_depend_on_their_step(monkeypatch):

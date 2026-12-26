@@ -7,7 +7,7 @@ from ._edge_storage import _VIEWS, edges, outgoing, select
 from ._opt_cuda import _launch_ex
 
 _LARGEST = 8192
-_TRIES = 8
+_TRIES = 4
 _AT_ONCE = 1 << 20
 _JOIN = 16
 
@@ -131,7 +131,8 @@ class Moves:
         center = torch.zeros((P, 2), device=dev).index_add_(0, piece, Y) / size[:, None]
         spread = torch.zeros(P, device=dev).index_add_(0, piece, (Y - center.index_select(0, piece)).square().sum(1)) / size
         radius = (2.0 * spread + 1.0 / count).sqrt_()
-        free = (size <= min(count, _LARGEST)) & (size < N) & (torch.rand(P, device=dev, generator=gen) < 0.5)
+        free = (size <= min(count, _LARGEST)) & (size < N)
+        bold = torch.rand(P, device=dev, generator=gen) < 0.5                                    # two pieces must not swap places: the other half goes only to pieces that stay
         row = free.index_select(0, piece).nonzero().squeeze(1)
         n = len(row)
         if n == 0:
@@ -142,7 +143,7 @@ class Moves:
         renumber = torch.full_like(size, -1, dtype=torch.int32)
         renumber[active] = torch.arange(P, dtype=torch.int32, device=dev)
         piece = renumber.index_select(0, piece)
-        center, radius, size = center[active], radius[active], size[active]
+        center, radius, size, bold = center[active], radius[active], size[active], bold[active]
         del renumber, spread, free
 
         row = row[piece[row].argsort(stable=True)]
@@ -172,11 +173,12 @@ class Moves:
                     target = torch.where(torch.rand(n, device=dev, generator=gen) < far_mass / (1.0 + far_mass), other, target)
                     del level, other
                 ticket = (torch.randint(0, 1 << 31, (n,), device=dev, generator=gen) << 32) + torch.arange(n, device=dev)
-                ticket = torch.where(piece[target] != of, ticket, -1)
+                to = piece[target]                                                               # -1: a piece that stays
+                ticket = torch.where((to != of) & (bold[of] | (to < 0)), ticket, -1)
                 drawn = torch.full((P,), -1, device=dev, dtype=torch.int64).scatter_reduce_(0, of, ticket, "amax")
                 has[t] = drawn >= 0
                 target = target[(drawn & 0xFFFFFFFF).clamp_max_(n - 1)]
-                del ticket, drawn
+                del ticket, drawn, to
                 angle = 2.0 * torch.pi * torch.rand(total_pieces, device=dev, generator=gen)[active]
                 steps[t] = (Y.index_select(0, target) + radius[:, None] * torch.stack([angle.cos(), angle.sin()], 1) - center) * has[t][:, None]
             del center, radius, angle, target, active
@@ -216,11 +218,12 @@ class Moves:
                     target = torch.where(rand(m, n) < far_mass / (1.0 + far_mass), links.to[row, level * links.s + some(links.s)], target)
                     del level
                 ticket = (some(1 << 31) << 32) + torch.arange(n, device=dev)
-                ticket = torch.where(piece[target] != of, ticket, -1)
+                to = piece[target]
+                ticket = torch.where((to != of) & (bold[of] | (to < 0)), ticket, -1)
                 drawn = torch.full((m, P), -1, device=dev, dtype=torch.int64).scatter_reduce_(1, of.expand(m, n), ticket, "amax")
                 has[t:t + m] = drawn >= 0
                 target = target.gather(1, (drawn & 0xFFFFFFFF).clamp_max_(n - 1))
-                del ticket, drawn
+                del ticket, drawn, to
                 angle = 2.0 * torch.pi * rand(m, total_pieces)[:, active]
                 steps[t:t + m] = (Y[target] + radius[:, None] * torch.stack([angle.cos(), angle.sin()], 2) - center) * has[t:t + m, :, None]
             del center, radius, angle, target, active

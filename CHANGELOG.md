@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.23.0 — 2026-12-26
+
+### Added & Improved
+- **Multi-scale local-rank ascent and entropy-preserved spacing (`_ranks.py`, `_map_tree.py`):** Adds a multi-scale neighbor-recall ascent phase across scales 1 to 4k with a 0.001 map-entropy push and one-sided room preservation. On Open-20 (20 datasets × 3 seeds, NVIDIA L4), Recall@1 rises 0.4962 → **0.7909** (+29.5 pp, 20/20 up), Recall@15 rises 0.6320 → **0.6550** (+2.3 pp, 20/20 up), Label Purity rises 0.8683 → **0.8716**, mean wall time drops 1.532 → **1.275 s** (1.20× faster), and peak VRAM drops 198.5 → **194.0 MiB**. On Suite-71 (71 datasets × 3 seeds), all 6 tracked metrics improve simultaneously (Recall@1 0.4152 → **0.6927**, Recall@15 0.4834 → **0.4945**, Trust@15 0.9223 → **0.9236**, Global Spearman 0.7631 → **0.7637**, wall 1.609 → **1.429 s**, VRAM 379.7 → **378.8 MiB**).
+- **Collision-free out-of-sample placement and rest-calibrated frozen `partial_fit()` (`_place.py`, `_relax.py`):** Replaces the old out-of-sample placement power/width rule with hub-weighted regularized-beta recall maximization, local chart regression, and James-Stein rest calibration for frozen updates. On 250k/250k 50-D isotropic Gaussian inputs, exact float32 coordinate collisions drop **2,079 → 0** in `transform()` and **4,456 → 0** in frozen `partial_fit()`, spread ratio rises 0.6978 → **0.9029**, radial KS distance drops 3.76× (0.3241 → **0.0862**), wall time drops 2.40× (12.29 → **5.13 s**), VRAM drops 1,211 → **1,056 MiB**, and host RSS drops 5,404 → **5,322 MiB**.
+- **Real single-cell frozen `partial_fit()` gains:** Across 10 paired splits (6 random 80/20 splits across Cortex, Retina, PBMC 68k, Mixology 5cl, *C. elegans*, and *Arabidopsis*, plus 4 unseen-class holdouts on Cortex, PBMC 68k, Mixology 5cl, and *C. elegans*), frozen `partial_fit()` improves all 10/10 splits on within-batch Recall@15 (0.3834 → **0.4189**, +3.6 pp; unseen-class holdouts +2.7 to +7.9 pp), union Recall@1 (0.2482 → **0.5452**, +29.7 pp), and union Recall@15 (0.3874 → **0.4212**, +3.4 pp), with 0.0 reference drift, 0 duplicate placements, 1.31× faster mean wall time (1.010 → **0.769 s**), and lower VRAM (280.7 → **256.4 MiB**).
+- **In-place wide-feature scanning (`_apart.py`):** Streams wide-feature distance and chart products directly without redundant feature copies, cutting `transform()` peak VRAM 3.65× at D = 1024 (557.7 → **152.6 MiB**) and 2.21× at D = 4096 (1,302.1 → **590.4 MiB**, wall 0.260 → **0.235 s**).
+- **Precision and edge-case hardening:**
+  - Fixes `1e20` batch-outlier NaNs in `_place.py` / `_kernels_cpu.py` via per-row witness reach and zero-variance flat-chart guards (0/150 NaNs on both CPU and CUDA with 0.0 reference drift).
+  - Fixes 1-ULP within-batch search neighbor losses in `_ranks.py` and float64 OOD diagnostic precision (`score_ood` upper-tail divisor and direct-double `_distortion` in `ood.py`).
+  - Closes remaining disconnected `metric="precomputed"` CPU reductions and `Z_final` CPU matmul (`meridian.py`), maintaining exact **0.0** CPU determinism across T = 1, 4, and 8.
+
+### Trade-offs & Verification
+- **Honest trade-offs:** Open-20 Global Spearman moves slightly (0.7881 → 0.7854; Centroid Spearman 0.8720 → 0.8684; DEMaP 0.7039 → 0.7031). Single-fit L4 wall time on million-cell atlases rises 12–18% for the local-rank refinement pass (`hlca585k` 8.28 → 9.38 s, `lupus1p26m` 19.76 → 23.25 s, `brain1p3m` 20.31 → 22.80 s) while lifting Recall@1 by +14.8 to +23.9 pp and Recall@15 across all 3 atlases. On pure depth-only counts, peak 1,000×1,000 pixel occupancy rises slightly (Poisson const 3 → 5, grad 6 → 7, binary grad 191 → 242) with 0 false unrolls.
+- **Verification:** All 5 mandatory null classes pass with 0 false unrolls across depth, row/column shuffle, 5-seed stability, bidirectional role-swap, and 5k–100k structureless Gaussian/disc controls; 800/800 L4 GPU tests and full clean-sdist CPU tests pass with 0 failures; open non-derived constants remain documented in `docs/design-constants.md` (9 total).
+
 ## 0.22.1 — 2026-12-25
 
 ### Fixed

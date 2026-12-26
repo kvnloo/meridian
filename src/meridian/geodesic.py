@@ -775,6 +775,7 @@ def compute_developable_macro_metric(
     alpha_patch = np.zeros(M, dtype=np.float64)
     comp_diags: list[dict] = []
     full_smacof_Z: np.ndarray | None = None
+    charts: list = []                                                                    # (patches, places) of every flattened sheet
     Xp: np.ndarray | None = None
     ord_p: np.ndarray | None = None
     splits: np.ndarray | None = None
@@ -908,6 +909,7 @@ def compute_developable_macro_metric(
             D_out[np.ix_(ii, ii)] = (1.0 - a) * D_sub + a * Dz
             mu_c = (m_sub[:, None] * C_np[ii]).sum(axis=0, keepdims=True) / m_sub.sum()
             anchor[ii] = (1.0 - a) * C_np[ii] + a * mu_c
+            charts.append((ii, Z))
             if len(ii) == M:
                 z_full = np.empty((M, 2), dtype=np.float64)
                 z_full[ii] = Z
@@ -984,6 +986,7 @@ def compute_developable_macro_metric(
                     d2 = (xm * xm).sum(axis=1, keepdims=True) + c2_ks - 2.0 * (xm @ Ck.T)
                     asg_sel[sl] = np.argmin(d2, axis=1)
             C_np, D_out, anchor, alpha_patch, labels, asg = C_sel, D_sel, anc_sel, ap_sel, lab_sel, asg_sel
+            charts = [(ks_lut[ii], Z) for ii, Z in charts]
             full_smacof_Z = None
             n_comp = int(n_comp) + n_kp
         else:
@@ -1007,6 +1010,7 @@ def compute_developable_macro_metric(
         "alpha_patch": torch.as_tensor(alpha_patch, dtype=torch.float32),
         "components": sorted(comp_diags, key=lambda d: -d["mass"])[:6],
     }
+    diag["_charts"] = charts
     if did_split:
         diag["_split_centroids"] = torch.as_tensor(C_np, device=dev, dtype=dtype)
         diag["_split_assign"] = torch.as_tensor(asg, device=dev, dtype=torch.long)

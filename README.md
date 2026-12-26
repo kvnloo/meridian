@@ -1,4 +1,4 @@
-# MERIDIAN (meridian-embed 0.22.1)
+# MERIDIAN (meridian-embed 0.23.0)
 
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/meridian/blob/main/paper/MERIDIAN.pdf)
 [![PyPI](https://img.shields.io/pypi/v/meridian-embed.svg)](https://pypi.org/project/meridian-embed/)
@@ -8,7 +8,13 @@ https://github.com/user-attachments/assets/e0ce1ad6-e28f-4232-8fa7-b83f8a99a421
 
 **MERIDIAN** is a zero-tuning-knob manifold embedding library for tabular and single-cell data. It preserves local neighborhoods, unrolls curved manifolds without distorting flat clouds, and supports zero-drift out-of-sample `transform()` and streaming `partial_fit()` from small tables up to tens of millions of cells.
 
-In **0.22.1**, CPU `fit()`, `transform()`, `transform_with_diagnostics()`, and `partial_fit()` are bit-identical across thread counts (T = 1, 4, and 8; max diff 0.0 across 15/15 2-D and 3-D sets up to 100k rows plus 585k Lung T=4/8, vs. 0.86–2644.6 in 0.22.0), and `_cpu.py` adds a defensive `numba==0.60.0` runtime init guard. CUDA execution is unchanged from 0.22.0.
+In **0.23.0**, multi-scale local-rank ascent and rest-calibrated out-of-sample placement lift Recall@1 by **+15 to +29 pp** across Open-20 (1.20× faster), Suite-71 (1.13× faster), and million-cell atlases (+12–18% wall), cut 250k Gaussian duplicate collisions **2,079/4,456 → 0**, lift real single-cell frozen `partial_fit()` on 10/10 splits, cut wide-D VRAM 2.2×–3.7×, and keep 0.0 CPU determinism.
+
+![MERIDIAN 0.23.0 local neighbor order, out-of-sample duplicate elimination, and real single-cell frozen partial_fit gains](docs/meridian-v023-local-order-oos.png)
+
+*Paired NVIDIA L4 runs (0.22.1 vs. 0.23.0): Recall@1 rises +14.8 to +29.5 pp across Open-20 (0 duplicates), Suite-71, and million-cell atlases; 250k Gaussian collisions drop 2,079/4,456 → 0 (radial KS 3.76× lower, 2.40× faster); real single-cell frozen `partial_fit()` wins 10/10 splits while wide-feature `transform()` VRAM drops 2.2×–3.7×.*
+
+In **0.22.1**, CPU `fit()`, `transform()`, `transform_with_diagnostics()`, and `partial_fit()` became bit-identical across thread counts (T = 1, 4, and 8; 0.0 max diff on 15/15 2-D and 3-D sets plus 585k Lung T=4/8).
 
 In **0.22.0**, custom full-row CUDA operators sped up warm H100 atlases and extreme-edge runs 1.35×–3.58×, cut half-precision GPU VRAM up to 47%, and added host-backed GPU streaming past resident VRAM.
 
@@ -35,6 +41,26 @@ In **0.22.0**, custom full-row CUDA operators sped up warm H100 atlases and extr
 ![MERIDIAN 0.18.0 full-row CUDA megascale comparison](docs/meridian-v018-real-maps.png)
 
 *Full-row CUDA maps across 585k lung, 1.26M immune, 1.3M mouse brain, and 14.27M 607-species atlases.*
+
+## What Changed in 0.23.0 (Multi-Scale Local Order, Collision-Free Out-of-Sample & Faster Frozen `partial_fit()`)
+
+- **Multi-scale local-rank ascent (`_ranks.py`, `_map_tree.py`):** Raises neighbor recall across scales 1 to 4k with a 0.001 entropy push and one-sided room hold. Open-20 (3 seeds) Recall@1 jumps 0.4962 → **0.7909** (+29.5 pp, 20/20 up), Recall@15 rises 0.6320 → **0.6550** (20/20 up), wall drops 1.20×; Suite-71 improves all 6 metrics.
+- **Collision-free `transform()` & frozen `partial_fit()` (`_place.py`, `_relax.py`):** Hub-weighted beta-recall placement and James-Stein rest calibration eliminate 250k Gaussian duplicates (**2,079 → 0** in `transform()`, **4,456 → 0** in frozen `partial_fit()`), restore spread (0.6978 → **0.9029**), cut radial KS 3.76× (0.3241 → **0.0862**), and run 2.40× faster.
+- **Real single-cell splits & wide-D VRAM (`_apart.py`):** Across 10 random and unseen-class biological splits, frozen `partial_fit()` wins 10/10 splits (+3.6 pp within-batch R@15, +29.7 pp union R@1, 0.0 reference drift, 0 duplicates). In-place wide-feature scanning cuts `transform()` VRAM 3.65× at D = 1024 and 2.21× at D = 4096.
+- **Precision hardening & preserved 0.0 CPU determinism:** Fixes extreme 1e20 batch-outlier NaNs in `_place.py` (0/150 NaNs on CPU and CUDA), 1-ULP within-batch search losses, float64 OOD diagnostic rounding (`ood.py`), and disconnected `metric="precomputed"` CPU reductions (0.0 across T = 1, 4, and 8).
+
+| Paired L4 Benchmark (0.22.1 → 0.23.0) | Top-1 Recall | Recall@15 | Trust@15 / Spread | Global Sp / KS | Wall (s) | Peak VRAM (MiB) |
+|---|---:|---:|---:|---:|---:|---:|
+| **Open-20 (20 sets, 3 seeds)** | 0.4962 → **0.7909** | 0.6320 → **0.6550** | 0.9824 → **0.9825** | 0.7881 → 0.7854 | 1.532 → **1.275** | 198.5 → **194.0** |
+| **Suite-71 (71 sets, 3 seeds)** | 0.4152 → **0.6927** | 0.4834 → **0.4945** | 0.9223 → **0.9236** | 0.7631 → **0.7637** | 1.609 → **1.429** | 379.7 → **378.8** |
+| **Real Single-Cell Frozen Updates (10 splits)** | 0.2482 → **0.5452** | 0.3834 → **0.4189** | 0.8435 → **0.8450** (Pur) | 0.3874 → **0.4212** (Uni) | 1.010 → **0.769** | 280.7 → **256.4** |
+| **585k Human Lung (30-D, L4, 1 seed)** | 0.2893 → **0.5287** | 0.2776 → **0.2802** | 0.9713 → **0.9715** (T3k) | 0.6674 → **0.6709** | 8.28 → 9.38 | — |
+| **1.26M Human Immune (50-D, L4, 1 seed)** | 0.1433 → **0.2910** | 0.1273 → **0.1276** | 0.9547 → **0.9557** (T3k) | 0.9039 → 0.9026 | 19.76 → 23.25 | — |
+| **1.3M Mouse Brain (50-D, L4, 1 seed)** | 0.2270 → **0.4380** | 0.2107 → **0.2132** | 0.9587 → 0.9586 (T3k) | 0.9274 → **0.9277** | 20.31 → 22.80 | — |
+| **250k/250k 50-D Gaussian Frozen Update** | dups 4456 → **0** | tfm dups 2079 → **0** | 0.6978 → **0.9029** (Std) | 0.3241 → **0.0862** (KS) | 12.29 → **5.13** | 1211.4 → **1056.3** |
+| **Wide-D Transform (12k/4k, D=1024 / 4096)** | — | — | — | — | 0.260 → **0.235** (4096) | 557.7 → **152.6** / 1302.1 → **590.4** |
+
+*Honest trade-offs: Open-20 Global Spearman shifts slightly (0.7881 → 0.7854, Centroid Spearman 0.8720 → 0.8684, DEMaP 0.7039 → 0.7031), million-cell L4 single-fit time adds 12–18% for the multi-scale local-rank pass, and all 5 null classes pass with 0 false unrolls.*
 
 ## What Changed in 0.22.1 (Exact CPU Thread Determinism & Defensive Numba Guard)
 

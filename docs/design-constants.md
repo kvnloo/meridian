@@ -1,4 +1,4 @@
-# Principal Fixed Dimensionless Constants (MERIDIAN v0.22.0)
+# Principal Fixed Dimensionless Constants (MERIDIAN v0.23.0)
 
 MERIDIAN has **zero dataset-specific tuning knobs** (every dataset runs the same default call `MERIDIAN().fit_transform(X)`). Like every practical numerical algorithm, it retains a small set of fixed dimensionless structural and numerical constants. Below is an explicit audit of the principal fixed constants in `v0.16.1` (31 swept, derived, structural, edge-case, or opt-in; 21 documented without full 0.5×/2× GPU sweeps (including `perp_init` and `eps = 1e-6`), 13 of them medium-severity).
 
@@ -36,24 +36,26 @@ MERIDIAN has **zero dataset-specific tuning knobs** (every dataset runs the same
 
 ## 6. Online `transform()` & OOD Diagnostics (`ood.py`)
 
-### Where the reference is every fitted row (`place_among`, `map_radius2`)
-A new row goes to the maximum of `sum_j (s_j / d_j)^4 / (1 + |y - y_j|^2 / r_j^2)` over its k nearest fitted rows. Halved and doubled on 11 inputs (8 real data sets, 3 structureless ones; a quarter of the rows, at most 20,000, are new):
+### Where the reference is every fitted row (`FinishedMap.place` in `_place.py`)
+A new row goes to the place where it keeps the most of its k nearest fitted rows, the maximum of `sum_j w_j I(k, k; 1 / (1 + |y - y_j|^2 / R_j^2))`: the chance that it lies among the k nearest rows of neighbour j on the map, whose disc of k rows has the radius `R_j`. The regularised beta function is evaluated as `erfc` of the logarithm. From there a chart of the map, the linear regression of places on features over the `2 k` nearest fitted rows, moves the row as far as its features tell.
 
-| constant | value | real data: recall, label agreement | structureless 50-D Gaussian: unevenness of new rows (1 = even; 0.18.0: 108) |
-|---|---|---|---|
-| power of `s_j / d_j` | 4 | 0.480, 0.887 | 15 |
-| | 2 | 0.495, 0.888 | 46 |
-| | 8 | 0.452, 0.885 | 3 |
-| width of the kernel over `r_j` | 1 | 0.480, 0.887 | 15 |
-| | 1/2 | 0.461, 0.887 | 4 |
-| | 2 | 0.483, 0.888 | 48 |
-| rows used | k = 15 | 0.480, 0.887 | 15 |
-| | 8 | 0.465, 0.887 | 10 |
-| | 30 | 0.473, 0.889 | 36 |
-| steps | 10 | 0.480, 0.887 | 15 |
-| | 5 and 20 | 0.480, 0.887 | 15 |
+`w_j = (k / (k + N_j))^0.85 / d_j^2`, with `N_j` the number of rows that have j among their k nearest. The sweep covers 21 inputs with a tenth of the rows new (recall@15 0.460, label agreement 0.834); each cell gives the change of both.
 
-The number of steps is flat. The power (`4`) and the kernel width (`1`) trade recall for evenness: both stay open as non-derived constants, bringing MERIDIAN's total open non-derived constants from `7` to **`9`**. Infrastructure and numerical-safety constants on this route: tie-break tolerance `1e-5` in `place_among` (flat from `1e-7` to `1e-3`), Hessian eigenvalue floor `1e-6 * sum(a)` in `_sensitivity` (caps rare Jacobian spikes before full convergence), GPU-to-CPU query memory estimate `N * (4 * D + 110) + q_bytes + 3e8` (`0.3 GB` headroom) in `_query_device`, and `_ONE_MORE = 2e6` in `_graph_cuda.py` (selects between two equivalent exact-distance search kernels). Multi-outlier scale capping (`_cap_r2_by_neighbors`) uses the median squared map distance to the other `k - 1` query neighbours with zero new constants.
+| constant | value | half | twice | |
+|---|---|---|---|---|
+| power of the hub weight | 0.85 | +0.005, -0.007 | -0.008, -0.005 | **open**: at half, new rows of a 5,000-row Gaussian use 0.66 of its spread instead of 0.86 |
+| power of 1 / d | 2 | +0.000, -0.000 | -0.003, -0.003 | flat |
+| rows of a chart | 2 k, at most 32 | -0.007, -0.001 | -0.003, +0.000 | fewer are too few for the regression |
+| ridge of the regression | mean variance of the chart | -0.000, -0.003 | +0.001, -0.005 | flat |
+| ridge of the second regression, for the unexplained part (a tenth, ten times) | 1e-4 | +0.001, -0.001 | -0.000, -0.003 | flat |
+| distance at which a row counts as a copy | s_j / sqrt(k) | +0.000, -0.001 | -0.013, -0.007 | at twice, rows that are no copies are taken for some |
+| distance at which the step of the chart fades | spread of the chart | +0.001, -0.001 | +0.001, -0.000 | flat |
+| steps of the climb | 10 | -0.001, -0.001 | +0.000, -0.003 | flat |
+| width of the edge of a disc | k (derived) | -0.000, -0.002 | -0.000, -0.000 | flat |
+
+A new row that is far nearer to a fitted one than `s_j / sqrt(k)` is taken for the same observation. What is left of its offset can then be less than the last digit of a float32, and both share a place: in an even disc of 250,000 fitted and as many new rows this happens to 10 new ones, each some 200 times as near to a fitted row as usual.
+
+This replaces the power `4` and the kernel width `1` of 0.19.0. The climb runs in double precision, and a step counts only if it gains, so that rounding decides nothing. Ties go to the leftmost neighbour on the map.
 
 ### Where the reference is a set of landmarks (`place_among_landmarks`)
 - Smooth weighted-KDE mode initialization (`j* = argmax_j sum_l w_l / (1 + r_{jl}^2 / h^2)`) followed by Cauchy-IRLS on raw perplexity-calibrated weights (`n_newton = 10`) and dual `k x k` kernel-ridge Moving Least Squares with isotropic spectral ridge `lambda = tr(K) / k` and continuous 1-Lipschitz OOD attenuation `alpha_tan = 1 / (1 + d_min^2 / tr(K))`. Attenuated local Jacobian singular values (scaled by `alpha_tan`, zeroed where the local Gram trace is degenerate) are evaluated from the `out_dim x out_dim` dual Gram matrix without materializing `D x D`. Lazy open-space fallback is reserved strictly for edgeless `metric="precomputed"` query rows.
@@ -144,7 +146,7 @@ The number of steps is flat. The power (`4`) and the kernel width (`1`) trade re
 
 ### Fits over every row (`_allrows.py`, `_scales.py`, `_moves.py`, `_far_links.py`, `_graph_cuda.py`, `_repulsion_cuda.py`, `_targets_cuda.py`)
 
-47 constants were halved and doubled on 14 inputs, 17 of them also at 14.3M rows and on four uneven inputs. 9 literals show measurable sensitivity below: 2 are inherited direct-fit global-order weights (`_W_GLOBAL = 4.8`, which carries the largest Global Spearman trade-off, and `_W_PATCH = 1.5`), 2 are mathematically derived (`2.0` for 2D response scaling and `math.sqrt(r / count)` for coarse-kernel radius), and 5 are newly tracked open non-derived constants on the full-row CUDA route — bringing MERIDIAN's total open non-derived constants from `2` (`c_tail = 0.010`, `(1 - H_2)^2`) to **`7`**:
+The sensitive constants of this table were measured again with the new end of a fit; see the next section. 47 constants were halved and doubled on 14 inputs, 17 of them also at 14.3M rows and on four uneven inputs. 9 literals show measurable sensitivity below: 2 are inherited direct-fit global-order weights (`_W_GLOBAL = 4.8`, which carries the largest Global Spearman trade-off, and `_W_PATCH = 1.5`), 2 are mathematically derived (`2.0` for 2D response scaling and `math.sqrt(r / count)` for coarse-kernel radius), and 5 are newly tracked open non-derived constants on the full-row CUDA route — bringing MERIDIAN's total open non-derived constants from `2` (`c_tail = 0.010`, `(1 - H_2)^2`) to **`7`**:
 
 | constant | in the code | at half | at twice |
 |---|---|---|---|
@@ -166,6 +168,53 @@ The two global-order weights are those of the direct fit. 38 constants are flat:
 - `_repulsion_cuda.py`: rows over which a normaliser is taken, width of the split, in mesh spacings, range of the direct pairs, in mesh spacings, mesh spacing that resolves the kernel, free border of the mesh, rows outside the mesh, direct pairs per row, mesh points per row, shrinking of the map that renews the mesh, narrowing for which rows stay outside the mesh.
 
 The constants of the neighbour search (`_graph_cuda.py`) and of the order targets (`_targets_cuda.py`) were swept on 11 inputs and are flat.
+
+### The end of a fit, and the start (`_ranks.py`, `_map_tree.py`, `linked_reach` in `_allrows.py`)
+
+After the first phase every row moves so that its nearest rows in the data are its nearest rows on the map, for neighbourhoods of 1, 2, 4, ... `4 k` rows at once. Row j is among the s nearest of row i on the map with the chance `I(s, s; 1 / (1 + u))`, `u = |y_i - y_j|^2 / R^2`, `R` the radius of the disc around i that holds s rows. The mean of this recall over all sizes, all weighted alike, is raised.
+
+Ranks do not keep two rows apart that have the same neighbours, for the best place of one is that of the other. In a Gaussian of 50,000 to 500,000 rows 5 to 107 of them ended on the place of another. What is raised is therefore the mean recall plus 0.001 times the entropy of the map, the mean of `log r^2` over the distances `r` to the nearest row. In the gradient this is a push of constant strength at the size 1 that grows as `1 / r`: no two different rows meet.
+
+Nor do ranks say how much room a group needs: the recalls stay the same if a tight group shrinks as a whole. Left alone, up to 50 rows of such groups ended on one pixel of a picture of 1,000 x 1,000 (7 in 0.22.0). So no place loses room: what the disc of k rows around a place has lost since before the ascent, as the logarithm of its radius and averaged over the k rows around, is added to the push at the edge of that disc. Its weight is 1, and a place that has gained room is left alone. The room that a place should keep is the mean over all rows up to the edge of the largest disc, so that small holes in a sheet still close.
+
+The first phase ends when its kernel holds half a neighbourhood instead of narrowing to the width of the affinities, which cracked sheets.
+
+24 constants were halved and doubled on 17 data sets, sheets of six rolls (12,000 and 300,000 rows, 4 seeds), structureless inputs and the immune atlas (2 to 4 seeds). One run spreads by 0.0004 in the mean recall@15 and by 0.002 in Global Spearman. These cross a limit (recall@15 0.005, trust 0.003, Global Spearman 0.015, 2 rolls of 24, 5% of the NK links):
+
+| constant | value | half | twice | |
+|---|---|---|---|---|
+| global-order weight, rows | `_W_GLOBAL = 4.8` | recall +0.002; Global Spearman -0.033; immune: recall -0.001, Global Spearman -0.017 | recall -0.004; Global Spearman +0.031; 21 of 24 rolls whole at 12,000 rows; immune: recall -0.000, Global Spearman +0.016; up to 9% of the NK links cut | **open**: a slider between global and local order |
+| weight of the coarser scales | `_W_SCALE = 1/6` per factor 4 | recall +0.002; immune: recall +0.003, Global Spearman +0.007 | recall -0.002; immune: recall -0.010, Global Spearman -0.012 | **open**: too much costs recall; at 1/16 the NK cells were cut once in tests of 0.21.0 |
+| share of the free room for the order force (1/4 and 3/4) | 1/2 | recall +0.000; 19 of 24 rolls whole at 12,000 rows | recall -0.000 | **open** |
+| epochs per factor 4 of the first phase | `n_epochs / 14` | recall -0.005; immune: recall -0.003, Global Spearman -0.004 | recall +0.001 | **open**: a budget, enough as it is |
+| rows under the kernel at the end of the first phase | `k / 2` | recall +0.002; 20 of 24 rolls whole at 12,000 rows | recall -0.003 | **open**: narrower cracks sheets |
+| longest step of the ascent, in radii of the disc of k rows | `_RATE = 0.3` | recall -0.000 | recall -0.009; immune: recall -0.004, Global Spearman -0.000 | **open** |
+| momentum of the first phase (0.6 and 0.9) | 0.8 | recall +0.000; up to 10% of the NK links cut | recall -0.001 | at 0.6 the NK cells were cut in one of four seeds |
+| searches for the nearest rows on the map | `_LISTS = 8` | recall -0.007 | recall +0.001 | a budget, enough as it is |
+| largest size (30 rows) | `4 k` | recall +0.002 | – | the range of the recall that is raised |
+| factor between the sizes (4 and √2) | 2 | recall +0.001 | recall +0.003 | the step of a sum; sizes left out are kept less well |
+| disc of a row, at most of the usual size | 1 median | recall -0.001 | recall -0.005 | natural unit |
+| first kernel over the reach of the links on the start layout | 1 | recall -0.000 | recall +0.000; 16 of 24 rolls whole at 300,000 | natural unit; too wide a kernel cracks sheets |
+| global-order weight, patches | `_W_PATCH = 1.5` | recall +0.001 | recall +0.001 | flat (it was open in 0.21.0) |
+| weight of the entropy of the map (29 data sets) | `_ENTROPY = 1e-3` | recall +0.0000 | recall -0.0002 | flat; from 1e-5 to 1e-2 no two rows of a Gaussian of 50,000 to 500,000 end on one place |
+| weight of the lost room in the push (29 data sets) | 1 | recall +0.0006; rows on the fullest pixel 8.2 -> 9.1 | recall -0.0009; 8.2 -> 7.7 | natural unit |
+
+Flat: steps of the ascent per epoch before it (2/7); force at which a step is half the longest (1); rows that stand for the edge of a large disc (4); width of the edge of a disc (2/3 to 4/3 of its rows); every third of the neighbours beyond the k-th; epochs of the last stage (1/2 of a stage); first kernel over the typical group (1/4); places tried per move (4); pieces that may go anywhere (1/2); updates per stage (5); tolerance of the first scale (0.02).
+
+**Open non-derived constants: 9.** Two of other routes (`c_tail`, the exponent of `(1 - H_2)^2`), six of the table above and the power of the hub weight of new rows. Against 0.22.0 the patch weight, the power `4` and the kernel width `1` of new rows are gone, and the end of the first phase, the longest step of the ascent and the hub weight are new.
+
+### New rows that join a finished map (`join` in `_ranks.py`, `_relax.py`)
+
+New rows are placed one by one, find their room among each other in a relaxation, are placed once more, now among fitted and new rows, and end with the ascent above; the fitted rows stay where they are.
+
+- **Sizes of the ascent.** Raised is the recall among all rows at 1, sqrt(k), k and 4 k neighbours, and that among the new rows alone at k, all five weighted alike. All sizes of a fit in both parts cost 0.011 of the recall to the fitted rows, for these outnumber the new ones.
+- **The relaxation** is that of 0.22.0 in one kernel: its rates, momenta and stopping rule are unchanged. New there are only sizes of work: pairs of up to 16,384 new rows are summed one by one, above that a mesh takes over, whose push is renewed every third epoch; every eighth epoch the kernel looks whether the rows have come to rest or left the mesh.
+- **Rows of a known kind are at rest on average** (`at_rest`). The relaxation knows only links and push, not all that holds a finished map: in noise its own rows would fall inwards, and new ones did, to 0.66 of the width of the map. So the mean move of the known rows around every place is taken back. It has no constant of its own. How known a row is, is the chance that a batch drawn like the fitted rows leaves it as few fitted neighbours as it has. The mean is taken over the k nearest new rows and shrunk by its own error (James and Stein). In a Gaussian of 5,000, 50,000 and 250,000 rows new ones now keep 0.83, 0.85 and 0.91 of the width; on 18 real sets every recall from 5 to 60 neighbours, trust, continuity and the purity of groups stay within 0.002.
+- **One search for both kinds of neighbours.** Where the fitted neighbours come from inverted lists of which some are read, those among the new rows do too. In noise of 250,000 rows such a search finds 0.64 of the neighbours; an exact one among the new rows alone would make every row look like one of a new kind, and it took half of the time.
+
+### Rows that are wider than the cache (`_apart.py`)
+
+Distances (in double precision) and the products of a chart are summed from the features where they lie. Sizes of work only: a GPU takes 64 features at a time (`_WIDE`), and of a reference that is stored column by column as many columns at once as fit into 8 million numbers (`_CACHE`). `_START["cpu"]` in `_repulsion_cuda.py`, the fixed cost of a Fourier transform on the CPU in pairs of rows, is 5e5 (3e4 before). It decides only which of two ways to the same push is taken: up to 1,500 rows, instead of 400, all pairs are summed. Whole fits of 1,000 to 2,000 rows take 5 to 17% less time with it (4 and 8 threads), those of 400, 700 and 3,000 to 10,000 rows the same. `_TRIES = 4` in `_moves.py` (8 before) is the number of places tried for a piece in one move; it is flat, see above.
 
 ### v0.18.0 Full-Row CUDA Megascale Engine, Hardening, Soft-Barycenter Removal, Multi-Outlier Median Scale & Issue #20 (Open Cliffs `2 -> 7`)
 

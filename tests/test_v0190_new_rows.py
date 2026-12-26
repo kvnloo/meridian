@@ -1,11 +1,15 @@
-"""New rows on a finished map: every fitted row is their reference, and they land where their neighbours are densest on the map."""
+"""New rows on a finished map: every fitted row is their reference. They go where they keep the most neighbours, and a local chart gives each a place of its own."""
+import math
+
 import numpy as np
 import pytest
 import torch
 from scipy.spatial import cKDTree
+from scipy.special import erfc
 
 from meridian import MERIDIAN
-from meridian.ood import _sensitivity, map_radius2, place_among
+from meridian._map_tree import MapTree
+from meridian._place import FinishedMap
 
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
@@ -46,31 +50,170 @@ def test_new_rows_keep_their_neighbours_as_well_as_fitted_rows_do(device):
 
 @pytest.mark.parametrize("device", DEVICES)
 def test_new_rows_of_a_structureless_cloud_spread_like_the_fitted_ones(device):
-    """A hub, which is among the nearest rows of very many others, must not collect new rows. (25 in version 0.18; in 0.19 what is left is a drift to the middle.)"""
-    X = np.random.default_rng(0).standard_normal((18_000, 30)).astype(np.float32)
+    """A hub, which is among the nearest rows of very many others, must not collect new rows (evenness 25 in version 0.18), nor may two of them share a place."""
+    X = np.random.default_rng(0).standard_normal((18_000, 50)).astype(np.float32)
     m = MERIDIAN(device=device, seed=0, n_epochs=200).fit(X[:10_000])
-    assert _evenness(m.embedding_, m.transform(X[10_000:])) < 11.0
+    new = X[10_000:]
+    Y, Yq = m.embedding_, m.transform(new)
+    assert _evenness(Y, Yq) < 5.0 and Yq.std(0).mean() > 0.85 * Y.std(0).mean()
+    m.partial_fit(new)
+    for places in (Yq, m.embedding_[10_000:]):
+        assert len(np.unique(places, axis=0)) == len(new)
 
 
-def test_the_order_of_the_reference_does_not_matter():
+def _setting(kind, n=4000, m=300, k=15):
+    """Fitted rows with a map, and new rows with their neighbours; the first 20 new rows are copies of fitted ones, the next 20 nearly so, ten lie far outside."""
+    r = np.random.default_rng(0)
+    X, x = (_curves(n)[0], _curves(m, seed=1)[0]) if kind == "curves" else (r.standard_normal((n, 30)).astype(np.float32), r.standard_normal((m, 30)).astype(np.float32))
+    Y = X @ np.linalg.svd(X[:1000], full_matrices=False)[2][:2].T
+    Y = (Y + 0.05 * r.standard_normal(Y.shape)).astype(np.float32)
+    x[:20] = X[:20]
+    x[20:40] = X[20:40] + 1e-4 * x[20:40]
+    x[40:50] *= 1e4
+    d, idx = torch.cdist(torch.as_tensor(x).double(), torch.as_tensor(X).double()).topk(k, largest=False)
+    dr, ir = torch.cdist(torch.as_tensor(X).double(), torch.as_tensor(X).double()).fill_diagonal_(float("inf")).topk(k, largest=False)
+    return X, Y, x, idx, d.float(), dr.mean(1).float(), torch.bincount(ir.reshape(-1), minlength=n).float(), k
+
+
+def _by_definition(X, Y, x, idx, d, s, listed, k, r2, steps, own=None):
+    """The places in double precision, row by row, and the slopes of the charts. own: the new rows are the rows from `own` on themselves."""
+    X, Y, x, idx, d, s, listed, r2 = (np.asarray(v, dtype=np.int64 if v.dtype in (torch.int64, np.int64) else float) for v in (X, Y, x, idx, d, s, listed, r2))
+    places, slopes = [], []
+    for q in range(len(x)):
+        j, e = idx[q], d[q]
+        P = Y[j]
+        first = np.flatnonzero(e <= e.min() * (1 + 1e-6))
+        first = first[P[first, 0].argmin()]
+        origin, share = P[first], math.exp(-k * (e.min() / s[j[first]]) ** 2)
+        w = (k / (k + listed[j])) ** 0.85 * ((e.min() / np.maximum(e, 1e-300)) ** 2 if e.min() > 0 else e == 0)
+        apart = ((P[:, None] - P[None]) ** 2).sum(2)
+        r = np.minimum(r2[j], [np.sort(np.delete(apart[a], a))[(k - 2) // 2] for a in range(k)])
+        kept = lambda y: (w * erfc(0.5 * math.sqrt(k) * np.log(np.maximum(((y - P) ** 2).sum(1) / r, 1e-30)))).sum()
+        value = np.array([kept(p) for p in P])
+        best = np.flatnonzero(value >= (1 - 1e-5) * value.max())
+        y = P[best[P[best, 0].argmin()]]
+        now, t = kept(y), 1.0
+        for _ in range(steps):
+            u = np.maximum(((y - P) ** 2).sum(1) / r, 1e-30)
+            edge = w * np.exp(-k / 4 * np.log(u) ** 2)
+            if edge.sum() <= 1e-7 * now:
+                break
+            g = edge / (u * r)
+            z = y + t * (g[:, None] * (P - y)).sum(0) / g.sum()
+            if kept(z) > now:
+                y, now = z, kept(z)
+            else:
+                t /= 2
+        near = np.argsort(((Y - y) ** 2).sum(1), kind="stable")[:min(2 * k, 32) + 1]
+        near = near[near != own + q][:min(2 * k, 32)] if own is not None else near[:-1]
+        square = ((Y[near] - y) ** 2).sum(1)
+        m = len(near)
+        h = np.maximum(1 - square / min(square[-1], *(m / (z + 1) * square[z] for z in ((m - 1) // 2, (m - 1) // 4))), 0)
+        h = h / h.sum()
+        A, V = np.sqrt(h)[:, None] * (X[near] - h @ X[near]), np.sqrt(h)[:, None] * (Y[near] - h @ Y[near])
+        G, C = A @ A.T, V.T @ V
+        ridge = np.trace(G) * (h**2).sum()
+        S = np.linalg.solve(G + ridge * np.eye(m), V)
+        off = y - h @ Y[near]
+        rest = ridge * S.T @ V @ np.linalg.solve(C + 1e-4 * np.trace(C) * np.eye(2), off)                      # what the regression leaves unexplained of y itself
+        told = 1 / (1 + e.min() ** 2 * (h**2).sum() / np.trace(G))
+        fade = (1 - share) * told
+        places.append(share * origin + (1 - share) * (y + told * (S.T @ (A @ (x[q] - h @ X[near])) + rest - off)))
+        slopes.append(fade**2 * S.T @ G @ S)
+    return np.array(places), np.array(slopes)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("kind", ["curves", "cloud"])
+def test_places_follow_their_definition(kind, device):
+    X, Y, x, idx, d, s, listed, k = _setting(kind)
+    on = [torch.as_tensor(v).to(device) for v in (X, Y, s, listed)]
+    done = FinishedMap(*on, k)
+    y, slope = done.place(torch.as_tensor(x).to(device), idx.to(device), d.to(device), 10, gram=True)
+    y, slope, r2 = y.cpu().numpy(), slope.cpu().numpy(), done.radius2.cpu().numpy()
+    places, slopes = _by_definition(X, Y, x, idx, d, s, listed, k, r2, 10)
+    error = np.linalg.norm(y - places, axis=1) / np.ptp(Y, 0).max()
+    assert np.median(error) < 1e-6 and (error < 1e-5).mean() > 0.97 and error.max() < 1e-3, (np.median(error), np.sort(error)[-9:])
+    alike = error < 1e-4
+    assert np.median(np.linalg.norm(slope - slopes, axis=(1, 2))[alike] / np.maximum(np.linalg.norm(slopes, axis=(1, 2)), 1e-9)[alike]) < 1e-4
+    assert np.array_equal(y[:20], Y[:20]) and np.abs(y[20:40] - Y[20:40]).max() < 1e-4 * np.ptp(Y, 0).max() and np.isfinite(y).all()
+
+    p = torch.randperm(k, generator=torch.Generator().manual_seed(0))                   # the order of the neighbours does not matter
+    again = done.place(torch.as_tensor(x).to(device), idx[:, p].to(device), d[:, p].to(device), 10)[0].cpu().numpy()
+    assert (np.linalg.norm(again - y, axis=1) < 1e-4 * np.ptp(Y, 0).max()).mean() > 0.97
+    turned = [on[0][:, ::1].t().contiguous().t(), *on[1:]]                              # features stored column by column
+    assert np.allclose(FinishedMap(*turned, k).place(torch.as_tensor(x).to(device), idx.to(device), d.to(device), 10)[0].cpu().numpy(), y, atol=1e-5 * np.ptp(Y, 0).max())
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_a_copy_of_two_rows_takes_the_place_of_one_of_them(device):
     g = torch.Generator().manual_seed(0)
-    P, r2, d, s = torch.randn(200, 15, 2, generator=g) * 3, 0.2 + torch.rand(200, 15, generator=g), 0.5 + torch.rand(200, 15, generator=g), 0.5 + torch.rand(200, 15, generator=g)
-    d[:50, :2] = 0.0                                                                    # two copies of the new row, in two places
-    P[:50, 1] = P[:50, 0] + 20.0
-    p = torch.randperm(15, generator=g)
-    a, b = place_among(P, r2, d, s, 10)[0], place_among(P[:, p], r2[:, p], d[:, p], s[:, p], 10)[0]
-    assert torch.allclose(a, b, atol=1e-4)
-    at = (a[:50, None] - P[:50, :2]).norm(dim=2).min(1).values
-    assert float(at.max()) < 1e-3                                                       # in one of the two places, not between them
+    X, Y = torch.randn(400, 6, generator=g), torch.randn(400, 2, generator=g)
+    X[200:] = X[:200]                                                                   # every row twice, in two places
+    x = X[:100].clone()
+    d, idx = torch.cdist(x.double(), X.double()).topk(15, largest=False)
+    y = FinishedMap(X.to(device), Y.to(device), torch.full((400,), 2.0, device=device), torch.full((400,), 15.0, device=device), 15).place(x.to(device), idx.to(device), d.float().to(device), 10)[0].cpu()
+    assert float(torch.minimum((y - Y[:100]).norm(dim=1), (y - Y[200:300]).norm(dim=1)).max()) < 1e-5
 
 
-def test_new_rows_on_a_line_keep_their_order():
-    x = torch.arange(100, dtype=torch.float32)
-    Y = torch.stack([x, torch.zeros(100)], 1)
-    q = torch.linspace(5.0, 94.0, 900)
+@pytest.mark.parametrize("device", DEVICES)
+def test_new_rows_on_a_line_keep_their_order(device):
+    x = torch.arange(100, dtype=torch.float32, device=device)
+    q = torch.linspace(8.0, 91.0, 900, device=device)
     d, i = (q[:, None] - x[None]).abs().topk(15, largest=False)
-    y = place_among(Y[i], map_radius2(Y, 15)[i], d, torch.full_like(d, 4.0), 10)[0]
-    assert bool((y[1:, 0] - y[:-1, 0] > -1e-3).all()) and float((y[:, 0] - q).abs().max()) < 0.5 and float(y[:, 1].abs().max()) < 1e-6
+    y = FinishedMap(x[:, None], torch.stack([x, torch.zeros_like(x)], 1), torch.full_like(x, 4.0), torch.full_like(x, 15.0), 15).place(q[:, None], i, d, 10)[0]
+    assert float((y[:, 0] - q).abs().max()) < 1.0 and float(y[:, 1].abs().max()) < 1e-6
+    assert float((y[1:, 0] - y[:-1, 0] >= 0).float().mean()) > 0.95
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_the_rows_of_a_batch_count_each_other(device):
+    """The rows of a batch that joins a map are neighbours of each other, and none is a witness for its own place."""
+    X, Y, x, *_, k = _setting("curves")
+    x, n = x[50:], len(X)
+    both = np.concatenate([X, x])
+    d, idx = torch.cdist(torch.as_tensor(both).double(), torch.as_tensor(both).double()).fill_diagonal_(float("inf")).topk(k, largest=False)
+    s, listed = d.mean(1).float(), torch.bincount(idx.reshape(-1), minlength=len(both)).float()
+    assert int((idx[n:] >= n).sum()) > 100
+    at = Y[idx[n:, 0].clamp(max=n - 1)] + 0.05 * np.random.default_rng(1).standard_normal((len(x), 2)).astype(np.float32)
+    places = np.concatenate([Y, at])
+    done = FinishedMap(*(torch.as_tensor(v).to(device) for v in (X, places, s, listed)), k)
+    y = done.place(torch.as_tensor(x).to(device), idx[n:].to(device), d[n:].float().to(device), 10, batch=True)[0].cpu().numpy()
+    exact = _by_definition(both, places, x, idx[n:], d[n:], s, listed, k, done.radius2.cpu().numpy(), 10, own=n)[0]
+    error = np.linalg.norm(y - exact, axis=1) / np.ptp(Y, 0).max()
+    assert np.median(error) < 1e-6 and (error < 1e-5).mean() > 0.97 and error.max() < 1e-3, np.sort(error)[-9:]
+
+
+def test_the_slope_of_a_place():
+    """What the diagnostics report as the derivative is that of the chart, from a place that does not depend on the features. It leaves out how the step fades with the
+    distance to the nearest row."""
+    X, Y, x, idx, d, s, listed, k = _setting("cloud")
+    x, idx, d = torch.as_tensor(x[50:]).double(), idx[50:], d[50:]
+    done = FinishedMap(torch.as_tensor(X), torch.as_tensor(Y), s, listed, k)
+    y, slope = done.place(x.float(), idx, d, 0, gram=True)                                    # without steps the chart starts at the place of a neighbour
+    J = torch.stack([(done.place((x + 0.05 * e).float(), idx, d, 0)[0] - done.place((x - 0.05 * e).float(), idx, d, 0)[0]).double() / 0.1 for e in torch.eye(30, dtype=torch.float64)], 2)
+    error = (slope.double() - J @ J.transpose(1, 2)).flatten(1).norm(dim=1) / slope.flatten(1).norm(dim=1)
+    assert float(error.median()) < 1e-2 and float((error < 3e-2).double().mean()) > 0.9, error.sort().values[-30:]       # of the others the best neighbour changes within the difference
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dim", [2, 3])
+def test_the_nearest_rows_of_the_map(dim, device):
+    g = torch.Generator().manual_seed(dim)
+    r = lambda n: torch.randn(n, dim, generator=g)
+    maps = {"cloud": r(6000), "groups": torch.cat([s * r(1500) + 100 * r(1) for s in (1e-3, 1e-2, 0.1, 1.0)]), "strays": torch.cat([r(3000), 1e5 * r(2)]), "copies": r(50).repeat(40, 1), "line": torch.arange(3000.0)[:, None] * torch.eye(dim)[:1],
+            "far from 0": r(3000) + 4000, "few": r(5), "one place": torch.zeros(60, dim)}
+    for name, Y in maps.items():
+        tree, k = MapTree(Y.to(device)), min(15, len(Y) - 1)
+        Q = torch.cat([Y[:500] + 0.01 * r(min(500, len(Y))), 3 * Y[:200] - 1])
+        for places, found in ((Q, tree.nearest(Q.to(device), k)), (None, tree.nearest(None, k))):
+            D = torch.cdist((Y if places is None else Q).double(), Y.double(), compute_mode="donot_use_mm_for_euclid_dist")
+            D = D.fill_diagonal_(float("inf")) if places is None else D
+            ids, exact = found.cpu().long(), D.topk(k, largest=False).values
+            assert torch.allclose(D.gather(1, ids), exact, rtol=1e-5, atol=1e-6 * (1 + float(Y.abs().max()))), name
+            assert bool((ids.sort(1).values.diff(dim=1) > 0).all()), name
+        some = [0, k // 2, k - 1]
+        assert torch.equal(tree.nearest(None, k, some), found[:, some]), name
 
 
 def test_the_radius_on_the_map_follows_its_density():
@@ -78,28 +221,8 @@ def test_the_radius_on_the_map_follows_its_density():
     for dim in (2, 3):
         Y = torch.cat([torch.randn(8000, dim, generator=g), 0.05 * torch.randn(4000, dim, generator=g) + 6, 30 * torch.randn(500, dim, generator=g)])
         exact = cKDTree(Y.numpy()).query(Y.numpy(), k=16)[0][:, -1]
-        ratio = map_radius2(Y, 15).sqrt().numpy() / exact
+        ratio = MapTree(Y).radius2(15).sqrt().numpy() / exact
         assert 0.7 < np.median(ratio) < 1.4 and np.quantile(ratio, 0.02) > 0.25 and np.quantile(ratio, 0.98) < 3.0
-
-
-def test_the_derivative_of_a_place():
-    g = torch.Generator().manual_seed(0)
-    r = lambda *n: torch.randn(*n, dtype=torch.float64, generator=g)
-    X = r(400, 6)
-    P, s, R2 = 0.3 * r(400, 2) + 0.5 * X[:, :2], torch.cdist(X, X).topk(16, largest=False).values[:, 1:].mean(1), torch.full((400,), 0.4, dtype=torch.float64)
-
-    def place(x):
-        d, i = torch.cdist(x, X).topk(15, largest=False)
-        return *place_among(P[i], R2[i], d, s[i], 400), i, d
-    x = 0.7 * r(40, 6)
-    y, w, i, d = place(x)
-    G = _sensitivity(y, P[i], R2[i], w, x, X[i], d)
-    J = torch.stack([(place(x + 1e-6 * e)[0] - place(x - 1e-6 * e)[0]) / 2e-6 for e in torch.eye(6, dtype=torch.float64)], 2)
-    calm = J.flatten(1).norm(dim=1) < 100                                               # not where the place jumps to another group
-    error = (G - J @ J.transpose(1, 2)).flatten(1).norm(dim=1) / G.flatten(1).norm(dim=1)
-    assert int(calm.sum()) > 30 and float(error[calm].median()) < 1e-3
-    at_a_row = _sensitivity(y, P[i], 1e-3 * R2[i], w, x, X[i], torch.zeros_like(d))
-    assert bool((at_a_row == 0).all())                                                  # and finite: the map is flat at a fitted row
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -119,6 +242,20 @@ def test_a_batch_joins_a_frozen_map(device):
     kind = y[np.r_[old, new]]
     near = cKDTree(Y).query(joined[~known], k=16)[1][:, 1:]
     assert (kind[near] == 8).mean() > 0.8
+
+
+@cuda
+def test_a_fit_compiles_the_kernels_that_new_rows_need(monkeypatch):
+    """In the background, while it runs: the first new rows do not wait for a compiler."""
+    from meridian import _cuda, _opt_cuda
+    pytest.importorskip("cuda.bindings")
+    X = _curves(1200)[0]
+    _cuda._AHEAD.clear(), _opt_cuda._KERNEL_CACHE.clear(), _cuda._compiled.cache_clear(), _cuda._module.cache_clear()
+    model = MERIDIAN(device="cuda", seed=0).fit(X[:1000])
+    for ahead in _cuda._AHEAD.values():
+        ahead.result()
+    monkeypatch.setattr(_cuda, "_compile", None)
+    assert np.isfinite(model.transform(X[1000:])).all()
 
 
 @cuda
@@ -176,45 +313,32 @@ def test_a_reference_too_large_for_the_card_is_searched_on_the_cpu(monkeypatch):
     assert len(m._X_ref) == 5000 and np.isfinite(m.embedding_).all()
 
 
-def test_v0190_map_radius2_empty_and_high_dim_and_large_span():
-    """Hardening Fix 2: map_radius2 must handle N=0, n_components=32, and large spans without float32 overflow."""
-    from meridian import MERIDIAN
-    from meridian.ood import map_radius2
-
-    # N == 0 must return empty tensor rather than raising IndexError
-    empty = map_radius2(torch.empty((0, 2), dtype=torch.float32), 15)
-    assert empty.shape == (0,)
-
-    # 3D span 1e13 and 2D span 1e20 must stay strictly finite (no float32 span**dim -> +Inf)
+def test_radii_of_an_empty_map_of_many_dimensions_and_of_a_huge_one():
     rng = np.random.default_rng(3)
-    Y3 = (rng.normal(0.0, 1.0, (200, 3)) * 1e13).astype(np.float32)
-    r3 = map_radius2(torch.as_tensor(Y3), 15)
-    assert torch.isfinite(r3).all() and (r3 > 0).all()
-
-    Y2 = (rng.normal(0.0, 1.0, (200, 2)) * 1e20).astype(np.float32)
-    r2 = map_radius2(torch.as_tensor(Y2), 15)
-    assert torch.isfinite(r2).all() and (r2 > 0).all()
-
-    # n_components=32 transform_with_diagnostics must produce finite non-degenerate radii & diagnostics
-    X32 = rng.normal(0.0, 1.0, (120, 40)).astype(np.float32)
-    r32 = map_radius2(torch.as_tensor(rng.normal(0.0, 1.0, (120, 32)).astype(np.float32)), 15)
-    assert torch.isfinite(r32).all() and (r32 > 0).all()
-    m = MERIDIAN(n_components=32, device="cpu", n_epochs=25, seed=0).fit(X32[:100])
-    diag = m.transform_with_diagnostics(X32[100:], compute_ift=True)
-    for k_d, v_d in diag.items():
-        assert np.isfinite(v_d).all(), f"Non-finite {k_d} at n_components=32"
+    assert MapTree(torch.empty((0, 2))).radius2(15).shape == (0,)
+    for Y in (1e13 * rng.standard_normal((200, 3)), 1e20 * rng.standard_normal((200, 2)), rng.standard_normal((120, 32))):
+        r2 = MapTree(torch.as_tensor(Y.astype(np.float32))).radius2(15)
+        assert torch.isfinite(r2).all() and (r2 > 0).all()
 
 
-def test_v0190_place_among_all_inf_distances_stays_finite():
-    """Hardening Fix 4: place_among must never produce NaN when all distances are +Inf with valid=None."""
-    from meridian.ood import place_among
+@pytest.mark.parametrize("device", DEVICES)
+def test_maps_of_many_dimensions_take_new_rows(device):
+    X = np.random.default_rng(3).standard_normal((420, 40)).astype(np.float32)
+    m = MERIDIAN(n_components=32, device=device, n_epochs=25, seed=0).fit(X[:400])
+    assert np.array_equal(m.transform(X[:50]), m.embedding_[:50])
+    for name, value in m.transform_with_diagnostics(X[400:], compute_ift=True).items():
+        assert np.isfinite(value).all(), name
 
-    places = torch.tensor([[[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]], dtype=torch.float32)
-    r2 = torch.ones((1, 3), dtype=torch.float32)
-    d_inf = torch.full((1, 3), float("inf"), dtype=torch.float32)
-    s = torch.ones((1, 3), dtype=torch.float32)
-    y, w = place_among(places, r2, d_inf, s, 5, valid=None)
-    assert torch.isfinite(y).all() and torch.isfinite(w).all()
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_rows_without_a_finite_distance_stay_on_the_map(device):
+    g = torch.Generator().manual_seed(0)
+    X, Y = torch.randn(50, 4, generator=g).to(device), torch.randn(50, 2, generator=g).to(device)
+    done, idx = FinishedMap(X, Y, torch.ones(50, device=device), torch.full((50,), 3.0, device=device), 3), torch.tensor([[0, 1, 2]], device=device)
+    for at, d in ((1e30, [float("inf")] * 3), (1e30, [1e30, 1e30, 1e30]), (0.0, [float("inf"), 1.0, float("inf")]), (0.0, [0.0, 0.0, 0.0])):
+        for x in (torch.full((1, 4), at, device=device), None):
+            y = done.place(x, idx, torch.tensor([d], device=device), 5, gram=x is not None)
+            assert all(bool(torch.isfinite(v).all()) for v in y if v is not None) and float(y[0].abs().max()) < 100
 
 
 def test_v0190_transform_with_diagnostics_honors_chunk_size(monkeypatch):
@@ -286,7 +410,7 @@ def test_v0190_gpu_oom_falls_back_cleanly_to_cpu_on_transform_and_append(monkeyp
         y_fb = m.transform(X[2200:2400])
     assert raised["n"] == 1
     assert any("retrying on the CPU" in str(w.message) for w in ws)
-    assert np.isfinite(y_fb).all() and float(np.max(np.abs(y_fb - ref_y))) < 1e-4
+    assert np.isfinite(y_fb).all() and float(np.max(np.abs(y_fb - ref_y))) < 1e-5 * float(np.ptp(ref_y))
 
     # 3. Verify mid-loop GPU->CPU fallback during _append_every_row keeps reference intact & zero drift
     monkeypatch.undo()
@@ -312,3 +436,32 @@ def test_v0190_t1a_direct_start_skips_all_rows_scale_shrink():
     assert not getattr(m, "_is_atlas", False)
     m.partial_fit(X[200:], freeze_reference=False, atlas_size=300)
     assert m.embedding_.shape == (600, 2) and np.isfinite(m.embedding_).all()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("offset_source", [False, True])
+def test_distortion_is_translation_invariant(device, offset_source):
+    from meridian.ood import _distortion, _distortion_from_dist
+
+    step = torch.tensor([[0.125, 0.0]], device=device)
+    a, b = torch.zeros_like(step), torch.full_like(step, 1024.0)
+    if offset_source:
+        a, b = b, a
+    state = dict(mac_c=a, Z_ref=b, m_tilde=torch.ones(1, device=device))
+    assert abs(_distortion(a + step, b + step, state, 0.125, 0.125).item()) < 1e-7
+    assert abs(_distortion_from_dist(step[:, :1], b + step, state, 0.125, 0.125).item()) < 1e-7
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("n", [41, 49])
+def test_support_retains_the_upper_tail(device, n):
+    from meridian.ood import score_ood
+
+    d = torch.ones(2, 15, device=device)
+    ids = torch.arange(15, device=device).expand(2, -1)
+    state = dict(null=torch.arange(1 - n, 1, device=device).float(),
+                 d_ref=d.new_ones(n), st_s=(0.0, 1.0), st_i=(0.0, 1.0))
+    d[1] *= 2.0
+    _, support = score_ood(ids, d, state)
+    expected = np.asarray([1.0 - ((n - 1.0) / n) ** 15, 0.0], dtype=np.float32)
+    np.testing.assert_array_equal(support.cpu().numpy(), expected)

@@ -5,8 +5,13 @@ import math
 import numpy as np
 import torch
 
+from ._apart import nearest_first
+from ._graph_cuda import ListSearch
 from ._metrics import preprocess_fit, preprocess_transform, validate_metric
-from .ood import fit_ood_state, map_radius2, place_among
+from ._place import FinishedMap
+from ._ranks import join
+from ._relax import at_rest, relax
+from .ood import fit_ood_state
 from .primitives import (
     robust_quantile_bounds,
     build_soft_barycenter_weights,
@@ -75,22 +80,26 @@ def _merge_ood_state_append(
 ) -> dict:
     """Incrementally extend OOD calibration state for newly appended reference rows."""
     with torch.no_grad():
-        d_ref_old = ood_state["d_ref"].to(new_knn_dists.device)
-        d_near_old = ood_state["d_near"].to(new_knn_dists.device)
+        dev, idx = new_knn_dists.device, new_knn_idx.long()
         d_ref_new = new_knn_dists.mean(dim=1).clamp_min(1e-12)
-        d_near_new = new_knn_dists.min(dim=1).values
-        d_ref_all = torch.cat([d_ref_old, d_ref_new], dim=0)
-        d_near_all = torch.cat([d_near_old, d_near_new], dim=0)
+        d_ref_all = torch.cat([ood_state["d_ref"].to(dev), d_ref_new], dim=0)
+        d_far_all = torch.cat([ood_state["d_far"].to(dev), new_knn_dists.amax(dim=1)], dim=0)
+        n_old = len(ood_state["d_ref"])
+        # A new row is listed by the new rows that have it among their neighbours, and by those of its own neighbours whose lists reach it
+        listed = torch.cat([ood_state["listed"].to(dev), torch.zeros_like(d_ref_new)], dim=0)
+        listed += torch.bincount(idx.reshape(-1), minlength=len(listed))
+        listed[n_old:] += ((idx < n_old) & (new_knn_dists < d_far_all[idx])).sum(dim=1)
 
-        scale_new = d_ref_all[new_knn_idx].mean(dim=1).clamp_min(1e-12)
+        scale_new = d_ref_all[idx].mean(dim=1).clamp_min(1e-12)
         st_s, st_i = ood_state["st_s"], ood_state["st_i"]
         nov_new = (torch.log(scale_new) - st_s[0]) / st_s[1] + (torch.log(d_ref_new / scale_new) - st_i[0]) / st_i[1]
-        null_all = torch.cat([ood_state["null"].to(new_knn_dists.device), nov_new], dim=0).sort().values
+        null_all = torch.cat([ood_state["null"].to(dev), nov_new], dim=0).sort().values
         med = float(torch.median(null_all).item())
         spread = max(float((1.4826 * torch.median(torch.abs(null_all - med))).item()), 1e-6)
         return {
             "d_ref": d_ref_all.detach().cpu(),
-            "d_near": d_near_all.detach().cpu(),
+            "d_far": d_far_all.detach().cpu(),
+            "listed": listed.detach().cpu(),
             "st_s": st_s,
             "st_i": st_i,
             "null": null_all.detach().cpu(),
@@ -133,7 +142,7 @@ class _FrozenRefField2D:
         h = width / (G - 1)
         inv_h = 1.0 / h
 
-        self.origin = origin
+        self.origin, self.corner = origin, tuple(origin.tolist())
         self.h = h
         self.inv_h = inv_h
         top = G - 1.0001
@@ -177,6 +186,13 @@ class _FrozenRefField2D:
         z_self_ref = float((m_in.double().square() * q_ii).sum().item())
         self.Z_ref_ref = max(float((phi_r.double() * m_in.double()).sum().item()) - z_self_ref, 0.0)
         self._new_box_cache: dict = {}
+
+    def follow(self, Y_new: torch.Tensor) -> None:
+        """Lays the mesh anew if new rows, and not only a few stray ones, have left it by more than a quarter of its width."""
+        width = self.h * self.G
+        left = lambda lo, hi: any(a < c - 0.25 * width or b > c + 1.25 * width for a, b, c in zip(lo.tolist(), hi.tolist(), self.corner))
+        if left(Y_new.amin(0), Y_new.amax(0)) and left(*robust_quantile_bounds(Y_new, q=0.001)):
+            self._build(Y_new)
 
     def repulsion_on_new(self, Y_new: torch.Tensor, beta_rep: float, lr: float) -> tuple[torch.Tensor, float]:
         G = self.G
@@ -267,9 +283,10 @@ def _frozen_reference_relax_new(
     """Relax ONLY Y_new against frozen (X_ref, Y_ref) under MERIDIAN's attraction + PM repulsion.
 
     Existing reference coordinates Y_ref are strictly read-only (ref_drift == 0.0).
-    In-distribution queries stay anchored to their frozen reference neighbors, while
-    coherent novel populations pull together via intra-batch k-NN edges and are pushed
-    cleanly into open space by the frozen reference's particle-mesh repulsion field.
+    In-distribution queries stay anchored to their frozen reference neighbors and are at
+    rest on average, as the map is (`at_rest`), while coherent novel populations pull
+    together via intra-batch k-NN edges and are pushed cleanly into open space by the
+    frozen reference's particle-mesh repulsion field.
     """
     dev = X_new_t.device
     N_ref = len(Y_ref_t)
@@ -372,6 +389,12 @@ def _frozen_reference_relax_new(
             else:
                 g_inc = int(model.grid_size)
             frozen_field_2d = _FrozenRefField2D(Y_ref_t, Y_new, grid_size=g_inc, core=model.core)
+            if dev.type == "cuda":                                                       # the same steps as below, an epoch per call of one kernel
+                return at_rest(Y_new, relax(
+                    Y_ref_t, Y_new, frozen_field_2d, e_src, e_dst, e_w, pull=att_norm, push=-4.0 * beta_rep * N_tot, tail=0.01, steps=n_steps, together=cohesion_end,
+                    settles=auto_stop, rate=lambda epoch: 0.0413 * R_rms * (0.04 + 0.48 * (1.0 + math.cos(math.pi * (epoch - 1) / max(n_steps - 1, 1)))),
+                    cap=0.25 * R_rms, b1=b1, b2=b2, still=5e-4 * R_rms,
+                ).to(Y_new.dtype), nn_idx, N_ref), nn_idx, nn_d
 
         for epoch in range(1, n_steps + 1):
             prog = (epoch - 1) / max(n_steps - 1, 1)
@@ -434,7 +457,20 @@ def _frozen_reference_relax_new(
                 else:
                     settled = 0
 
-    return Y_new, nn_idx, nn_d
+    return at_rest(Y_new_init_t, Y_new, nn_idx, N_ref), nn_idx, nn_d
+
+
+def _nearest_in_batch(x: torch.Tensor, centers: torch.Tensor, lists: torch.Tensor, k: int, probes: int) -> torch.Tensor:
+    """The k nearest rows of every row of a batch within it, found in the same way as its nearest fitted rows: by exact distances to the rows of as many inverted lists.
+
+    In noise the lists miss some of the fitted neighbours; if none of the new ones were missed, every row of the batch would have too many of these and look like one of a
+    new kind. Distances from products of single precision would not tell rows apart that differ only in their last digits.
+    """
+    order = lists.argsort(stable=True)
+    ids = order[ListSearch(x[order], lists[order], centers, probes)(x, k + 1)[0]]
+    other = ids != torch.arange(len(x), device=x.device)[:, None]
+    other[:, -1] &= ~other.all(1)                                                         # of more than k copies a row need not find itself
+    return ids[other].view(len(x), k)
 
 
 @torch.no_grad()
@@ -453,29 +489,30 @@ def _append_every_row(model, X_new, *, step: int, n_update_epochs: int | None) -
         st = model._get_dev_state(run_dev)
         lists = _assign_to_centroids(x, centers)
         n_ref = len(st["Y_ref"])
-        if "row_search" in st:
-            idx, d = st["row_search"](x, k)
-        else:
-            idx, d = ivf_knn(st["X_ref"], centers, st["ivf_a"], k=k, n_probe=model._n_probe_eff, exclude_self=False, Q=x)
-        if len(x) > 1:                                                                    # and among the rest of the batch
-            idx_b, d_b = ivf_knn(x, centers, lists, k=min(k, len(x) - 1), n_probe=model._n_probe_eff, exclude_self=True)
-            d, at = torch.cat([d, d_b], 1).topk(k, dim=1, largest=False)
-            idx = torch.cat([idx, idx_b + n_ref], 1).gather(1, at)
+        known = min(4 * k, n_ref)                                                         # the last step works on neighbourhoods of up to 4 k rows
+        near, _ = st["row_search"](x, known)
+        among = _nearest_in_batch(x, centers, lists, min(4 * k, len(x) - 1), model._n_probe_eff)
+        # New rows count from n_ref on. Where both are equally near, fitted rows come before new ones: however many copies of a fitted row arrive at once, each has the original
+        near, far = nearest_first(x, st["X_ref"], torch.cat([near.long(), among.long() + n_ref], 1), known)
+        among = among[:, :k].contiguous()
+        idx, d = near[:, :k].contiguous(), far[:, :k].contiguous()
         y, idx, d = _frozen_reference_relax_new(
             model, None, st["Y_ref"], x, y, None, None, k, 0, n_epochs=n_update_epochs, neighbors=(idx, d),
         )
         # Now that rows of a new kind have found their own room, every new row takes the place that transform() would give it among all others
-        places = torch.cat([st["Y_ref"], y.float()])
-        spacing = torch.cat([st["ood_state"]["d_ref"], d.mean(dim=1).clamp_min(1e-12)])
-        y = place_among(places[idx], map_radius2(places, k)[idx], d, spacing[idx], 10)[0].cpu()
-        return x.cpu(), y, idx.cpu(), d.cpu(), lists.cpu()
+        ood = _merge_ood_state_append(st["ood_state"], idx, d)
+        joint = FinishedMap(st["X_ref"], torch.cat([st["Y_ref"], y.float()]), ood["d_ref"].to(run_dev), ood["listed"].to(run_dev), k)
+        y = joint.place(x, idx, d, 10, batch=True)[0]
+        if y.shape[1] == 2:
+            y = join(st["Y_ref"].float(), y, near, among, k, model.n_epochs if n_update_epochs is None else n_update_epochs, joint.copied)
+        return x.cpu(), y.cpu(), ood, lists.cpu()
 
     for a in range(0, len(X_norm), step):
         x_slice_np = X_norm[a:a + step]
         y_init_np = model.transform(X_new[a:a + step])
         dev = model._query_device(n_queries=len(x_slice_np))
         try:
-            x_cpu, y, idx, d, lists = _run_chunk(x_slice_np, y_init_np, dev)
+            x_cpu, y, ood, lists = _run_chunk(x_slice_np, y_init_np, dev)
         except torch.cuda.OutOfMemoryError:
             if dev.type != "cuda":
                 raise
@@ -488,28 +525,22 @@ def _append_every_row(model, X_new, *, step: int, n_update_epochs: int | None) -
                 stacklevel=2,
             )
             dev = torch.device("cpu")
-            x_cpu, y, idx, d, lists = _run_chunk(x_slice_np, y_init_np, dev)
-        ood = _merge_ood_state_append(model._ood_state, idx, d)
-        lists_cat = torch.cat([model._ivf_assign.long(), lists])
-        order = lists_cat.argsort(stable=True)                                            # the reference stays in the order of its lists
+            x_cpu, y, ood, lists = _run_chunk(x_slice_np, y_init_np, dev)
+        lists = torch.cat([model._ivf_assign.long(), lists])
+        order = lists.argsort(stable=True)                                                # the reference stays in the order of its lists
         n_ref = len(model._Y_ref)
         at = torch.empty_like(order)
         at[order] = torch.arange(len(order))
-        new_row_ref = at[torch.cat([model._row_ref.long(), torch.arange(n_ref, n_ref + len(y))])].to(torch.int32)
-        new_X_ref = torch.cat([model._X_ref, x_cpu])[order]
-        new_Y_ref = torch.cat([model._Y_ref, y])[order]
-        new_ivf_assign = lists_cat[order].to(torch.int32)
-        new_ht_weights = np.concatenate([np.asarray(model._ref_ht_weights), np.ones(len(y))])[order.numpy()]
-        new_ood_state = {**ood, "d_ref": ood["d_ref"][order], "d_near": ood["d_near"][order]}
-        new_embedding = np.concatenate([model.embedding_, y.numpy()], axis=0)
-        model._X_ref = new_X_ref
-        model._Y_ref = new_Y_ref
-        model._ivf_assign = new_ivf_assign
-        model._row_ref = new_row_ref
-        model._ref_ht_weights = new_ht_weights
-        model._ood_state = new_ood_state
-        model.embedding_ = new_embedding
-        model._n_ref, model._dev_cache = len(order), None
+        model.__dict__.update(dict(                                                       # all at once, so that a failure leaves the model as it was
+            _X_ref=torch.cat([model._X_ref, x_cpu])[order],
+            _Y_ref=torch.cat([model._Y_ref, y])[order],
+            _ivf_assign=lists[order].to(torch.int32),
+            _row_ref=at[torch.cat([model._row_ref.long(), torch.arange(n_ref, n_ref + len(y))])].to(torch.int32),
+            _ref_ht_weights=np.concatenate([np.asarray(model._ref_ht_weights), np.ones(len(y))])[order.numpy()],
+            _ood_state={**ood, **{name: ood[name][order] for name in ("d_ref", "d_far", "listed")}},
+            embedding_=np.concatenate([model.embedding_, y.numpy()], axis=0),
+            _n_ref=len(order), _dev_cache=None,
+        ))
     aux_dev = model._query_device()
     try:
         _refresh_atlas_auxiliary(model, aux_dev)

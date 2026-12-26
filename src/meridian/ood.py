@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import torch
 
+from ._place import FinishedMap
 from .primitives import far_norm_threshold
 
 
@@ -57,6 +58,8 @@ def fit_ood_state(
     median and spread and adds them, so that a sparse neighbourhood and a point standing
     apart from its neighbourhood count as two separate, equally weighted pieces of evidence;
     the plain distance instead weights each by how widely it happens to vary in the reference.
+
+    For the places of new rows the state also holds how many rows have each row among their k nearest (listed), and how far its own k nearest reach (d_far).
     """
     with torch.no_grad():
         w_sh = _shell_weights(ref_knn_dists, valid)
@@ -66,7 +69,8 @@ def fit_ood_state(
             scale = torch.cat(
                 [(d_ref[part.long()] * wp).sum(dim=1) for part, wp in zip(ref_knn_idx.split(step), w_sh.split(step))]
             ).clamp_min(1e-12)
-            d_near = ref_knn_dists.min(dim=1).values
+            d_far = ref_knn_dists.amax(dim=1)
+            listed = torch.bincount(ref_knn_idx.reshape(-1).long(), minlength=len(d_ref))
         else:
             vf = valid.to(ref_knn_dists.dtype)
             cnt = vf.sum(dim=1)
@@ -76,9 +80,8 @@ def fit_ood_state(
             d_ref = torch.where(has, raw_mean, torch.full_like(raw_mean, fallback)).clamp_min(1e-12)
             raw_scale = (d_ref[ref_knn_idx] * w_sh).sum(dim=1)
             scale = torch.where(has, raw_scale, d_ref).clamp_min(1e-12)
-            d_masked = torch.where(valid, ref_knn_dists, torch.full_like(ref_knn_dists, float("inf")))
-            d_near_raw = d_masked.min(dim=1).values
-            d_near = torch.where(has, d_near_raw, torch.zeros_like(d_near_raw))
+            d_far = torch.where(valid, ref_knn_dists, torch.zeros_like(ref_knn_dists)).amax(dim=1)
+            listed = torch.bincount(ref_knn_idx[valid].long(), minlength=len(d_ref))
         log_scale = torch.log(scale)
         log_iso = torch.log(d_ref / scale)
         st_s = _robust_scale(log_scale)
@@ -86,7 +89,8 @@ def fit_ood_state(
         nov_self = (log_scale - st_s[0]) / st_s[1] + (log_iso - st_i[0]) / st_i[1]
         return {
             "d_ref": d_ref.detach().cpu(),
-            "d_near": d_near.detach().cpu(),
+            "d_far": d_far.detach().cpu(),
+            "listed": listed.to(torch.float32).cpu(),
             "st_s": st_s,
             "st_i": st_i,
             "null": nov_self.sort().values.detach().cpu(),
@@ -145,8 +149,9 @@ def score_ood(
         # null, the unsupported fraction is 1/(k+1). Use a strict rank
         # for ties: a score equal to every reference is unexceptional.
         null = ood_dev_state["null"]
-        cdf = torch.searchsorted(null, novelty) / len(null)
-        s_in = 1.0 - cdf.pow(k_pow)
+        denom = null.new_full((), len(null), dtype=torch.float64)
+        cdf = torch.searchsorted(null, novelty).double() / denom
+        s_in = (1.0 - cdf.pow(k_pow)).to(q_dists.dtype)
         if valid is not None and not bool(has.all()):
             # A precomputed query row with zero edges has no reference neighbors:
             # mark it strictly novel (above the entire reference null) with zero support.
@@ -207,155 +212,27 @@ def fit_open_space(Y_ref: torch.Tensor, patch: torch.Tensor, n_patch: int, grid:
         return (target - center)[patch]
 
 
-def _distortion(x, y, state, input_scale, map_scale):
-    """Mass-weighted Bernoulli KL over all landmark correspondences."""
-    def prob(a, b, scale):
-        if a.numel() == 0:
-            return torch.empty((len(a), len(b)), device=a.device, dtype=a.dtype)
-        s = max(float(scale), 1.e-6)
-        far_norm = far_norm_threshold(a.dtype)
-        far_sq = far_norm * far_norm
-        a_sq = a.square().sum(1)
-        far_rows = ~(a_sq <= far_sq)
-        if bool(far_rows.any().item()):
-            out = torch.empty((len(a), len(b)), device=a.device, dtype=a.dtype)
-            near_ids = torch.nonzero(~far_rows, as_tuple=False).squeeze(1)
-            far_ids = torch.nonzero(far_rows, as_tuple=False).squeeze(1)
-            _addmm = _mm = None
-            if not a.is_cuda:
-                from ._cpu import addmm_bt as _addmm, mm_bt as _mm
-            if near_ids.numel() > 0:
-                an = a[near_ids]
-                d2_n = torch.addmm(b.square().sum(1), an, b.T, alpha=-2) if _addmm is None else _addmm(b.square().sum(1), an, b, alpha=-2.0)
-                d2_n.add_(an.square().sum(1, keepdim=True)).clamp_min_(0)
-                out[near_ids] = (1.0 + d2_n / max(s * s, 1.e-12)).reciprocal_()
-            af64 = a[far_ids].double() / s
-            b64 = b.double() / s
-            d2_f = (af64.square().sum(1, keepdim=True) + b64.square().sum(1) - 2.0 * ((af64 @ b64.T) if _mm is None else _mm(af64, b64))).clamp_min_(0.0)
-            out[far_ids] = (1.0 + d2_f).reciprocal_().to(a.dtype)
-            return out
-        if a.is_cuda:
-            d2 = torch.addmm(b.square().sum(1), a, b.T, alpha=-2)
-        else:
-            from ._cpu import addmm_bt
-            d2 = addmm_bt(b.square().sum(1), a, b, alpha=-2.0)
-        d2.add_(a_sq.unsqueeze(1)).clamp_min_(0)
-        return (1.0 + d2 / max(s * s, 1.e-12)).reciprocal_()
+def _distortion(x, y, state, input_scale, map_scale, *, distances=False):
+    """Mass-weighted Bernoulli KL over all landmark correspondences using direct double differences."""
+    sx = max(float(input_scale), 1.e-6)
+    sy = max(float(map_scale), 1.e-6)
 
-    p = prob(x, state["mac_c"], input_scale)
-    q = prob(y, state["Z_ref"], map_scale)
-    eps = torch.finfo(p.dtype).eps
-    loss = p * torch.log((p + eps) / (q + eps)) + (1-p) * torch.log(
-        (1 - p + eps) / (1 - q + eps))
-    mass = state["m_tilde"]
+    def pairs(a, b):
+        if a.numel() == 0:
+            return torch.empty((len(a), len(b)), device=a.device, dtype=torch.float64)
+        return torch.cdist(a.double(), b.double(), compute_mode="donot_use_mm_for_euclid_dist")
+
+    d = x.double() if distances else pairs(x, state["mac_c"])
+    p = (1.0 + (d / sx).square()).reciprocal_()
+    q = (1.0 + (pairs(y, state["Z_ref"]) / sy).square()).reciprocal_()
+    eps = torch.finfo(y.dtype).eps
+    loss = p * torch.log((p + eps) / (q + eps)) + (1.0 - p) * torch.log((1.0 - p + eps) / (1.0 - q + eps))
+    mass = state["m_tilde"].double()
     if loss.is_cuda:
-        return loss @ (mass / mass.sum().clamp_min(1.e-12))
+        return (loss @ (mass / mass.sum().clamp_min(1.e-12))).to(y.dtype)
     from ._cpu import det_sum, mm_bt
     w = (mass / det_sum(mass).clamp_min(1.e-12)).unsqueeze(0)
-    return mm_bt(loss, w).squeeze(1)
-
-
-def map_radius2(Y: torch.Tensor, k: int) -> torch.Tensor:
-    """For every row, the squared radius of a ball of the map that holds k rows at the density around it.
-
-    The density is that of the smallest cell with at least k rows of a tree that halves the bounding cube along every axis.
-    """
-    N, dim = Y.shape
-    if N == 0:
-        return Y.new_empty(0)
-    low = Y.amin(dim=0)
-    span = float((Y.amax(dim=0) - low).max())
-    if not span > 0.0:
-        return torch.ones(N, device=Y.device, dtype=Y.dtype)
-    depth = min(62 // dim, 20)                                                           # float32 tells no finer cells apart
-    cell = ((Y - low).double() / span * (1 << depth)).long().clamp_(0, (1 << depth) - 1)
-    code = torch.zeros(N, device=Y.device, dtype=torch.int64)
-    for bit in range(depth):                                                             # rows of a cell of any level are neighbours in this order
-        for c in range(dim):
-            code |= ((cell[:, c] >> bit) & 1) << (bit * dim + c)
-    code, order = code.sort()
-    log_ball = 0.5 * dim * math.log(math.pi) - math.lgamma(0.5 * dim + 1.0)
-    r2 = torch.empty(N, device=Y.device, dtype=Y.dtype)
-    for level in range(depth + 1):
-        _, of_row, size = torch.unique_consecutive(code >> (dim * (depth - level)), return_inverse=True, return_counts=True)
-        rows = size[of_row]
-        enough = rows >= (k if level else 0)
-        if not bool(enough.any()):
-            break
-        finfo = torch.finfo(Y.dtype)
-        log_span = math.log(span) - level * math.log(2.0)
-        log_r2 = (2.0 / dim) * (math.log(k) - torch.log(rows.double()) - log_ball) + 2.0 * log_span
-        r2_lvl = torch.exp(log_r2.clamp(math.log(finfo.tiny), math.log(finfo.max))).to(Y.dtype)
-        r2 = torch.where(enough, r2_lvl, r2)
-    return torch.empty_like(r2).index_copy_(0, order, r2)
-
-
-def _cap_r2_by_neighbors(places: torch.Tensor, r2: torch.Tensor,
-                         valid: torch.Tensor | None = None,
-                         apart: torch.Tensor | None = None) -> torch.Tensor:
-    """Cap each neighbour's squared kernel width at its median squared map distance to the other k - 1 neighbours.
-
-    On small or sparse references where a tight cluster holds fewer than k rows, map_radius2 falls back to a coarse
-    ancestor cell spanning empty space; capping against the query's own neighbour geometry prevents distant outliers
-    from pulling the placed point out of the cluster, with zero new tuning constants.
-    """
-    k = places.shape[1]
-    if k < 2:
-        return r2
-    tiny = torch.finfo(r2.dtype).tiny
-    if apart is None:
-        apart = (places[:, :, None] - places[:, None]).square().sum(3)
-    if valid is None:
-        other = apart.sort(dim=2).values[:, :, 1:]
-        med = other[:, :, (k - 2) // 2]
-        return torch.where(med > tiny, torch.minimum(r2, med), r2)
-    eye = torch.eye(k, device=places.device, dtype=torch.bool)[None]
-    ok_col = valid[:, None, :] & (~eye)
-    masked = torch.where(ok_col, apart, torch.full_like(apart, float("inf")))
-    sorted_d = masked.sort(dim=2).values
-    n_other = ok_col.sum(dim=2)
-    mid = ((n_other - 1) // 2).clamp_min(0)
-    med = sorted_d.gather(2, mid.unsqueeze(2)).squeeze(2)
-    use = (n_other >= 1) & valid & torch.isfinite(med) & (med > tiny)
-    return torch.where(use, torch.minimum(r2, med), r2)
-
-
-def place_among(places: torch.Tensor, r2: torch.Tensor, d: torch.Tensor, s: torch.Tensor, steps: int,
-                valid: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
-    """The place on the map where the neighbours of a new row are densest, and the weights of the neighbours.
-
-    y = argmax sum_j (s_j / d_j)^4 / (1 + |y - y_j|^2 / r_j^2) over the k nearest reference rows j. d_j is the distance to
-    row j and s_j the mean distance of row j to its own neighbours, so a neighbour counts by how near the new row is by
-    the measure of that neighbour: a hub, which is among the nearest rows of very many others, does not collect them, and a copy of a
-    reference row takes its place. The kernel is the similarity of the map, as wide as the ball that holds k rows at y_j,
-    capped at the neighbour's median squared distance to the other neighbours.
-    Mean shift, from the neighbour's place with the largest sum.
-    """
-    tiny = torch.finfo(d.dtype).tiny
-    d_fin = torch.isfinite(d)
-    valid_eff = d_fin if valid is None else (valid & d_fin)
-    any_fin = valid_eff.any(dim=1, keepdim=True)
-    d_safe = torch.where(valid_eff, d.clamp_min(tiny), torch.ones_like(d))
-    u = torch.log(d_safe) - torch.log(s.clamp_min(tiny))
-    u = torch.where(valid_eff, u, torch.full_like(u, float("inf")))
-    u_min = torch.where(any_fin, u.amin(dim=1, keepdim=True), torch.zeros_like(u[:, :1]))
-    w = torch.where(valid_eff, torch.exp(4.0 * (u_min - u)), torch.zeros_like(u))
-    if not bool(any_fin.all()):
-        fallback_mask = (~any_fin) & (torch.ones_like(valid_eff) if valid is None else valid)
-        w = torch.where(any_fin, w, fallback_mask.to(w.dtype))
-    apart = (places[:, :, None] - places[:, None]).square().sum(3)
-    r2_eff = _cap_r2_by_neighbors(places, r2, valid, apart=apart)
-    value = (w[:, None] / (1.0 + apart / r2_eff[:, None])).sum(2)
-    if valid is not None:
-        value = torch.where(valid, value, torch.full_like(value, -1.0))
-    tied = value >= (1.0 - 1e-5) * value.amax(dim=1, keepdim=True)                         # the leftmost of equal ones: the order of the rows does not matter
-    first = torch.where(tied, places[:, :, 0], torch.full_like(value, float("inf"))).argmin(dim=1)
-    y = places[torch.arange(len(places), device=places.device), first]
-    for _ in range(steps):
-        off = places - y[:, None]
-        g = w / r2_eff / (1.0 + off.square().sum(2) / r2_eff).square()
-        y = y + (g[:, :, None] * off).sum(1) / g.sum(1, keepdim=True).clamp_min(tiny)
-    return y, w
+    return mm_bt(loss, w).squeeze(1).to(y.dtype)
 
 
 @torch.no_grad()
@@ -363,8 +240,8 @@ def place_among_landmarks(x: torch.Tensor, idx: torch.Tensor, d: torch.Tensor, d
                           sensitivity: bool = False) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Places of rows whose reference is a set of landmarks, each standing for many rows, and, if asked for, dy/dx (dy/dx)^T.
 
-    Many rows share the same nearest landmarks, and `place_among` would bring them to nearly one place. Here a regression of the
-    landmarks' places on their features (kernel-ridge moving least squares around a robust mode) keeps them apart.
+    Many rows share the same nearest landmarks. A regression of the landmarks' places on their features (kernel-ridge moving least squares around a robust
+    mode) keeps them apart.
     """
     from .primitives import calibrate_local_affinities
 
@@ -487,54 +364,9 @@ def place_among_landmarks(x: torch.Tensor, idx: torch.Tensor, d: torch.Tensor, d
     return y_placed, gram
 
 
-def _sensitivity(y, places, r2, w, x, features, d):
-    """dy/dx (dy/dx)^T for the place of `place_among`.
-
-    By the implicit function theorem dy/dx = 4 H^-1 sum_j a_j (y - y_j) (x - x_j)^T / d_j^2 with a_j = w_j q_j^2 / r_j^2 and
-    H = sum_j a_j (1 - 4 q_j (y - y_j) (y - y_j)^T / r_j^2). The scale factors stay in the matrices of k x k, so no
-    matrix of the size of the features is formed.
-    """
-    r2 = _cap_r2_by_neighbors(places, r2)
-    delta = y[:, None] - places
-    q = 1.0 / (1.0 + delta.square().sum(2) / r2)
-    a = w * q.square() / r2
-    far = torch.where(d > 0.0, d.double(), torch.full_like(d, float("inf"), dtype=torch.float64))        # at a copy of a reference row the map is flat
-    unit = (x[:, None].double() - features.double()) / far[:, :, None]
-    b = a.double() / far
-    left = b[:, :, None] * delta.double()
-    gram = left.transpose(1, 2) @ (unit @ unit.transpose(1, 2)) @ left
-    H = torch.diag_embed(a.sum(1, keepdim=True).expand(-1, delta.shape[2])) - 4.0 * ((a * q / r2)[:, :, None] * delta).transpose(1, 2) @ delta
-    values, vectors = torch.linalg.eigh(H.double())
-    values = values.clamp_min(1e-6 * a.sum(1, keepdim=True).double())                      # not at a maximum yet (few steps)
-    inverse = (vectors / values[:, None]) @ vectors.transpose(1, 2)
-    res = 16.0 * inverse @ gram @ inverse
-    res = torch.where(torch.isfinite(res), res, torch.zeros_like(res))
-    cap = math.sqrt(float(torch.finfo(y.dtype).max))
-    peak = res.abs().amax(dim=(1, 2), keepdim=True)
-    res = torch.where(peak > cap, res * (cap / peak.clamp_min(1.0)), res)
-    return res.to(y.dtype)
-
-
 def _distortion_from_dist(d_in, y, state, input_scale, map_scale):
     """Mass-weighted Bernoulli KL when input landmark distances are supplied directly."""
-    p = (1.0 + (d_in / max(input_scale, 1.e-6)).square()).reciprocal_()
-    b = state["Z_ref"]
-    if y.is_cuda:
-        d2 = torch.addmm(b.square().sum(1), y, b.T, alpha=-2)
-    else:
-        from ._cpu import addmm_bt
-        d2 = addmm_bt(b.square().sum(1), y, b, alpha=-2.0)
-    d2.add_(y.square().sum(1, keepdim=True)).clamp_min_(0)
-    q = (1.0 + d2 / max(map_scale * map_scale, 1.e-12)).reciprocal_()
-    eps = torch.finfo(p.dtype).eps
-    loss = p * torch.log((p + eps) / (q + eps)) + (1 - p) * torch.log(
-        (1 - p + eps) / (1 - q + eps))
-    mass = state["m_tilde"]
-    if loss.is_cuda:
-        return loss @ (mass / mass.sum().clamp_min(1.e-12))
-    from ._cpu import det_sum, mm_bt
-    w = (mass / det_sum(mass).clamp_min(1.e-12)).unsqueeze(0)
-    return mm_bt(loss, w).squeeze(1)
+    return _distortion(d_in, y, state, input_scale, map_scale, distances=True)
 
 
 @torch.no_grad()
@@ -555,7 +387,7 @@ def place_queries_with_diagnostics(
 ) -> dict[str, torch.Tensor]:
     """Project independent queries without changing any reference coordinates.
 
-    Every query is placed by `place_among`, or by `place_among_landmarks` if the reference is a set of landmarks,
+    Every query is placed by `FinishedMap.place`, or by `place_among_landmarks` if the reference is a set of landmarks,
     in n_newton steps. Precomputed query rows without any neighbour go to an open-space site outside the reference
     cloud. Novelty, in-distribution support, macro distortion and local sensitivity are returned as diagnostics and
     do not change the place.
@@ -576,12 +408,12 @@ def place_queries_with_diagnostics(
             result["jacobian_norm"] = q_dists.new_empty(n)
     if n == 0:
         return result
-    radius2 = dev_state.get("r2_ref")
-    if radius2 is None and not landmarks:
-        radius2 = map_radius2(dev_state["Y_ref"], k)
-    # Bound neighbor feature gathers, the pairwise mode kernel and the
+    finished = dev_state.get("map")
+    if finished is None and not landmarks:
+        finished = FinishedMap(dev_state.get("X_ref"), dev_state["Y_ref"], ood_dev_state["d_ref"], ood_dev_state["listed"], k)
+    # Bound the neighbor feature gathers of landmarks, the pairwise mode kernel and the
     # optional all-landmark comparison independently of the query count.
-    chunk_size = min(chunk_size, max(1, (1 << 28) // max(k*dim, 2*k*k)))
+    chunk_size = min(chunk_size, max(1, (1 << 28) // max(k*dim if landmarks else 0, 2*k*k)))
     if return_diagnostics:
         chunk_size = min(chunk_size, max(1, (1 << 24) // len(dev_state["Z_ref"])))
     for start in range(0, n, chunk_size):
@@ -620,12 +452,12 @@ def place_queries_with_diagnostics(
                     d = d.clone()
                     d[rows[hits], cols[hits]] = 0.0
         empty_q = (v_sl.sum(dim=1) == 0) if v_sl is not None else None
-        nbr = dev_state["Y_ref"][idx]
+        d_ok = d if v_sl is None else torch.where(v_sl, d, torch.full_like(d, float("inf")))
         if landmarks:
             y_placed, gram = place_among_landmarks(x, idx, d, dev_state, n_newton, sensitivity=return_diagnostics and compute_ift)
         else:
-            y_placed, weights = place_among(nbr, radius2[idx], d, ood_dev_state["d_ref"][idx], n_newton, v_sl)
-        near, near_col = (d if v_sl is None else torch.where(v_sl, d, torch.full_like(d, float("inf")))).min(dim=1)
+            y_placed, gram = finished.place(x, idx, d_ok, n_newton, gram=return_diagnostics and compute_ift and has_features)
+        near, near_col = d_ok.min(dim=1)
         near = torch.where(torch.isfinite(near), near, torch.zeros_like(near))
 
         if empty_q is not None and bool(empty_q.any()):
@@ -657,9 +489,6 @@ def place_queries_with_diagnostics(
             else:
                 result["distortion_kl"][sl] = 0.0
             if compute_ift and has_features:
-                if not landmarks:
-                    r2_sens = _cap_r2_by_neighbors(nbr, radius2[idx], v_sl)
-                    gram = _sensitivity(y_placed, nbr, r2_sens, weights, x, dev_state["X_ref"][idx], d)
                 spectrum = torch.linalg.eigvalsh(gram).clamp_min(1.e-12).sqrt()
                 result["jacobian_norm"][sl] = spectrum[:, -1]
                 result["crowding_anisotropy"][sl] = torch.log(spectrum[:, -1] / spectrum[:, 0])
