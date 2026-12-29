@@ -287,7 +287,7 @@ def _stage(X, dev, *, retain):
         if not _launch_ex(_READ, b"squared", (tile, shift, z), (d, z.numel()), (z.numel()+255)//256, 256):
             raise RuntimeError("CUDA kernel launch failed")
         ss.add_(z.sum())
-    scale = math.sqrt(max(float(ss) / (n * d), 0.0)) or 1.0
+    scale = math.sqrt(max(float(ss) / float(n), 0.0)) or 1.0
     # The native array division by a host scalar is multiplication by
     # exactly this Python reciprocal. Require agreement on other backends.
     if not xp.native():

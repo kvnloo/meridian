@@ -134,7 +134,7 @@ def resident(first, rest, n):
     ss = sums.new_zeros(())
     for a in range(0, n, size):
         ss.add_(moments(rows[a:a+size], mean))
-    scale = math.sqrt(max(float(ss) / (n*d), 0.0)) or 1.0
+    scale = math.sqrt(max(float(ss) / float(n), 0.0)) or 1.0
     args = rows, mean, ct.c_longlong(n*d), d, ct.c_double(1.0 / scale)
     rows.gpu.launch(_QUERY, "center", args, (n*d + 255)//256)
     return rows, mean, scale

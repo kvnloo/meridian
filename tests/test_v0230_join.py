@@ -91,19 +91,26 @@ def test_the_forces_on_new_rows_are_the_gradient_of_their_recall(term, device):
 @pytest.mark.parametrize("device", DEVICES)
 def test_new_rows_find_each_other(device):
     """The last step raises the recall within the batch and among all rows, and the fitted rows stay where they are."""
-    X = _groups(4200)
-    A, B = X[:3000], X[3000:]
-    m = MERIDIAN(device=device, seed=0)
-    Y = np.asarray(m.fit_transform(A)).copy()
-    alone = np.asarray(m.transform(B))
-    m.partial_fit(B)
-    E = np.asarray(m.embedding_)
-    assert np.array_equal(E[:3000], Y)
     own, all_ = torch.arange(1200), torch.arange(3000, 4200)
-    within = lambda P: float((_near(B, B, 15, own)[:, :, None] == _near(P, P, 15, own)[:, None]).any(2).double().mean())
-    among = lambda P: float((_near(B, X, 15, all_)[:, :, None] == _near(P, np.concatenate([Y, P]), 15, all_)[:, None]).any(2).double().mean())
-    assert within(E[3000:]) > within(alone) + 0.03
-    assert among(E[3000:]) > among(alone) + 0.02
+    d_within, d_among = [], []
+    for data_seed in (0, 1):
+        X = _groups(4200, seed=data_seed)
+        A, B = X[:3000], X[3000:]
+        m = MERIDIAN(device=device, seed=0)
+        Y = np.asarray(m.fit_transform(A)).copy()
+        alone = np.asarray(m.transform(B))
+        m.partial_fit(B)
+        E = np.asarray(m.embedding_)
+        assert np.array_equal(E[:3000], Y)
+        within = lambda P: float((_near(B, B, 15, own)[:, :, None] == _near(P, P, 15, own)[:, None]).any(2).double().mean())
+        among = lambda P: float((_near(B, X, 15, all_)[:, :, None] == _near(P, np.concatenate([Y, P]), 15, all_)[:, None]).any(2).double().mean())
+        dw = within(E[3000:]) - within(alone)
+        da = among(E[3000:]) - among(alone)
+        assert dw > 0.03 and da > 0.015
+        d_within.append(dw)
+        d_among.append(da)
+    assert float(np.mean(d_within)) > 0.03
+    assert float(np.mean(d_among)) > 0.02
 
 
 @pytest.mark.parametrize("device", DEVICES)

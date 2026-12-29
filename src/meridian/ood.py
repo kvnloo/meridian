@@ -88,8 +88,8 @@ def fit_ood_state(
     For the places of new rows the state also holds how many rows have each row among their k nearest (listed), and how far its own k nearest reach (d_far).
     """
     with xp.no_grad():
-        w_sh = _shell_weights(ref_knn_dists, valid)
         if valid is None:
+            w_sh = _shell_weights(ref_knn_dists, None)
             d_ref = ref_knn_dists.mean(dim=1).clamp_min(1e-12)
             step = max(1, (1 << 25) // max(ref_knn_idx.shape[1], 1))
             scale = xp.cat(
@@ -98,16 +98,19 @@ def fit_ood_state(
             d_far = ref_knn_dists.amax(dim=1)
             listed = xp.bincount(ref_knn_idx.reshape(-1).long(), minlength=len(d_ref))
         else:
+            safe_dists = xp.where(valid, ref_knn_dists, xp.zeros_like(ref_knn_dists))
+            safe_idx = xp.where(valid, ref_knn_idx.long(), xp.zeros_like(ref_knn_idx, dtype=xp.long))
+            w_sh = _shell_weights(safe_dists, valid)
             vf = valid.to(ref_knn_dists.dtype)
             cnt = vf.sum(dim=1)
             has = cnt > 0
-            raw_mean = (ref_knn_dists * vf).sum(dim=1) / cnt.clamp_min(1.0)
+            raw_mean = (safe_dists * vf).sum(dim=1) / cnt.clamp_min(1.0)
             fallback = float(xp.median(raw_mean[has]).item()) if has.any() else 1.0
             d_ref = xp.where(has, raw_mean, xp.full_like(raw_mean, fallback)).clamp_min(1e-12)
-            raw_scale = (d_ref[ref_knn_idx] * w_sh).sum(dim=1)
+            raw_scale = (d_ref[safe_idx] * w_sh).sum(dim=1)
             scale = xp.where(has, raw_scale, d_ref).clamp_min(1e-12)
-            d_far = xp.where(valid, ref_knn_dists, xp.zeros_like(ref_knn_dists)).amax(dim=1)
-            listed = xp.bincount(ref_knn_idx[valid].long(), minlength=len(d_ref))
+            d_far = safe_dists.amax(dim=1)
+            listed = xp.bincount(safe_idx[valid], minlength=len(d_ref))
         log_iso = _safe_log_ratio(d_ref, scale)
         st_i = _robust_scale(log_iso)
         nov_self = (log_iso - st_i[0]) / st_i[1]
@@ -142,11 +145,13 @@ def score_ood(
             scale = (ood_dev_state["d_ref"][q_idx] * _shell_weights(q_dists)).sum(dim=1).clamp_min(1e-12)
             k_pow: int | xp.Tensor = q_idx.shape[1]
         else:
+            safe_dists = xp.where(valid, q_dists, xp.zeros_like(q_dists))
+            safe_idx = xp.where(valid, q_idx.long(), xp.zeros_like(q_idx, dtype=xp.long))
             vf = valid.to(q_dists.dtype)
             cnt = vf.sum(dim=1)
             has = cnt > 0
             med_ref = float(xp.median(ood_dev_state["d_ref"]).item())
-            raw_dq = (q_dists * vf).sum(dim=1) / cnt.clamp_min(1.0)
+            raw_dq = (safe_dists * vf).sum(dim=1) / cnt.clamp_min(1.0)
             bad = ~xp.isfinite(raw_dq)
             if bool(bad.any().item()):
                 bad_ids = xp.nonzero(bad, as_tuple=False).squeeze(1)
@@ -155,7 +160,7 @@ def score_ood(
                 raw_dq = raw_dq.clone()
                 raw_dq[bad_ids] = (qd64.sum(dim=1) / vb.double().sum(dim=1).clamp_min(1.0)).clamp_max(f_max).to(q_dists.dtype)
             d_q = xp.where(has, raw_dq, xp.full_like(raw_dq, med_ref)).clamp_min(1e-12)
-            raw_sc = (ood_dev_state["d_ref"][q_idx] * _shell_weights(q_dists, valid)).sum(dim=1)
+            raw_sc = (ood_dev_state["d_ref"][safe_idx] * _shell_weights(safe_dists, valid)).sum(dim=1)
             scale = xp.where(has, raw_sc, xp.full_like(raw_sc, med_ref)).clamp_min(1e-12)
             k_pow = cnt.clamp_min(1.0)
         st_i = ood_dev_state["st_i"]

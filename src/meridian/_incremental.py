@@ -1445,6 +1445,8 @@ def partial_fit_meridian(
             return model
 
     cap = model.atlas_size if atlas_size is None else int(atlas_size)
+    if cap < 4:
+        raise ValueError(f"atlas_size must be >= 4, got {cap}")
     if freeze_reference:
         _partial_fit_frozen(model, X_new, atlas_size=cap, n_update_epochs=n_update_epochs)
     else:

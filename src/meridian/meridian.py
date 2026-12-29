@@ -1041,6 +1041,9 @@ class MERIDIAN:
 
     @xp.entry
     def fit(self, X) -> "MERIDIAN":
+        from ._pbx import is_pbx_source, load_pbx
+        if is_pbx_source(X):
+            X = load_pbx(X)
         metric = validate_metric(getattr(self, "metric", "euclidean"))
         self.fit_backend_ = "native" if xp.native() else ("native" if self._every_row_device().type == "cuda" else "cpu")
         self.fit_route_ = {"rows": "all", "reason": None}
@@ -1345,7 +1348,7 @@ class MERIDIAN:
                                 from ._host.ops import det_sum
                                 sq_sum.add_(det_sum(c64 * c64))
                             X_t[a:b] = c64.float()
-                        x_scale = math.sqrt(max(float(sq_sum.item()) / float(max(N * D, 1)), 0.0))
+                        x_scale = math.sqrt(max(float(sq_sum.item()) / float(max(N, 1)), 0.0))
                         if not math.isfinite(x_scale) or x_scale == 0.0:
                             x_scale = 1.0
                         if all_rows or x_scale < 1e-30 or x_scale > 1e30:                    # rounded once, as transform() rounds its queries
@@ -2161,6 +2164,9 @@ class MERIDIAN:
         """Zero-drift online local-mode projection, calibrated novelty, and distortion diagnostics."""
         if n_newton < 0 or chunk_size < 1:
             raise ValueError("Expected nonnegative n_newton and positive chunk_size")
+        from ._pbx import is_pbx_source, load_pbx
+        if is_pbx_source(X_new):
+            X_new = load_pbx(X_new)
         metric = getattr(self, "metric", "euclidean")
         n_q_est = int(X_new.shape[0]) if hasattr(X_new, "shape") and len(X_new.shape) >= 1 else 0
         dev = self._query_device(n_queries=n_q_est)
@@ -2336,6 +2342,9 @@ class MERIDIAN:
         A model that keeps every row as its reference keeps the new ones, too. With ``atlas_size``, it keeps no more than
         that many landmarks after the update.
         """
+        from ._pbx import is_pbx_source, load_pbx
+        if is_pbx_source(X_new):
+            X_new = load_pbx(X_new)
         if not getattr(self, "has_latent_structure_", True):
             from scipy import sparse as _sp
             shp = X_new.shape if _sp.issparse(X_new) else np.asarray(X_new).shape

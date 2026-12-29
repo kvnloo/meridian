@@ -158,14 +158,14 @@ def preprocess_fit_stats(X, metric: str, chunk_bytes: int = 1 << 26) -> tuple[np
                 minlength=D,
             )
         x_mean = col_sum / float(N)
-        # Exact variance via E[X^2] - E[X]^2 with chunked shifted accumulation for numerical safety
+        # Shifted row-norm RMS scale: sqrt(mean_i ||x_i - x_mean||_2^2), invariant to zero-column padding.
         sq_sum = 0.0
         step = max(256, chunk_bytes // max(D * 8, 1))
         for a in range(0, N, step):
             blk = X_csr[a:a + step].toarray().astype(np.float64, copy=False)
             blk -= x_mean[None, :]
             sq_sum += float(np.sum(blk * blk))
-        x_scale = math.sqrt(max(sq_sum / float(N * D), 0.0))
+        x_scale = math.sqrt(max(sq_sum / float(N), 0.0))
         if not math.isfinite(x_scale) or x_scale == 0.0:
             x_scale = 1.0
         return x_mean, x_scale
@@ -173,11 +173,14 @@ def preprocess_fit_stats(X, metric: str, chunk_bytes: int = 1 << 26) -> tuple[np
     if _is_backed_dataset(X):
         step = max(256, chunk_bytes // max(D * 8, 1))
         col_sum = np.zeros(D, dtype=np.float64)
+        x0 = None
         for a in range(0, N, step):
             part = _read_backed_rows(X, a, a + step, check_finite=True)
             blk = (part.toarray() if sparse.issparse(part) else np.asarray(part)).astype(np.float64, copy=False)
-            col_sum += blk.sum(axis=0, dtype=np.float64)
-        x_mean = col_sum / float(N)
+            if x0 is None:
+                x0 = blk[0].copy()
+            col_sum += (blk - x0[None, :]).sum(axis=0, dtype=np.float64)
+        x_mean = x0 + col_sum / float(N)
         sq_sum = 0.0
         for a in range(0, N, step):
             part = _read_backed_rows(X, a, a + step, check_finite=False)
@@ -188,17 +191,20 @@ def preprocess_fit_stats(X, metric: str, chunk_bytes: int = 1 << 26) -> tuple[np
         arr = np.asarray(X)
         step = max(256, chunk_bytes // max(D * 8, 1))
         col_sum = np.zeros(D, dtype=np.float64)
+        x0 = None
         for a in range(0, N, step):
             blk = arr[a:a + step].astype(np.float64, copy=False)
             if not np.isfinite(blk).all():
                 raise ValueError("Input X contains NaN or Inf values; clean or impute before calling fit().")
-            col_sum += blk.sum(axis=0, dtype=np.float64)
-        x_mean = col_sum / float(N)
+            if x0 is None:
+                x0 = blk[0].copy()
+            col_sum += (blk - x0[None, :]).sum(axis=0, dtype=np.float64)
+        x_mean = x0 + col_sum / float(N)
         sq_sum = 0.0
         for a in range(0, N, step):
             blk = arr[a:a + step].astype(np.float64, copy=False) - x_mean[None, :]
             sq_sum += float(np.sum(blk * blk))
-    x_scale = math.sqrt(max(sq_sum / float(N * D), 0.0))
+    x_scale = math.sqrt(max(sq_sum / float(N), 0.0))
     if not math.isfinite(x_scale) or x_scale == 0.0:
         x_scale = 1.0
     return x_mean, x_scale

@@ -69,6 +69,7 @@ struct Features {
         require(m<=queries.rows()-first);
     }
     void form(int i,int k,const I* ids,const float* weight,float scale_q,float scale_x,float* block,float* u)const {
+        require(k>0);
         I pitch=I(k)*(k+1);
         float factor_q=2.f/scale_q,factor_x=2.f/scale_x;
         auto query=q+I(first+i)*d;
@@ -113,6 +114,7 @@ struct Features {
 static void products(const Call& a) {
     int m=a.n(0),n=a.n(1),k=a.n(2),first=a.n(3),d=a.n(4);
     require(a.n(5)==0 && a.n(6)==d && k<INT32_MAX);
+    require(k>0);
     Features data(a[0],a[1],first,m);
     require(data.d==d && data.n==n);
     auto ids=a[2].mat<I>(m,k);auto weight=a[3].mat<float>(m,k);

@@ -1,4 +1,4 @@
-# MERIDIAN (meridian-embed 0.28.0)
+# MERIDIAN (meridian-embed 0.29.0)
 
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/meridian/blob/main/paper/MERIDIAN.pdf)
 [![PyPI](https://img.shields.io/pypi/v/meridian-embed.svg)](https://pypi.org/project/meridian-embed/)
@@ -7,6 +7,8 @@
 https://github.com/user-attachments/assets/e0ce1ad6-e28f-4232-8fa7-b83f8a99a421
 
 **MERIDIAN** is a zero-tuning-knob manifold embedding library for tabular and single-cell data. It preserves local neighborhoods, unrolls curved manifolds without distorting flat clouds, and supports zero-drift out-of-sample `transform()` and streaming `partial_fit()` from small tables up to tens of millions of cells.
+
+In **0.29.0**, MERIDIAN adds zero-dependency **PBX v1 (`.pbx`)** ingestion across `load_pbx()`, `fit()`, `transform()`, `partial_fit()`, `project_atlas()`, and `embed_anndata()` (local paths & HTTP(S)), fixes Euclidean zero-column invariance across all six scaling paths (`0.293 → 0.0`), adds shifted `float64` centering, and hardens `k = 0`, `partial_fit()`, and OOD pre-masking.
 
 In **0.28.0**, stabilized CUDA meshes and single-batch OpenMP geodesic eigensolves speed H100 200k fits **1.39×** (**0.890 s**, -50.8 MiB RAM), C++20 `atlas_topk` and `place_landmarks` speed 220k 3-D CPU atlas projection **10.7×** (**7.27 s**), `GOMP_SPINCOUNT=0` fixes 3-D thread burn (9.19 → **3.18**), and `(1 + c d^2)^(-1/2)` fixes far-OOD folding (`#38`).
 
@@ -73,6 +75,26 @@ In **0.22.0**, custom full-row CUDA operators sped up warm H100 atlases and extr
 ![MERIDIAN 0.18.0 full-row CUDA megascale comparison](docs/meridian-v018-real-maps.png)
 
 *Full-row CUDA maps across 585k lung, 1.26M immune, 1.3M mouse brain, and 14.27M 607-species atlases.*
+
+## What Changed in 0.29.0 (Zero-Dependency `.pbx` Ingestion, Euclidean Row-RMS Zero-Column Invariance & Hardening)
+
+- **Zero-dependency `.pbx` ingestion (`_pbx.py`, `load_pbx`):** Local-path & HTTP(S) PBX v1 support across `fit()`, `transform()`, `partial_fit()`, `project_atlas()`, `fit_meridian_megascale()`, and `embed_anndata()`. Delegates to `panbiota_pbx`/`panbiota_atlas` when installed, else `numpy` + `zlib`, with CRC-32/bounds checks and `0.0` parity.
+- **Euclidean row-RMS zero-column invariance & `X + 1e12` centering:** Replaces `sq_sum / (N * D)` with row-norm RMS `sq_sum / N` across all six scaling paths (`0.2929 → 0.0` scale error; `0.0` diff on aligned `D = 64 → 128` CPU) and shifts dense/backed `float64` centering by the first row (`3.4e-7` at `X + 1e12`).
+- **Hardening (`_apart.py`, `_host/query.hpp`, `_kernels_cpu.py`, `_incremental.py`, `ood.py`):** Guards `k = 0` calls in `_apart.products` / `query.hpp` (eliminating a native crash), validates `atlas_size >= 4` in `partial_fit()`, and pre-masks invalid neighbor slots before indexing `d_ref` or multiplying distances in `ood.py` (`numpy 2.5.5` `-W error::FutureWarning` clean).
+
+| Matched-Hardware Benchmark (0.28.0 → 0.29.0) | Hardware | Baseline | **New Value** | Gain / Notes |
+|---|---|---|---|---|
+| **Real PBMC +50 zero-col scale / norm diff** | L4 GPU | 0.2929 / 3.187 | **0.0000 / 0.0000** | Exact row-RMS invariance |
+| **Real KMNIST +50 zero-col scale / norm diff** | L4 GPU | 0.2929 / 4.349 | **0.0000 / 0.0000** | Exact row-RMS invariance |
+| **Aligned D=64→128 zero-col Y max diff** | 8-core CPU | 15.043 | **0.0000** | Bit-identical coordinates |
+| **Shifted X + 1e12 scale rel error (ppm)** | 8-core CPU | 0.51 ppm | **0.34 ppm** | Shifted float64 centering |
+| **L4 CUDA 5-class null suite wall / Host VmHWM** | L4 GPU | 8.317 s / 512.4 MiB | **7.538 s / 474.3 MiB** | **-38.1 MiB**, 5/5 nulls PASS |
+| **CPU8 10k × 50 fit / transform median** | 8-core CPU | 1.234 s / 25.07 ms | **1.243 s / 24.44 ms** | Parity; 5/5 nulls PASS |
+| **PBX SRR37077292 (48.8k × 5) L4 / CPU fit** | L4 / CPU | — | **1.524 s / 2.956 s** | 0.0 array & zstd/deflate diff |
+| **PBX Xenium (36.6k × 248) L4 / CPU fit** | L4 / CPU | — | **1.626 s / 5.553 s** | 0.0 array & zstd/deflate diff |
+| **PBX Proteomics PXD086832 L4 / CPU fit** | L4 / CPU | — | **0.222 s / 0.189 s** | Proteomics; 0.0 array & zstd/deflate diff |
+
+*Note: All paired rows compare installed 0.28.0 vs. 0.29.0 wheels on identical hardware (zero PyTorch; zero NVRTC/cuBLAS on GPU; zero `zstandard` required for pure-stdlib `.pbx` counts). Five-class null controls pass with 0 false unrolls on CPU and L4 CUDA.*
 
 ## What Changed in 0.28.0 (Multi-Scale GPU Speedups, 10.7× 3-D CPU Atlas Projection & Order-Preserving OOD — Issue #38)
 

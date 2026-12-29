@@ -100,7 +100,7 @@ def _choose_atlas_weighted(x, size, device, seed, metric="euclidean"):
     full_scale = None
     if track_stats and wf_n > 0:
         full_mean = wf_mean.cpu().numpy().astype(np.float64)
-        fs = math.sqrt(max(float(wf_m2.item()) / float(max(wf_n * d, 1)), 0.0))
+        fs = math.sqrt(max(float(wf_m2.item()) / float(max(wf_n, 1)), 0.0))
         full_scale = fs if (math.isfinite(fs) and fs > 0.0) else 1.0
 
     # 3. Pass 2: select exact top-`size` arrivals across ALL N rows in O(size) RAM
@@ -158,6 +158,9 @@ def project_atlas(model, x, *, n_newton=10, compute_ift=False, diagnostics=True,
                   chunk_size=262144):
     """The same frozen-neighbor placement for the training stream and new rows."""
     from scipy import sparse
+    from ._pbx import is_pbx_source, load_pbx
+    if is_pbx_source(x):
+        x = load_pbx(x)
     dev = get_device(model.device_str)
     state = model._get_dev_state(dev)
     d = state["X_ref"].shape[1]
@@ -211,6 +214,9 @@ def fit_meridian_megascale(model, X_np, atlas_size: int = 200_000,
         raise ValueError("atlas_size must be in >= 4")
     if (n_polish_epochs is not None and n_polish_epochs < 0) or chunk_size < 1:
         raise ValueError("Expected nonnegative n_polish_epochs and positive chunk_size")
+    from ._pbx import is_pbx_source, load_pbx
+    if is_pbx_source(X_np):
+        X_np = load_pbx(X_np)
     dev = get_device(model.device_str)
     times = [time.perf_counter()]
     metric = getattr(model, "metric", "euclidean")

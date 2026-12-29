@@ -119,4 +119,4 @@ def products(x: xp.Tensor, X: xp.Tensor, ids: xp.Tensor, weight: xp.Tensor, reac
     M, k = ids.shape
     out = x.new_empty((M, k, k + 1))
     sx = reach if scale_x is None else scale_x
-    return _run(products_source(k), b"row_products", x, X, ids, (weight.contiguous(), reach.contiguous(), sx.contiguous()), out, (M, len(X), k, first), M) if M else out
+    return _run(products_source(k), b"row_products", x, X, ids, (weight.contiguous(), reach.contiguous(), sx.contiguous()), out, (M, len(X), k, first), M) if (M and k) else out

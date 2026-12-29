@@ -168,7 +168,14 @@ def embed_anndata(
     **meridian_kwargs
         Forwarded to ``MERIDIAN(...)`` when fitting a new model.
     """
-    target = adata.copy() if copy else adata
+    from ._pbx import is_pbx_source, read_pbx
+    from_pbx = is_pbx_source(adata)
+    if from_pbx:
+        target = read_pbx(adata, as_anndata=True)
+        if use_rep is None and neighbors_key is None and metric != "precomputed" and "X_latent" in target.obsm:
+            use_rep = "X_latent"
+    else:
+        target = adata.copy() if copy else adata
     X_in, resolved_metric, source_label = _resolve_input(target, use_rep, neighbors_key, metric)
 
     if model is not None:
@@ -226,4 +233,4 @@ def embed_anndata(
 
     if return_model:
         return target, fitted
-    return target if copy else None
+    return target if (copy or from_pbx) else None

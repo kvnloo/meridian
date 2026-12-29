@@ -1872,6 +1872,8 @@ def row_products(x: f2, X: f2, ids: n2, weight: f2, reach: f1, scale_x: f1, out:
     for block in prange(blocks):
         u = np.empty((k + 1, wide), F)
         for i in range(16 * block, min(16 * block + 16, M)):
+            if k == 0:
+                continue
             twice_q = F(2.0) / reach[i]
             twice_x = F(2.0) / scale_x[i]
             best, bw = 0, weight[i, 0]

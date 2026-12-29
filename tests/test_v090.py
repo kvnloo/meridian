@@ -29,7 +29,7 @@ def test_v090_ht_weights_and_welford_exact():
     assert abs(float(w_tilde.sum()) - 400.0) < 1e-2
     assert (w_tilde > 0.0).all()
     exact_mean = X.astype(np.float64).mean(axis=0)
-    exact_scale = math.sqrt(float(((X.astype(np.float64) - exact_mean) ** 2).mean()))
+    exact_scale = math.sqrt(float(((X.astype(np.float64) - exact_mean) ** 2).sum(axis=1).mean()))
     np.testing.assert_allclose(mean_w, exact_mean, atol=1e-4, rtol=1e-4)
     assert abs(scale_w - exact_scale) / exact_scale < 1e-4
 
@@ -41,7 +41,7 @@ def test_v090_ht_weights_and_welford_exact():
     assert abs(float(w_sp.sum()) - 200.0) < 1e-2
     Xd = Xsp.toarray().astype(np.float64)
     np.testing.assert_allclose(mean_sp, Xd.mean(axis=0), atol=1e-4, rtol=1e-4)
-    assert abs(scale_sp - math.sqrt(float(((Xd - Xd.mean(axis=0)) ** 2).mean()))) < 1e-4
+    assert abs(scale_sp - math.sqrt(float(((Xd - Xd.mean(axis=0)) ** 2).sum(axis=1).mean()))) < 1e-4
 
     # End-to-end imbalanced megascale fit + transform
     m = MERIDIAN(device="cpu", n_epochs=40, atlas_size=300, seed=0).fit(X)
